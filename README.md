@@ -124,6 +124,47 @@ npm start
 
 ---
 
+## 🔐 Production Readiness (v1.0)
+
+This branch implements the production-readiness roadmap: security, real telemetry, local-first recording, persistence, UX and QA.
+
+**Security & access**
+- Roles come only from server-signed room tokens (HS256 JWT). Junior clinicians create a room (`POST /api/rooms`). Specialists join with an invite link. The mobile companion pairs with a single-use QR token that expires in 5 minutes and can be revoked.
+- Strict CORS allowlist, Zod validation on every socket event, per-IP and per-socket rate limits, a 10 MB socket payload cap, and security headers (CSP, HSTS, nosniff, frame-deny, Permissions-Policy).
+- No secrets in source. The server fails fast in production without `ROOM_TOKEN_SECRET` / `APP_URL`. TURN credentials come from Xirsys (TLS verified) or a coturn shared secret.
+- The audit trail stores metadata only: Postgres when `DATABASE_URL` is set, otherwise structured logs. IPs are hashed, and no media or PHI is stored.
+
+**Media quality & reliability**
+- Bandwidth tiers are driven by real `getStats()` data. Adaptive bitrate uses `RTCRtpSender.setParameters`, intraoral video uses `contentHint` (`detail`), and connection state is tracked per peer with automatic ICE restarts.
+- Snapshots go over the DataChannel with checksums and ACKs. Socket.IO is used only as a fallback.
+- An optional LiveKit SFU with simulcast is enabled by `NEXT_PUBLIC_MEDIA_TRANSPORT=sfu` plus the `LIVEKIT_*` env vars.
+- Redis (`REDIS_URL`) enables multi-instance Socket.IO and a shared room store.
+
+**Local-first clinical recording (zero cloud)**
+- Three modes: follow-focus, PiP, and raw intraoral. Both clinicians' audio is mixed in, and telestration and a watermark can be burned in.
+- Recordings stream to disk through the File System Access API, or to OPFS/IndexedDB with crash recovery. WebM duration is fixed on save. A consent dialog runs before recording, and every participant sees a REC indicator.
+
+**Clinical UX**
+- Case files, notes and chat persist in IndexedDB (24 h TTL).
+- Structured case details, an odontogram, and PDF/PNG exports with annotations burned in.
+- Undo/redo and X-ray import in Freeze Studio, screen/radiograph sharing, and mic/speaker selection.
+- A wrap-up screen before leaving a call, reconnect overlays, toasts, a hardware fix guide, and pre-call diagnostics including a TURN probe.
+- Themes: surgical-dark, clinical-light and high-contrast. Keyboard shortcuts are listed under `?`.
+- Mobile companion: wake lock, zoom/exposure/focus controls, and battery status.
+
+### Commands
+```bash
+npm run dev          # development (Next dev + Socket.IO)
+npm run build && npm start   # production (requires ROOM_TOKEN_SECRET, APP_URL)
+npm run lint && npm run typecheck
+npm test             # Vitest unit + backend integration suites
+npm run test:e2e     # Playwright (fake camera/mic), run `npm run build` first
+docker compose up    # optional local Postgres + Redis + coturn
+```
+See `.env.example` for every configuration variable. Set `ENABLE_LOCAL_HTTPS=true` (development only) to serve the LAN HTTPS port used for testing the phone camera.
+
+> ⚠️ Earlier commits contained Xirsys credentials. They are removed from the source but remain in git history, so **rotate them in the Xirsys dashboard**.
+
 ## 📁 Project Structure
 
 ```

@@ -1,13 +1,32 @@
 'use client';
 
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useCallback } from 'react';
 import { VideoFeedType, ParticipantRole, TelestrationStroke } from '@/lib/webrtc-types';
 import { LiveTelestrator } from '../telestration/LiveTelestrator';
-import { Maximize2, Minimize2, FlipHorizontal, Eye, VideoOff, Crosshair, AlertCircle } from 'lucide-react';
+import { formatResolution, formatBitrate } from '@/lib/format';
+import {
+  Maximize2,
+  Minimize2,
+  FlipHorizontal,
+  Eye,
+  VideoOff,
+  Crosshair,
+  AlertCircle,
+  MicOff,
+  Loader2,
+  Camera,
+} from 'lucide-react';
 
-interface VideoViewportProps {
+/** Feed type plus the locally-extended screen / radiograph slot. */
+export type ViewportFeedType = VideoFeedType | 'screen';
+export type FeedPauseReason = 'bandwidth' | 'os-background' | 'reconnecting';
+
+type TrackState = 'none' | 'live' | 'disabled' | 'muted' | 'ended';
+type FallbackKind = FeedPauseReason | 'off' | 'inactive';
+
+export interface VideoViewportProps {
   stream: MediaStream | null;
-  feedType: VideoFeedType;
+  feedType: ViewportFeedType;
   label: string;
   isPrimary?: boolean;
   currentUserRole: ParticipantRole;
@@ -16,10 +35,45 @@ interface VideoViewportProps {
   onSwapFocus?: () => void;
   onBroadcastStroke: (stroke: TelestrationStroke) => void;
   externalStrokes?: TelestrationStroke[];
-  resolutionText?: string;
+  /** Explicit pause reason from the page/dashboard. Takes precedence over detected track state. */
+  pausedReason?: FeedPauseReason | null;
+  /** @deprecated use pausedReason='bandwidth' */
   isPausedForBandwidth?: boolean;
+  /** @deprecated use pausedReason='os-background' */
   isPausedByOS?: boolean;
+  /** Active-speaker cyan glow ring. */
+  isSpeaking?: boolean;
+  /** Remote participant's mic is muted (shows muted icon). */
+  isAudioMuted?: boolean;
+  /** Optional live link metrics for the status chip dot. */
+  bitrateKbps?: number | null;
+  packetLossPercent?: number | null;
+  /** Optional: adds a snapshot button to the action bar. */
+  onSnapshot?: () => void;
+  /** Slot rendered above the video (e.g. a custom annotation layer for the screen feed). */
+  overlaySlot?: React.ReactNode;
+  /** Disable the built-in live telestrator (always off for 'screen' feeds). */
+  enableTelestration?: boolean;
+  /** Increment to wipe every live marking on this feed. */
+  clearSignal?: number;
+  /** Receives the telestration overlay canvas (null on unmount) so the recorder can burn it in. */
+  onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
 }
+
+function readTrackState(stream: MediaStream | null): TrackState {
+  const tracks = stream?.getVideoTracks() ?? [];
+  if (tracks.length === 0) return 'none';
+  const live = tracks.find((t) => t.readyState === 'live');
+  if (!live) return 'ended';
+  if (live.enabled === false) return 'disabled';
+  if (live.muted) return 'muted';
+  return 'live';
+}
+
+type RvfcVideo = HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number; cancelVideoFrameCallback?: (h: number) => void };
+
+const ACTION_BTN =
+  'p-1.5 [@media_(hover:none)]:p-2.5 rounded transition focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400';
 
 export function VideoViewport({
   stream,
@@ -32,9 +86,18 @@ export function VideoViewport({
   onSwapFocus,
   onBroadcastStroke,
   externalStrokes = [],
-  resolutionText,
+  pausedReason = null,
   isPausedForBandwidth = false,
   isPausedByOS = false,
+  isSpeaking = false,
+  isAudioMuted = false,
+  bitrateKbps = null,
+  packetLossPercent = null,
+  onSnapshot,
+  overlaySlot,
+  enableTelestration = true,
+  clearSignal,
+  onCanvasReady,
 }: VideoViewportProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -42,162 +105,253 @@ export function VideoViewport({
   const [isTelestrateActive, setIsTelestrateActive] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isCssFullscreen, setIsCssFullscreen] = useState(false);
+  const [trackState, setTrackState] = useState<TrackState>(() => readTrackState(stream));
+  const [metrics, setMetrics] = useState<{ width: number; height: number; fps?: number }>({ width: 0, height: 0 });
 
-  // Dynamic track metrics directly from live WebRTC MediaStreamTrack settings (Item 6)
-  const [trackMetrics, setTrackMetrics] = useState<{ width: number; height: number; fps: number }>({
-    width: 0,
-    height: 0,
-    fps: 0,
-  });
+  const explicitPause: FeedPauseReason | null =
+    pausedReason ?? (isPausedByOS ? 'os-background' : isPausedForBandwidth ? 'bandwidth' : null);
 
-  // Attach MediaStream to static <video> DOM element (Item 1: Persistent DOM element)
+  // Track state: events (mute/unmute/ended, add/remove track) + 1 s poll, because `track.enabled` fires no event.
   useEffect(() => {
-    const video = videoRef.current;
-    if (video) {
-      if (stream && !isPausedForBandwidth) {
-        if (video.srcObject !== stream) {
-          video.srcObject = stream;
-        }
-        video.play().catch((e) => console.warn('Autoplay prevented or interrupted', e));
-      } else {
-        video.srcObject = null;
-      }
-    }
-  }, [stream, isPausedForBandwidth]);
-
-  // Read dynamic track resolution and framerate every 2 seconds (Item 6)
-  useEffect(() => {
-    if (!stream || isPausedForBandwidth) {
-      setTrackMetrics({ width: 0, height: 0, fps: 0 });
-      return;
-    }
-
-    const checkTrackSettings = () => {
-      const track = stream.getVideoTracks()[0];
-      if (track && track.readyState === 'live') {
-        const settings = track.getSettings();
-        const video = videoRef.current;
-        const w = settings.width || video?.videoWidth || 0;
-        const h = settings.height || video?.videoHeight || 0;
-        const fps = settings.frameRate ? Math.round(settings.frameRate) : 20;
-
-        setTrackMetrics((prev) => {
-          if (prev.width !== w || prev.height !== h || prev.fps !== fps) {
-            return { width: w, height: h, fps };
-          }
-          return prev;
-        });
-      }
+    const update = () => {
+      const next = readTrackState(stream);
+      setTrackState((prev) => (prev === next ? prev : next));
     };
-
-    checkTrackSettings();
-    const interval = setInterval(checkTrackSettings, 2000);
-    return () => clearInterval(interval);
-  }, [stream, isPausedForBandwidth]);
-
-  const handleLoadedMetadata = () => {
-    if (videoRef.current && stream) {
-      const track = stream.getVideoTracks()[0];
-      const settings = track?.getSettings() || {};
-      setTrackMetrics({
-        width: settings.width || videoRef.current.videoWidth || 0,
-        height: settings.height || videoRef.current.videoHeight || 0,
-        fps: settings.frameRate ? Math.round(settings.frameRate) : 20,
+    update();
+    const cleanups: Array<() => void> = [];
+    if (stream) {
+      stream.getVideoTracks().forEach((t) => {
+        t.addEventListener('mute', update);
+        t.addEventListener('unmute', update);
+        t.addEventListener('ended', update);
+        cleanups.push(() => {
+          t.removeEventListener('mute', update);
+          t.removeEventListener('unmute', update);
+          t.removeEventListener('ended', update);
+        });
+      });
+      stream.addEventListener('addtrack', update);
+      stream.addEventListener('removetrack', update);
+      cleanups.push(() => {
+        stream.removeEventListener('addtrack', update);
+        stream.removeEventListener('removetrack', update);
       });
     }
-  };
+    const id = setInterval(update, 1000);
+    return () => {
+      clearInterval(id);
+      cleanups.forEach((fn) => fn());
+    };
+  }, [stream]);
+
+  const hasActiveStream = Boolean(stream) && !explicitPause && trackState === 'live';
+
+  const fallback: FallbackKind = explicitPause
+    ? explicitPause
+    : trackState === 'disabled'
+    ? 'off'
+    : trackState === 'muted'
+    ? 'reconnecting'
+    : 'inactive';
+
+  // Persistent <video>: attach the stream whenever there is one and we are not deliberately paused.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (stream && !explicitPause) {
+      if (video.srcObject !== stream) video.srcObject = stream;
+      video.play().catch((e) => {
+        if ((e as Error)?.name !== 'AbortError') console.warn('Autoplay prevented or interrupted', e);
+      });
+    } else if (video.srcObject) {
+      video.srcObject = null;
+    }
+  }, [stream, explicitPause]);
+
+  // Real resolution + FPS: measured frame cadence (requestVideoFrameCallback) with getSettings() as fallback.
+  const sampleSettings = useCallback(
+    (measuredFps?: number) => {
+      const video = videoRef.current;
+      const track = stream?.getVideoTracks()[0];
+      if (!video || !track) return;
+      const s = track.getSettings?.() ?? {};
+      const width = s.width || video.videoWidth || 0;
+      const height = s.height || video.videoHeight || 0;
+      const settingsFps = typeof s.frameRate === 'number' && Number.isFinite(s.frameRate) && s.frameRate > 0 ? s.frameRate : undefined;
+      const raw = measuredFps ?? settingsFps;
+      const fps = raw !== undefined && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : undefined;
+      setMetrics((prev) => (prev.width === width && prev.height === height && prev.fps === fps ? prev : { width, height, fps }));
+    },
+    [stream]
+  );
+
+  useEffect(() => {
+    const video = videoRef.current as RvfcVideo | null;
+    if (!video || !stream || !hasActiveStream) {
+      setMetrics((prev) => (prev.width === 0 && prev.height === 0 && prev.fps === undefined ? prev : { width: 0, height: 0 }));
+      return;
+    }
+    let frames = 0;
+    let windowStart = performance.now();
+    let handle: number | undefined;
+    const canMeasure = typeof video.requestVideoFrameCallback === 'function';
+    const onFrame = () => {
+      frames++;
+      handle = video.requestVideoFrameCallback!(onFrame);
+    };
+    if (canMeasure) handle = video.requestVideoFrameCallback!(onFrame);
+    sampleSettings();
+    const id = setInterval(() => {
+      const now = performance.now();
+      const dt = (now - windowStart) / 1000;
+      const measured = canMeasure && frames > 0 && dt > 0 ? frames / dt : undefined;
+      frames = 0;
+      windowStart = now;
+      sampleSettings(measured);
+    }, 2000);
+    return () => {
+      clearInterval(id);
+      if (canMeasure && handle !== undefined) video.cancelVideoFrameCallback?.(handle);
+    };
+  }, [stream, hasActiveStream, sampleSettings]);
 
   const toggleFullscreen = () => {
-    if (!containerRef.current) return;
-    if (typeof containerRef.current.requestFullscreen === 'function') {
+    const el = containerRef.current;
+    if (!el) return;
+    if (isCssFullscreen) {
+      setIsCssFullscreen(false);
+      setIsFullscreen(false);
+      return;
+    }
+    if (typeof el.requestFullscreen === 'function') {
       if (!document.fullscreenElement) {
-        containerRef.current.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => {
-          setIsCssFullscreen(true);
-          setIsFullscreen(true);
-        });
+        el.requestFullscreen()
+          .then(() => setIsFullscreen(true))
+          .catch(() => {
+            setIsCssFullscreen(true);
+            setIsFullscreen(true);
+          });
       } else {
-        document.exitFullscreen().then(() => {
-          setIsFullscreen(false);
-          setIsCssFullscreen(false);
-        }).catch(console.warn);
+        document.exitFullscreen().then(() => setIsFullscreen(false)).catch(console.warn);
       }
     } else {
-      // iPhone Safari does not support Element.requestFullscreen() on arbitrary divs
-      const nextCss = !isCssFullscreen;
-      setIsCssFullscreen(nextCss);
-      setIsFullscreen(nextCss);
+      // iPhone Safari: no Element.requestFullscreen() on arbitrary divs -> CSS fullscreen
+      setIsCssFullscreen(true);
+      setIsFullscreen(true);
     }
   };
 
   useEffect(() => {
-    const handleFullscreenChange = () => {
-      if (!document.fullscreenElement) {
+    const onChange = () => {
+      if (!document.fullscreenElement) setIsFullscreen((f) => (isCssFullscreen ? f : false));
+    };
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, [isCssFullscreen]);
+
+  useEffect(() => {
+    if (!isCssFullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsCssFullscreen(false);
         setIsFullscreen(false);
       }
     };
-    document.addEventListener('fullscreenchange', handleFullscreenChange);
-    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
-  }, []);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isCssFullscreen]);
 
-  const hasActiveStream = Boolean(stream && !isPausedForBandwidth && stream.getVideoTracks().length > 0);
+  // ---- Status chip ----
+  const chipState: { text: string; dot: string } = hasActiveStream
+    ? { text: 'LIVE', dot: 'bg-emerald-400 motion-safe:animate-pulse' }
+    : fallback === 'bandwidth'
+    ? { text: 'Paused · BW', dot: 'bg-amber-400' }
+    : fallback === 'os-background'
+    ? { text: 'Paused · phone', dot: 'bg-amber-400' }
+    : fallback === 'reconnecting'
+    ? { text: 'Reconnecting', dot: 'bg-amber-400 motion-safe:animate-pulse' }
+    : fallback === 'off'
+    ? { text: 'Camera off', dot: 'bg-slate-500' }
+    : { text: 'Inactive', dot: 'bg-rose-500' };
+
+  const resText = hasActiveStream ? formatResolution(metrics.width, metrics.height, metrics.fps) : '';
+  const bitrateText = hasActiveStream ? formatBitrate(bitrateKbps) : '';
+  const hasLinkMetrics = hasActiveStream && (bitrateText !== '' || (packetLossPercent !== null && Number.isFinite(packetLossPercent)));
+  const lossDot =
+    packetLossPercent === null || !Number.isFinite(packetLossPercent)
+      ? 'bg-slate-500'
+      : packetLossPercent > 5
+      ? 'bg-rose-500'
+      : packetLossPercent > 2
+      ? 'bg-amber-400'
+      : 'bg-emerald-400';
+
+  const showTelestrator = hasActiveStream && enableTelestration && feedType !== 'screen';
 
   return (
     <div
       ref={containerRef}
+      data-feed={feedType}
       className={`relative group bg-clinical-dark border rounded-xl overflow-hidden flex items-center justify-center transition-all duration-200 select-none ${
         isCssFullscreen
           ? 'fixed inset-0 z-[9999] w-screen h-screen bg-black rounded-none border-none'
           : isPrimary
           ? 'w-full h-full border-clinical-accent/40 shadow-2xl'
           : 'w-full h-44 sm:h-52 border-slate-700/60 hover:border-clinical-accent/70 cursor-pointer'
-      }`}
+      } ${isSpeaking && !isAudioMuted ? 'ring-2 ring-cyan-400 shadow-[0_0_18px_rgba(34,211,238,0.55)]' : ''}`}
       onClick={!isPrimary && onSwapFocus ? onSwapFocus : undefined}
     >
-      {/* 
-        STATIC <video> ELEMENT (Item 1):
-        Kept continuously mounted in the DOM. 
-        Visibility is toggled via CSS classes rather than unmounting, avoiding black flash!
-      */}
+      {/* Persistent <video>: never unmounted, only hidden, so there is no black flash on swap/resume. */}
       <video
         ref={videoRef}
         autoPlay
         playsInline
         muted
-        onLoadedMetadata={handleLoadedMetadata}
-        className={`w-full h-full object-contain transition-transform duration-150 ${
-          isMirrored ? 'scale-x-[-1]' : ''
-        } ${hasActiveStream ? 'block' : 'hidden'}`}
+        aria-label={`${label} video`}
+        className={`w-full h-full object-contain transition-transform duration-150 ${isMirrored ? 'scale-x-[-1]' : ''} ${
+          hasActiveStream ? 'block' : 'hidden'
+        }`}
       />
 
-      {/* Clean INACTIVE Fallback State (Item 3 & Safari Background Detection) */}
+      {/* Fallback state: never a frozen frame */}
       {!hasActiveStream && (
-        <div className="flex flex-col items-center justify-center p-6 text-slate-400 text-center animate-fadeIn">
-          {isPausedByOS ? (
+        <div className="flex flex-col items-center justify-center p-6 text-slate-400 text-center animate-fadeIn" role="status">
+          {fallback === 'os-background' ? (
             <>
-              <AlertCircle className="w-10 h-10 mb-2 text-amber-400 animate-pulse" />
-              <p className="text-xs font-bold uppercase tracking-wider text-amber-300">Paused by iOS (Backgrounded)</p>
-              <p className="text-[10px] text-slate-400 mt-0.5">Mobile clinician switched apps or locked phone. Stream will resume upon return.</p>
+              <AlertCircle className="w-10 h-10 mb-2 text-amber-400 motion-safe:animate-pulse" aria-hidden="true" />
+              <p className="text-sm font-bold uppercase tracking-wider text-amber-300">Paused (phone backgrounded)</p>
+              <p className="text-xs text-slate-400 mt-0.5">The phone switched apps or locked. Video resumes when it returns.</p>
             </>
-          ) : isPausedForBandwidth ? (
+          ) : fallback === 'bandwidth' ? (
             <>
-              <AlertCircle className="w-10 h-10 mb-2 opacity-50 text-amber-400 animate-pulse" />
-              <p className="text-xs font-bold uppercase tracking-wider text-amber-300">Paused for Bandwidth</p>
-              <p className="text-[10px] text-slate-400 mt-0.5">Stream temporarily throttled to guarantee clinical audio</p>
+              <AlertCircle className="w-10 h-10 mb-2 text-amber-400 motion-safe:animate-pulse" aria-hidden="true" />
+              <p className="text-sm font-bold uppercase tracking-wider text-amber-300">Paused for bandwidth</p>
+              <p className="text-xs text-slate-400 mt-0.5">Throttled to protect clinical audio. Resumes automatically.</p>
+            </>
+          ) : fallback === 'reconnecting' ? (
+            <>
+              <Loader2 className="w-10 h-10 mb-2 text-amber-400 motion-safe:animate-spin" aria-hidden="true" />
+              <p className="text-sm font-bold uppercase tracking-wider text-amber-300">Reconnecting</p>
+              <p className="text-xs text-slate-400 mt-0.5">Waiting for video frames from {label}.</p>
+            </>
+          ) : fallback === 'off' ? (
+            <>
+              <VideoOff className="w-10 h-10 mb-2 text-slate-500" aria-hidden="true" />
+              <p className="text-sm font-semibold uppercase tracking-wider text-slate-300">{label} camera off</p>
             </>
           ) : (
             <>
-              <VideoOff className="w-10 h-10 mb-2 opacity-40 text-slate-500" />
-              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">{label} Inactive</p>
-              <p className="text-[10px] text-slate-500 mt-0.5">Camera disconnected or awaiting device stream</p>
+              <VideoOff className="w-10 h-10 mb-2 opacity-40 text-slate-500" aria-hidden="true" />
+              <p className="text-sm font-semibold uppercase tracking-wider text-slate-400">{label} inactive</p>
+              <p className="text-xs text-slate-500 mt-0.5">Camera disconnected or awaiting device stream</p>
             </>
           )}
         </div>
       )}
 
-      {/* Live Telestrator Overlay (Active only when stream is active) */}
-      {hasActiveStream && (
+      {showTelestrator && (
         <LiveTelestrator
-          feedType={feedType}
+          feedType={feedType as VideoFeedType}
           videoRef={videoRef}
           containerRef={containerRef}
           isMirrored={isMirrored}
@@ -207,87 +361,116 @@ export function VideoViewport({
           currentUserName={currentUserName}
           onBroadcastStroke={onBroadcastStroke}
           externalStrokes={externalStrokes}
+          clearSignal={clearSignal}
+          onCanvasReady={onCanvasReady}
         />
       )}
 
-      {/* Top Overlay Badge with Dynamic Track Metrics (Item 6) */}
-      <div className="absolute top-2 left-2 z-30 flex items-center gap-1.5 bg-slate-900/80 backdrop-blur-md px-2.5 py-1 rounded-md border border-slate-700/60 text-xs text-slate-200">
-        <span className={`w-2 h-2 rounded-full ${hasActiveStream ? 'bg-emerald-400 animate-pulse' : 'bg-rose-500'}`} />
-        <span className="font-semibold tracking-wide">{label}</span>
-        {trackMetrics.width > 0 ? (
-          <span className="text-[10px] text-cyan-400 font-mono ml-1 font-bold">
-            {trackMetrics.width}x{trackMetrics.height} @ {trackMetrics.fps}fps
-          </span>
-        ) : resolutionText ? (
-          <span className="text-[10px] text-slate-400 font-mono ml-1">{resolutionText}</span>
-        ) : null}
+      {overlaySlot}
+
+      {/* Always-visible status chip */}
+      <div className="absolute top-2 left-2 z-30 max-w-[calc(100%-1rem)] flex items-center gap-1.5 bg-slate-900/85 backdrop-blur-md px-2.5 py-1 rounded-md border border-slate-700/60 text-xs text-slate-200">
+        <span className={`w-2 h-2 rounded-full shrink-0 ${chipState.dot}`} aria-hidden="true" />
+        <span className="font-semibold tracking-wide truncate">{label}</span>
+        <span className={`shrink-0 font-bold ${hasActiveStream ? 'text-emerald-300' : 'text-amber-300'}`}>{chipState.text}</span>
+        {resText && <span className="shrink-0 text-cyan-300 font-mono font-bold">{resText}</span>}
+        {bitrateText && <span className="hidden sm:inline shrink-0 text-slate-400 font-mono">{bitrateText}</span>}
+        {hasLinkMetrics && (
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${lossDot}`}
+            title={
+              packetLossPercent !== null && Number.isFinite(packetLossPercent)
+                ? `Packet loss ${packetLossPercent.toFixed(1)}%`
+                : 'Link quality'
+            }
+            role="img"
+            aria-label={
+              packetLossPercent !== null && Number.isFinite(packetLossPercent)
+                ? `Packet loss ${packetLossPercent.toFixed(1)} percent`
+                : 'Link quality unknown'
+            }
+          />
+        )}
       </div>
 
-      {/* Quick Controls overlay on hover or primary */}
-      {hasActiveStream && (
-        <div className="absolute top-2 right-2 z-30 flex items-center gap-1 bg-slate-900/80 backdrop-blur-md p-1 rounded-md border border-slate-700/60 opacity-0 group-hover:opacity-100 transition-opacity">
-          {/* Mirror Flip Button (Minor Polish #1) */}
-          <button
-            title="Toggle Horizontal Mirror"
-            onClick={(e) => {
-              e.stopPropagation();
-              setIsMirrored(!isMirrored);
-            }}
-            className={`p-1.5 rounded transition ${
-              isMirrored ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <FlipHorizontal className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Telestrator Laser Toggle */}
-          <button
-            title={isTelestrateActive ? 'Telestration Laser: Active' : 'Telestration Laser: Off'}
-            onClick={(e) => {
-              e.stopPropagation();
-              setIsTelestrateActive(!isTelestrateActive);
-            }}
-            className={`p-1.5 rounded transition ${
-              isTelestrateActive ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <Crosshair className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Swap Focus button if thumbnail */}
-          {!isPrimary && onSwapFocus && (
-            <button
-              title="Focus this camera"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSwapFocus();
-              }}
-              className="p-1.5 rounded text-slate-400 hover:text-white transition"
-            >
-              <Eye className="w-3.5 h-3.5" />
-            </button>
-          )}
-
-          {/* Fullscreen Button */}
-          <button
-            title="Toggle Fullscreen"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleFullscreen();
-            }}
-            className="p-1.5 rounded text-slate-400 hover:text-white transition"
-          >
-            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-          </button>
+      {/* Remote muted icon */}
+      {isAudioMuted && (
+        <div
+          className="absolute bottom-2 left-2 z-30 flex items-center gap-1 bg-rose-950/90 border border-rose-800 text-rose-200 px-2 py-1 rounded-md text-xs font-semibold"
+          role="img"
+          aria-label={`${label} microphone is muted`}
+        >
+          <MicOff className="w-3.5 h-3.5" aria-hidden="true" /> Muted
         </div>
       )}
 
-      {/* Bottom Swap Prompt for Thumbnails */}
-      {!isPrimary && onSwapFocus && (
-        <div className="absolute bottom-2 inset-x-2 z-30 text-center opacity-0 group-hover:opacity-100 transition-opacity">
-          <span className="text-[10px] bg-slate-900/90 text-cyan-400 px-2 py-0.5 rounded border border-cyan-500/30">
-            Click to Make Primary View
-          </span>
+      {/* Action bar: hover/focus on desktop, persistent + larger targets on touch */}
+      {(hasActiveStream || (!isPrimary && onSwapFocus)) && (
+        <div
+          className="absolute bottom-2 right-2 z-30 flex items-center gap-1 bg-slate-900/85 backdrop-blur-md p-1 rounded-md border border-slate-700/60 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media_(hover:none)]:opacity-100 transition-opacity"
+          role="toolbar"
+          aria-label={`${label} controls`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {hasActiveStream && (
+            <>
+              <button
+                type="button"
+                aria-label="Toggle horizontal mirror"
+                aria-pressed={isMirrored}
+                title="Toggle horizontal mirror"
+                onClick={() => setIsMirrored((m) => !m)}
+                className={`${ACTION_BTN} ${isMirrored ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-300 hover:text-white'}`}
+              >
+                <FlipHorizontal className="w-4 h-4" />
+              </button>
+              {showTelestrator && (
+                <button
+                  type="button"
+                  aria-label={isTelestrateActive ? 'Telestration on - click to turn off' : 'Telestration off - click to turn on'}
+                  aria-pressed={isTelestrateActive}
+                  title={isTelestrateActive ? 'Telestration: on' : 'Telestration: off'}
+                  onClick={() => setIsTelestrateActive((a) => !a)}
+                  className={`${ACTION_BTN} ${isTelestrateActive ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-300 hover:text-white'}`}
+                >
+                  <Crosshair className="w-4 h-4" />
+                </button>
+              )}
+              {onSnapshot && (
+                <button
+                  type="button"
+                  aria-label={`Capture snapshot of ${label}`}
+                  title="Capture snapshot"
+                  onClick={onSnapshot}
+                  className={`${ACTION_BTN} text-slate-300 hover:text-white`}
+                >
+                  <Camera className="w-4 h-4" />
+                </button>
+              )}
+            </>
+          )}
+          {!isPrimary && onSwapFocus && (
+            <button
+              type="button"
+              aria-label={`Make ${label} the primary view`}
+              title="Make primary view"
+              onClick={onSwapFocus}
+              className={`${ACTION_BTN} text-slate-300 hover:text-white`}
+            >
+              <Eye className="w-4 h-4" />
+            </button>
+          )}
+          {hasActiveStream && (
+            <button
+              type="button"
+              aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+              title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+              onClick={toggleFullscreen}
+              className={`${ACTION_BTN} text-slate-300 hover:text-white`}
+            >
+              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -1,510 +1,908 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
-import { useParams, useSearchParams, useRouter } from 'next/navigation';
-import {
-  ParticipantRole,
-  VideoFeedType,
-  FreezeFramePayload,
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useParams, useRouter } from 'next/navigation';
+import { Eraser, Volume2, VolumeX } from 'lucide-react';
+import type {
   ChatMessage,
-  TelestrationStroke,
   DentalBadge,
+  FreezeFramePayload,
+  LinkState,
+  Participant,
+  TelestrationStroke,
+  VideoFeedType,
 } from '@/lib/webrtc-types';
+import type { RecordingStatePayload } from '@/lib/protocol';
+import { clearStoredRoomToken, createInvite, createPairing, getStoredRoomToken, postAudit, revokePairing } from '@/lib/api-client';
 import { useWebRTC } from '@/hooks/useWebRTC';
-import { useDeviceEnumeration, stopMediaStream } from '@/hooks/useDeviceEnumeration';
+import { useDeviceEnumeration } from '@/hooks/useDeviceEnumeration';
 import { useBandwidthMonitor } from '@/hooks/useBandwidthMonitor';
-import { SessionHeader } from '@/components/communication/SessionHeader';
+import { useAudioOutput } from '@/hooks/useAudioOutput';
+import { useScreenShare } from '@/hooks/useScreenShare';
+import { useCasePersistence } from '@/hooks/useCasePersistence';
+import { useLocalRecorder } from '@/hooks/useLocalRecorder';
+import { useLiveKitTransport } from '@/hooks/useLiveKitTransport';
+import { useSessionTimer } from '@/hooks/useSessionTimer';
+import { usePreference } from '@/lib/persistence/prefs';
+import { exportCasePdf, downloadBytes } from '@/lib/pdf-export';
+import { captureTrackFrame } from '@/lib/webrtc/snapshot-transfer';
+import { SessionHeader, type PeerLink, type PeerLinkState } from '@/components/communication/SessionHeader';
+import { InCallChat } from '@/components/communication/InCallChat';
 import { LowBandwidthBanner } from '@/components/clinical/LowBandwidthBanner';
 import { MultiFeedDashboard } from '@/components/clinical/MultiFeedDashboard';
-import { FreezeAnnotateStudio } from '@/components/telestration/FreezeAnnotateStudio';
-import { MobilePairingModal } from '@/components/clinical/MobilePairingModal';
+import type { FeedPauseReason, ViewportFeedType } from '@/components/clinical/VideoViewport';
+import { MobilePairingModal, type PairingInfo } from '@/components/clinical/MobilePairingModal';
 import { IntraoralCamManager } from '@/components/clinical/IntraoralCamManager';
 import { CaseGalleryDrawer } from '@/components/clinical/CaseGalleryDrawer';
-import { InCallChat } from '@/components/communication/InCallChat';
-import { Volume2, VolumeX } from 'lucide-react';
+import { WrapUpModal } from '@/components/clinical/WrapUpModal';
+import { ReconnectOverlay } from '@/components/clinical/ReconnectOverlay';
+import { ShutterFlash } from '@/components/clinical/ShutterFlash';
+import { SettingsPanel } from '@/components/clinical/SettingsPanel';
+import { FreezeAnnotateStudio } from '@/components/telestration/FreezeAnnotateStudio';
+import { RecordingControls } from '@/components/recording/RecordingControls';
+import { RecordingHud } from '@/components/recording/RecordingHud';
+import { RecoveryBanner } from '@/components/recording/RecoveryBanner';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
+import { HardwareFixCard } from '@/components/ui/HardwareFixCard';
+import { ShortcutsLegend } from '@/components/ui/ShortcutsLegend';
+import { useToast } from '@/components/ui/Toast';
+import { JoinErrorScreen, NoTokenScreen, RoomLoading } from './_components/RoomGate';
+import { useLocalHardware } from './_hooks/useLocalHardware';
+
+const FEEDS: VideoFeedType[] = ['intraoral', 'webcam', 'mobile', 'senior-cam'];
+const SFU_REQUESTED = process.env.NEXT_PUBLIC_MEDIA_TRANSPORT === 'sfu';
+const toPeerState = (l: LinkState): PeerLinkState => (l === 'none' ? 'absent' : l);
+const isTyping = (t: EventTarget | null) => {
+  const el = t as HTMLElement | null;
+  return !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+};
 
 export default function ClinicalRoomPage() {
   const params = useParams();
-  const searchParams = useSearchParams();
-  const router = useRouter();
-
-  const roomId = (params.roomId as string) || 'CASE-DEMO';
-  const role: ParticipantRole = (searchParams.get('role') as ParticipantRole) || 'junior-dentist';
-  const participantName = searchParams.get('name') || (role === 'junior-dentist' ? 'Junior Clinician' : 'Senior Specialist');
-
-  // Safari Audio Autoplay unlock gesture state
-  const [isAudioUnlocked, setIsAudioUnlocked] = useState(false);
-  const audioContextRef = React.useRef<AudioContext | null>(null);
+  const roomId = String((params as { roomId?: string }).roomId ?? '').toUpperCase();
+  // undefined = not read yet (sessionStorage is client-only), null = no token for this room
+  const [token, setToken] = useState<string | null | undefined>(undefined);
 
   useEffect(() => {
-    // Detect if Web Audio / Autoplay is permitted or suspended
-    try {
-      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-      if (AudioContextClass) {
-        const ctx = new AudioContextClass();
-        audioContextRef.current = ctx;
-        if (ctx.state === 'running') {
-          setIsAudioUnlocked(true);
-        } else {
-          setIsAudioUnlocked(false);
-        }
-      } else {
-        setIsAudioUnlocked(true);
-      }
-    } catch {
-      setIsAudioUnlocked(false);
-    }
-  }, []);
+    setToken(getStoredRoomToken(roomId));
+  }, [roomId]);
 
-  const unlockAudioContext = () => {
-    try {
-      // Resume existing or new audio context on user gesture
-      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
-        audioContextRef.current.resume().then(() => setIsAudioUnlocked(true)).catch(() => setIsAudioUnlocked(true));
-      } else {
-        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-        if (AudioContextClass) {
-          const ctx = new AudioContextClass();
-          audioContextRef.current = ctx;
-          ctx.resume().then(() => setIsAudioUnlocked(true)).catch(() => setIsAudioUnlocked(true));
-        } else {
-          setIsAudioUnlocked(true);
-        }
-      }
-      // Un-pause any attached DOM audio elements
-      document.querySelectorAll('audio').forEach((el) => {
-        el.play().catch(console.warn);
-      });
-    } catch {
-      setIsAudioUnlocked(true);
-    }
-  };
+  if (token === undefined) return <RoomLoading />;
+  if (!token) return <NoTokenScreen roomId={roomId} />;
+  return (
+    <ErrorBoundary label="consultation room" className="flex-1">
+      <RoomSession roomId={roomId} token={token} />
+    </ErrorBoundary>
+  );
+}
 
-  // Modals and Drawers
+function RoomSession({ roomId, token }: { roomId: string; token: string }) {
+  const router = useRouter();
+  const toast = useToast();
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+
+  // ---- persistence + preferences ------------------------------------------
+  const persistence = useCasePersistence(roomId);
+  const [snapshotBehaviour] = usePreference('snapshotBehaviour');
+  const [shutterSound] = usePreference('shutterSound');
+  const snapshotsRef = useRef<FreezeFramePayload[]>([]);
+  snapshotsRef.current = persistence.snapshots;
+  const behaviourRef = useRef(snapshotBehaviour);
+  behaviourRef.current = snapshotBehaviour;
+
+  // ---- UI state -------------------------------------------------------------
   const [isMobileModalOpen, setIsMobileModalOpen] = useState(false);
   const [isDeviceModalOpen, setIsDeviceModalOpen] = useState(false);
   const [isGalleryOpen, setIsGalleryOpen] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [isRecordingOpen, setIsRecordingOpen] = useState(false);
+  const [isWrapUpOpen, setIsWrapUpOpen] = useState(false);
+  const [pdfExported, setPdfExported] = useState(false);
   const [activeFreezeSnapshot, setActiveFreezeSnapshot] = useState<FreezeFramePayload | null>(null);
-
-  // Case gallery state
-  const [caseSnapshots, setCaseSnapshots] = useState<FreezeFramePayload[]>([]);
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
-
-  // Incoming external telestration strokes
+  const isChatOpenRef = useRef(false);
+  isChatOpenRef.current = isChatOpen;
+  const [shutterCount, setShutterCount] = useState(0);
+  const [clearSignal, setClearSignal] = useState(0);
   const [externalStrokes, setExternalStrokes] = useState<TelestrationStroke[]>([]);
-  const [freezeAnnotationUpdate, setFreezeAnnotationUpdate] = useState<{
-    snapshotId: string;
-    strokes: TelestrationStroke[];
-    badges: DentalBadge[];
-  } | null>(null);
+  const [freezeAnnotationUpdate, setFreezeAnnotationUpdate] = useState<{ snapshotId: string; strokes: TelestrationStroke[]; badges: DentalBadge[] } | null>(null);
+  const [pairing, setPairing] = useState<PairingInfo | null>(null);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairingError, setPairingError] = useState<string | null>(null);
+  const [retryingDevice, setRetryingDevice] = useState(false);
 
-  // Hardware device manager
-  const {
-    videoDevices,
-    selectedWebcamId,
-    selectedIntraoralId,
-    setSelectedWebcamId,
-    setSelectedIntraoralId,
-    refreshDevices,
-    acquireCameraWithFallback,
-    usbContentionWarning,
-  } = useDeviceEnumeration();
+  // Safari audio autoplay unlock
+  const [isAudioUnlocked, setIsAudioUnlocked] = useState(true);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  useEffect(() => {
+    try {
+      const AC = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      audioContextRef.current = ctx;
+      setIsAudioUnlocked(ctx.state === 'running');
+    } catch {
+      setIsAudioUnlocked(false);
+    }
+    return () => {
+      audioContextRef.current?.close().catch(() => undefined);
+      audioContextRef.current = null;
+    };
+  }, []);
+  const unlockAudio = () => {
+    const ctx = audioContextRef.current;
+    const done = () => setIsAudioUnlocked(true);
+    if (ctx && ctx.state === 'suspended') ctx.resume().then(done).catch(done);
+    else done();
+    document.querySelectorAll('audio').forEach((el) => el.play().catch(() => undefined));
+  };
 
-  // WebRTC Client hook
+  // ---- devices + audio output ----------------------------------------------
+  const devices = useDeviceEnumeration();
+  const audioOut = useAudioOutput();
+  const { registerElement: registerAudioElement, unregisterElement: unregisterAudioElement } = audioOut;
+
+  // ---- transport selection (SFU only when configured AND the server has LiveKit) --
+  const [sfuAvailable, setSfuAvailable] = useState(false);
+  const [sfuFailed, setSfuFailed] = useState(false);
+  const useSfu = SFU_REQUESTED && sfuAvailable && !sfuFailed;
+
+  const selfRef = useRef<{ id: string; name: string; role: string } | null>(null);
+
+  const handleSnapshotReceived = useCallback(
+    (payload: FreezeFramePayload) => {
+      const isNew = !snapshotsRef.current.some((s) => s.id === payload.id);
+      persistence.upsertSnapshot(payload);
+      const mine = payload.capturedBy?.id === selfRef.current?.id;
+      if (isNew) {
+        const n = snapshotsRef.current.length + 1;
+        if (mine) {
+          setShutterCount((c) => c + 1);
+          toastRef.current.success(`Snapshot #${n} saved`, 'Added to the case gallery.');
+          void postAudit(roomId, 'snapshot_captured', { feedType: payload.feedType });
+        } else {
+          toastRef.current.info(`Snapshot #${n} received`, `From ${payload.capturedBy?.name ?? 'your colleague'}.`);
+        }
+      }
+      if (behaviourRef.current === 'open-studio') setActiveFreezeSnapshot(payload);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [roomId, persistence.upsertSnapshot]
+  );
+
+  const rtc = useWebRTC({
+    roomId,
+    token,
+    disableP2PMedia: useSfu,
+    registerAudioElement,
+    unregisterAudioElement,
+    onSnapshotReceived: handleSnapshotReceived,
+    onSnapshotSendFailed: (_id, reason) => toastRef.current.error('Snapshot not delivered', `Saved locally, but the colleague did not receive it (${reason}).`),
+    onStrokeReceived: (stroke) => setExternalStrokes((prev) => [...prev.slice(-30), stroke]),
+    onClearStrokes: () => {
+      setExternalStrokes([]);
+      setClearSignal((c) => c + 1);
+    },
+    onChatMessageReceived: (msg: ChatMessage) => {
+      persistence.appendChat(msg);
+      if (!isChatOpenRef.current && msg.senderId !== selfRef.current?.id) setUnreadChatCount((c) => c + 1);
+    },
+    onPairingRevoked: () => toastRef.current.warning('Pairing revoked', 'The mobile companion was unpaired.'),
+  });
   const {
-    isConnected,
+    socket,
+    self,
+    role,
+    joinError,
     participants,
-    remoteFeeds,
-    webcamStream,
-    setWebcamStream,
-    intraoralStream,
-    setIntraoralStream,
-    audioStream,
-    setAudioStream,
+    isConnected,
     isAudioMuted,
     toggleAudio,
     triggerSnapshot,
+    shareSnapshot,
     broadcastStroke,
     broadcastClear,
     sendChatMessage,
     broadcastTier,
-    connectionWarning,
-    serverConfig,
-    socket,
+    remoteTier,
+    applySenderTier,
+    getPeerConnections,
+    peerConnectionStates,
+    seniorLinkState,
+    mobileLinkState,
+    forceReconnect,
+    recordingState,
+    emitRecordingState,
+    mobileDeviceStatus,
     isMobileBackgrounded,
-    iceConnectionState,
-  } = useWebRTC({
+    remoteMediaStates,
+    speakingPeers,
+    remoteAudioStreams,
+    remoteScreen,
+    setScreenStream,
+    setWebcamStream,
+    setIntraoralStream,
+    setAudioStream,
+    webcamStream,
+    intraoralStream,
+    audioStream,
+    connectionWarning,
+    isLiveKitAvailable,
+  } = rtc;
+  selfRef.current = self;
+  const isJunior = role === 'junior-dentist';
+
+  useEffect(() => {
+    setSfuAvailable(isLiveKitAvailable);
+  }, [isLiveKitAvailable]);
+
+  const livekit = useLiveKitTransport({
+    enabled: useSfu && !!self,
     roomId,
-    role,
-    participantName,
-    onSnapshotReceived: (payload) => {
-      console.log('[Room] Received high-res snapshot payload:', payload.id);
-      setActiveFreezeSnapshot(payload);
-      setCaseSnapshots((prev) => [payload, ...prev.filter((s) => s.id !== payload.id)]);
-    },
-    onStrokeReceived: (stroke) => {
-      setExternalStrokes((prev) => [...prev.slice(-30), stroke]);
-    },
-    onClearStrokes: () => {
-      setExternalStrokes([]);
-    },
-    onChatMessageReceived: (msg) => {
-      setChatMessages((prev) => [...prev, msg]);
-      if (!isChatOpen) {
-        setUnreadChatCount((c) => c + 1);
-      }
-    },
-    onTierChanged: (tier) => {
-      console.log('[Room] Bandwidth tier adjusted across peers to:', tier);
+    isLiveKitAvailable,
+    selfRole: role,
+    webcamStream,
+    intraoralStream,
+    audioStream,
+    onFatalError: (message) => {
+      setSfuFailed(true);
+      toastRef.current.warning('Switched to direct connection', message);
     },
   });
+  const sfuActive = useSfu && livekit.isActive;
 
-  // Listen to collaborative annotation updates during freeze mode
+  // ---- hardware -------------------------------------------------------------
+  const hardware = useLocalHardware({
+    role,
+    devices,
+    isAudioMuted,
+    setWebcamStream,
+    setIntraoralStream,
+    setAudioStream,
+    onCameraLost: (kind) =>
+      toastRef.current.error(kind === 'intraoral' ? 'USB intraoral camera disconnected' : 'Webcam disconnected', 'Plug it back in, then press Retry or pick it in Device settings.'),
+  });
+  const { releaseAll } = hardware;
+  const { lastError, clearError } = devices;
+
+  const handleRetryDevice = useCallback(async () => {
+    setRetryingDevice(true);
+    try {
+      await hardware.retryDevice();
+    } finally {
+      setRetryingDevice(false);
+    }
+  }, [hardware]);
+
+  // ---- screen share ---------------------------------------------------------
+  const screen = useScreenShare();
+  const { screenStream: localScreenStream, error: screenError } = screen;
+  useEffect(() => {
+    setScreenStream(localScreenStream);
+  }, [localScreenStream, setScreenStream]);
+  useEffect(() => {
+    if (screenError) toastRef.current.warning('Screen sharing unavailable', screenError.message);
+  }, [screenError]);
+  const toggleScreenShare = useCallback(() => {
+    if (screen.screenStream) screen.stop();
+    else void screen.start();
+  }, [screen]);
+
+  // ---- bandwidth ------------------------------------------------------------
+  const monitor = useBandwidthMonitor({ getPeerConnections, applySenderTier, remoteTier, onTierChange: broadcastTier, socket });
+  const prevTierRef = useRef(monitor.effectiveTier);
+  useEffect(() => {
+    const order = { optimal: 0, moderate: 1, critical: 2 } as const;
+    const prev = prevTierRef.current;
+    prevTierRef.current = monitor.effectiveTier;
+    if (order[monitor.effectiveTier] > order[prev]) {
+      toastRef.current.warning(
+        monitor.effectiveTier === 'critical' ? 'Very weak connection' : 'Connection weakened',
+        monitor.effectiveTier === 'critical' ? 'Audio is prioritised; secondary video feeds are paused.' : 'Video quality was reduced to keep the call stable.'
+      );
+    } else if (order[monitor.effectiveTier] < order[prev] && monitor.effectiveTier === 'optimal') {
+      toastRef.current.success('Connection recovered', 'Full quality restored.');
+    }
+  }, [monitor.effectiveTier]);
+
+  // ---- link states ---------------------------------------------------------
+  const juniorLinkState: LinkState = useMemo(() => {
+    const info = Object.values(peerConnectionStates).find((i) => i.role === 'junior-dentist');
+    return info?.link ?? 'none';
+  }, [peerConnectionStates]);
+
+  const links: PeerLink[] = useMemo(() => {
+    if (isJunior) {
+      return [
+        { label: 'Specialist', state: toPeerState(seniorLinkState) },
+        { label: 'Mobile', state: toPeerState(mobileLinkState) },
+      ];
+    }
+    const l: PeerLink[] = [{ label: 'Junior', state: toPeerState(juniorLinkState) }];
+    if (mobileLinkState !== 'none') l.push({ label: 'Mobile', state: toPeerState(mobileLinkState) });
+    return l;
+  }, [isJunior, seniorLinkState, mobileLinkState, juniorLinkState]);
+
+  const troubleLinks = useMemo(
+    () =>
+      (isJunior
+        ? [
+            { target: 'Specialist', link: seniorLinkState, peerRole: 'senior-doctor' as const },
+            { target: 'Mobile companion', link: mobileLinkState, peerRole: 'mobile-cam' as const },
+          ]
+        : [
+            { target: 'Junior clinician', link: juniorLinkState, peerRole: 'junior-dentist' as const },
+            { target: 'Mobile companion', link: mobileLinkState, peerRole: 'mobile-cam' as const },
+          ]
+      ).filter((t) => t.link === 'reconnecting' || t.link === 'failed'),
+    [isJunior, seniorLinkState, mobileLinkState, juniorLinkState]
+  );
+  const troubleKey = troubleLinks.map((t) => t.target).join('|');
+  const [troubleSince, setTroubleSince] = useState<Record<string, number>>({});
+  useEffect(() => {
+    const names = troubleKey ? troubleKey.split('|') : [];
+    setTroubleSince((prev) => {
+      const next: Record<string, number> = {};
+      names.forEach((n) => (next[n] = prev[n] ?? Date.now()));
+      const same = Object.keys(next).length === Object.keys(prev).length && names.every((n) => n in prev);
+      return same ? prev : next;
+    });
+  }, [troubleKey]);
+  const firstTrouble = troubleLinks[0];
+
+  // ---- toasts: peers joining / leaving ---------------------------------------
+  const knownPeersRef = useRef<Map<string, Participant> | null>(null);
+  useEffect(() => {
+    if (!self) {
+      knownPeersRef.current = null;
+      return;
+    }
+    const next = new Map(participants.map((p) => [p.id, p]));
+    const prev = knownPeersRef.current;
+    knownPeersRef.current = next;
+    if (!prev) return; // initial room-state: do not announce everyone already present
+    next.forEach((p, id) => {
+      if (!prev.has(id)) toastRef.current.info(`${p.name} joined`, p.role === 'mobile-cam' ? 'Mobile companion connected.' : undefined);
+    });
+    prev.forEach((p, id) => {
+      if (!next.has(id)) toastRef.current.warning(`${p.name} left`, p.role === 'mobile-cam' ? 'Mobile companion disconnected.' : undefined);
+    });
+  }, [participants, self]);
+
+  // ---- freeze-annotation collaboration --------------------------------------
   useEffect(() => {
     if (!socket) return;
-    const handleFreezeUpdate = (data: any) => setFreezeAnnotationUpdate(data);
-    socket.on('freeze-annotation-update', handleFreezeUpdate);
+    const onUpdate = (data: { snapshotId: string; strokes: TelestrationStroke[]; badges: DentalBadge[] }) => setFreezeAnnotationUpdate(data);
+    socket.on('freeze-annotation-update', onUpdate);
     return () => {
-      socket.off('freeze-annotation-update', handleFreezeUpdate);
+      socket.off('freeze-annotation-update', onUpdate);
     };
   }, [socket]);
 
-  // Bandwidth monitor
-  const { stats: networkStats, toggleForcedLowBandwidth } = useBandwidthMonitor({
-    onTierChange: (tier) => broadcastTier(tier),
-    webcamStream,
-    intraoralStream,
-  });
-
-  // Active stream references for clean hardware teardown to prevent Windows UVC exclusive locks
-  const activeIntraoralRef = React.useRef<MediaStream | null>(null);
-  const activeWebcamRef = React.useRef<MediaStream | null>(null);
-  const activeAudioRef = React.useRef<MediaStream | null>(null);
-
-  // Acquire local media streams on component mount
-  useEffect(() => {
-    let isMounted = true;
-
-    async function initHardware() {
-      // 1. Audio stream with acoustic echo cancellation (Isolated try/catch so mic failure NEVER aborts camera init!)
-      try {
-        const audio = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-          video: false,
-        });
-        if (isMounted) {
-          activeAudioRef.current = audio;
-          setAudioStream(audio);
-        }
-      } catch (audioErr) {
-        console.warn('[Hardware] Audio input unavailable or not plugged in (non-fatal, continuing to cameras):', audioErr);
-      }
-
-      if (role === 'junior-dentist') {
-        // 2. Junior PC: Ingest USB Intraoral camera and webcam with collision protection & Windows UVC lock release
-        let targetIntraId = selectedIntraoralId;
-        let targetWebId = selectedWebcamId;
-
-        // Auto-assign fallback if both slots point to the same device ID
-        if (targetIntraId && targetWebId && targetIntraId === targetWebId && videoDevices.length > 1) {
-          const alternate = videoDevices.find((d) => d.deviceId !== targetIntraId);
-          if (alternate) {
-            targetWebId = alternate.deviceId;
-            console.log(`[Hardware] Resolved camera collision: assigned webcam to alternate ${alternate.label}`);
-          }
-        }
-
-        // Ingest USB Intraoral camera
-        if (targetIntraId) {
-          try {
-            // Cleanly stop any existing intraoral track to release Windows UVC lock
-            if (activeIntraoralRef.current) {
-              stopMediaStream(activeIntraoralRef.current);
-              activeIntraoralRef.current = null;
-            }
-
-            const intraResult = await acquireCameraWithFallback(targetIntraId, true);
-            const track = intraResult.stream.getVideoTracks()[0];
-            if (track) {
-              track.onended = () => {
-                console.warn('[Hardware] USB Intraoral camera unplugged/ended');
-                setIntraoralStream(null);
-                activeIntraoralRef.current = null;
-              };
-            }
-            if (isMounted) {
-              activeIntraoralRef.current = intraResult.stream;
-              setIntraoralStream(intraResult.stream);
-            } else {
-              stopMediaStream(intraResult.stream);
-            }
-          } catch (err) {
-            console.warn('[Hardware] Could not acquire selected intraoral camera:', err);
-            if (isMounted) setIntraoralStream(null);
-          }
-        }
-
-        // Ingest Clinician webcam
-        if (targetWebId) {
-          try {
-            // Cleanly stop any existing webcam track to release Windows UVC lock
-            if (activeWebcamRef.current) {
-              stopMediaStream(activeWebcamRef.current);
-              activeWebcamRef.current = null;
-            }
-
-            const webResult = await acquireCameraWithFallback(targetWebId, false);
-            const track = webResult.stream.getVideoTracks()[0];
-            const intraTrack = activeIntraoralRef.current?.getVideoTracks()[0];
-
-            // Prevent duplicate camera stream assignment if browser ever returned intraoral device
-            if (
-              intraTrack &&
-              track &&
-              (track.id === intraTrack.id ||
-                (track.getSettings().deviceId &&
-                  track.getSettings().deviceId === intraTrack.getSettings().deviceId))
-            ) {
-              console.error(
-                '[Hardware] Duplicate camera stream detected between intraoral and webcam! Rejecting duplicate.'
-              );
-              stopMediaStream(webResult.stream);
-              if (isMounted) setWebcamStream(null);
-              return;
-            }
-
-            if (track) {
-              track.onended = () => {
-                console.warn('[Hardware] Clinician webcam unplugged/ended');
-                setWebcamStream(null);
-                activeWebcamRef.current = null;
-              };
-            }
-            if (isMounted) {
-              activeWebcamRef.current = webResult.stream;
-              setWebcamStream(webResult.stream);
-            } else {
-              stopMediaStream(webResult.stream);
-            }
-          } catch (err) {
-            console.warn('[Hardware] Could not acquire selected webcam:', err);
-            if (isMounted) setWebcamStream(null);
-          }
-        }
-      } else {
-        // 3. Senior Doctor: Standard webcam stream
-        try {
-          if (activeWebcamRef.current) {
-            stopMediaStream(activeWebcamRef.current);
-            activeWebcamRef.current = null;
-          }
-
-          const targetDocId = selectedWebcamId || (videoDevices[0]?.deviceId ?? undefined);
-          const docConstraints: MediaStreamConstraints = targetDocId
-            ? { video: { deviceId: { ideal: targetDocId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }
-            : { video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false };
-
-          const docCam = await navigator.mediaDevices.getUserMedia(docConstraints);
-          const track = docCam.getVideoTracks()[0];
-          if (track) {
-            track.onended = () => {
-              console.warn('[Hardware] Senior doctor camera unplugged/ended');
-              setWebcamStream(null);
-              activeWebcamRef.current = null;
-            };
-          }
-          if (isMounted) {
-            activeWebcamRef.current = docCam;
-            setWebcamStream(docCam);
-          } else {
-            stopMediaStream(docCam);
-          }
-        } catch (err) {
-          console.warn('[Hardware] Senior doctor camera unavailable:', err);
-          if (isMounted) setWebcamStream(null);
-        }
-      }
-    }
-
-    initHardware();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [role, selectedIntraoralId, selectedWebcamId, acquireCameraWithFallback, setAudioStream, setIntraoralStream, setWebcamStream]);
-
-  // Route incoming remote feeds to proper video slots
-  let remoteIntraoral: MediaStream | null = null;
-  let remoteWebcam: MediaStream | null = null;
-  let remoteMobile: MediaStream | null = null;
-  let remoteSenior: MediaStream | null = null;
-
-  remoteFeeds.forEach((val) => {
-    if (val.feedType === 'intraoral') remoteIntraoral = val.stream;
-    else if (val.feedType === 'webcam') remoteWebcam = val.stream;
-    else if (val.feedType === 'mobile') remoteMobile = val.stream;
-    else if (val.feedType === 'senior-cam') remoteSenior = val.stream;
-  });
-
-  const activeIntraoral = role === 'junior-dentist' ? intraoralStream : remoteIntraoral;
-  const activeWebcam = role === 'junior-dentist' ? webcamStream : remoteWebcam;
-  const activeMobile = remoteMobile;
+  // ---- feed routing ---------------------------------------------------------
+  const remoteIntraoral = sfuActive ? livekit.remoteIntraoral ?? rtc.remoteIntraoral : rtc.remoteIntraoral;
+  const remoteWebcam = sfuActive ? livekit.remoteWebcam ?? rtc.remoteWebcam : rtc.remoteWebcam;
+  const remoteSenior = sfuActive ? livekit.remoteSenior ?? rtc.remoteSenior : rtc.remoteSenior;
+  const remoteMobile = (sfuActive ? livekit.remoteMobile : null) ?? rtc.remoteMobile;
+  const activeIntraoral = isJunior ? intraoralStream : remoteIntraoral;
+  const activeWebcam = isJunior ? webcamStream : remoteWebcam;
   const activeSenior = role === 'senior-doctor' ? webcamStream : remoteSenior;
+  const sharedScreen = localScreenStream ?? remoteScreen;
 
-  const handleLeaveCall = () => {
-    // Cleanly stop local hardware tracks to release Windows UVC lock
-    stopMediaStream(activeWebcamRef.current);
-    stopMediaStream(activeIntraoralRef.current);
-    stopMediaStream(activeAudioRef.current);
-    webcamStream?.getTracks().forEach((t) => t.stop());
-    intraoralStream?.getTracks().forEach((t) => t.stop());
-    audioStream?.getTracks().forEach((t) => t.stop());
-    router.push('/');
-  };
+  const allRemoteAudio = useMemo(() => {
+    const merged = new Map(remoteAudioStreams);
+    if (sfuActive) livekit.remoteAudioStreams.forEach((s, k) => merged.set(`sfu-${k}`, s));
+    return Array.from(merged.values());
+  }, [remoteAudioStreams, sfuActive, livekit.remoteAudioStreams]);
 
-  const handleSaveAnnotatedSnapshot = (annotated: FreezeFramePayload) => {
-    setCaseSnapshots((prev) => [annotated, ...prev.filter((s) => s.id !== annotated.id)]);
-  };
+  const pausedFeeds = useMemo(() => {
+    const out: Partial<Record<VideoFeedType, FeedPauseReason>> = {};
+    FEEDS.forEach((f) => {
+      if (monitor.pausedFeeds[f]) out[f] = 'bandwidth';
+    });
+    if (isMobileBackgrounded) out.mobile = 'os-background';
+    const bad = (l: LinkState) => l === 'reconnecting' || l === 'failed';
+    if (bad(mobileLinkState)) out.mobile = 'reconnecting';
+    if (isJunior && bad(seniorLinkState)) out['senior-cam'] = 'reconnecting';
+    if (!isJunior && bad(juniorLinkState)) {
+      out.intraoral = 'reconnecting';
+      out.webcam = 'reconnecting';
+    }
+    return out;
+  }, [monitor.pausedFeeds, isMobileBackgrounded, mobileLinkState, seniorLinkState, juniorLinkState, isJunior]);
 
-  const handleDeleteSnapshot = (id: string) => {
-    setCaseSnapshots((prev) => prev.filter((s) => s.id !== id));
-  };
+  const { speakingFeeds, mutedFeeds } = useMemo(() => {
+    const speaking: Partial<Record<ViewportFeedType, boolean>> = {};
+    const muted: Partial<Record<ViewportFeedType, boolean>> = {};
+    const feedOf = (r: string): ViewportFeedType => (r === 'senior-doctor' ? 'senior-cam' : r === 'mobile-cam' ? 'mobile' : 'webcam');
+    if (self) {
+      speaking[feedOf(self.role)] = speakingPeers.has(self.id);
+      muted[feedOf(self.role)] = isAudioMuted;
+    }
+    participants.forEach((p) => {
+      const f = feedOf(p.role);
+      speaking[f] = speakingPeers.has(p.id);
+      muted[f] = remoteMediaStates[p.id]?.audioMuted ?? false;
+    });
+    return { speakingFeeds: speaking, mutedFeeds: muted };
+  }, [self, participants, speakingPeers, remoteMediaStates, isAudioMuted]);
+
+  const networkStats = monitor.stats;
+  const bannerStats = useMemo(
+    () => ({
+      rttMs: monitor.metrics?.rttMs ?? null,
+      packetLossPercent: monitor.metrics?.packetLossPercent ?? null,
+      currentUplinkKbps: monitor.metrics ? monitor.metrics.uplinkKbps ?? monitor.metrics.sentKbps : null,
+      activeTier: networkStats.activeTier,
+      forcedLowBandwidth: networkStats.forcedLowBandwidth,
+    }),
+    [monitor.metrics, networkStats.activeTier, networkStats.forcedLowBandwidth]
+  );
+
+  // ---- recording ------------------------------------------------------------
+  const focusedFeedRef = useRef<ViewportFeedType>('intraoral');
+  const handleFocusChange = useCallback((f: ViewportFeedType) => {
+    focusedFeedRef.current = f;
+  }, []);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const handlePrimaryCanvas = useCallback((c: HTMLCanvasElement | null) => {
+    overlayCanvasRef.current = c;
+  }, []);
+  const streamsRef = useRef<Record<ViewportFeedType, MediaStream | null>>({ intraoral: null, webcam: null, mobile: null, 'senior-cam': null, screen: null });
+  streamsRef.current = { intraoral: activeIntraoral, webcam: activeWebcam, mobile: remoteMobile, 'senior-cam': activeSenior, screen: sharedScreen };
+  const getFocusedStream = useCallback(() => streamsRef.current[focusedFeedRef.current] ?? streamsRef.current.intraoral ?? streamsRef.current.webcam, []);
+  const getOverlayCanvas = useCallback(() => overlayCanvasRef.current, []);
+
+  const lastModeRef = useRef<RecordingStatePayload['mode']>('follow-focus');
+  const handleRecordingState = useCallback(
+    (payload: RecordingStatePayload | null) => {
+      if (payload) lastModeRef.current = payload.mode;
+      const me = selfRef.current;
+      emitRecordingState(
+        payload ?? {
+          isRecording: false,
+          isPaused: false,
+          startedBy: me?.name ?? '',
+          startedByRole: (me?.role as RecordingStatePayload['startedByRole']) ?? 'junior-dentist',
+          mode: lastModeRef.current,
+          timestamp: Date.now(),
+        }
+      );
+    },
+    [emitRecordingState]
+  );
+
+  const rawRecorder = useLocalRecorder({
+    roomId,
+    getFocusedStream,
+    intraoralStream: activeIntraoral,
+    secondaryStream: isJunior ? activeWebcam : activeSenior,
+    localAudioStream: audioStream,
+    remoteAudioStreams: allRemoteAudio,
+    isAudioMuted,
+    getOverlayCanvas,
+    startedBy: self?.name,
+    startedByRole: self?.role,
+    onStateChange: handleRecordingState,
+    onSaved: (info) => {
+      toastRef.current.success('Recording saved', `${info.fileName} was saved on this device.`);
+      void postAudit(roomId, 'local_recording_stopped', { durationMs: info.durationMs, bytes: info.bytes, sink: info.sink });
+    },
+    onError: (err) => toastRef.current.error('Recording problem', err.message),
+  });
+  const { start: startRecording } = rawRecorder;
+  const recorder = useMemo(
+    () => ({
+      ...rawRecorder,
+      start: async (opts: Parameters<typeof startRecording>[0]) => {
+        await startRecording(opts);
+        void postAudit(roomId, 'local_recording_started', { mode: opts.mode, preset: opts.preset });
+      },
+    }),
+    [rawRecorder, startRecording, roomId]
+  );
+  const isLocallyRecording = recorder.status === 'recording' || recorder.status === 'paused' || recorder.status === 'finalizing';
+  const remoteRecordings = useMemo(
+    () =>
+      recordingState?.isRecording && recordingState.startedById !== self?.id
+        ? [{ participantName: recordingState.startedBy, state: recordingState }]
+        : [],
+    [recordingState, self?.id]
+  );
+
+  // ---- header actions ---------------------------------------------------------
+  const handleCopyInvite = useCallback(async () => {
+    const res = await createInvite(roomId);
+    await navigator.clipboard.writeText(res.inviteUrl);
+    toastRef.current.success('Invite link copied', 'Send it to the specialist. It is single-use and expires soon.');
+  }, [roomId]);
+
+  const handleTriggerSnapshot = useCallback(() => triggerSnapshot('intraoral'), [triggerSnapshot]);
+
+  const handleClearMarkings = useCallback(() => {
+    setExternalStrokes([]);
+    setClearSignal((c) => c + 1);
+    broadcastClear();
+  }, [broadcastClear]);
+
+  // Keyboard: M toggles the microphone
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() !== 'm' || e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      toggleAudio();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [toggleAudio]);
+
+  // ---- snapshots from the screen / radiograph slot ----------------------------
+  const handleScreenSnapshot = useCallback(async () => {
+    const me = selfRef.current;
+    const track = streamsRef.current.screen?.getVideoTracks()[0];
+    if (!me || !track) return;
+    const frame = await captureTrackFrame(track);
+    if (!frame) {
+      toastRef.current.error('Could not capture the shared screen');
+      return;
+    }
+    const payload: FreezeFramePayload = {
+      id: `snap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      feedType: 'intraoral',
+      dataUrl: frame.dataUrl,
+      originalWidth: frame.width,
+      originalHeight: frame.height,
+      capturedBy: { id: me.id, name: me.name, role: me.role as FreezeFramePayload['capturedBy']['role'] },
+      timestamp: Date.now(),
+      notes: 'Captured from shared screen / radiograph',
+    };
+    handleSnapshotReceived(payload);
+    void shareSnapshot(payload);
+  }, [handleSnapshotReceived, shareSnapshot]);
+
+  const handleImportImage = useCallback(
+    (payload: FreezeFramePayload) => {
+      persistence.upsertSnapshot(payload);
+      setActiveFreezeSnapshot(payload);
+      toastRef.current.success('Image imported', 'Added to the gallery and shared with your colleague.');
+      void shareSnapshot(payload).then((r) => {
+        if (r.via === 'failed') toastRef.current.error('Image not shared', r.error ?? 'Saved locally only.');
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [persistence.upsertSnapshot, shareSnapshot]
+  );
+
+  // ---- mobile pairing --------------------------------------------------------
+  const handleGeneratePairing = useCallback(async () => {
+    setPairingBusy(true);
+    setPairingError(null);
+    try {
+      const res = await createPairing(roomId);
+      setPairing({ url: res.url, lanUrls: res.lanUrls, expiresAt: res.expiresAt });
+    } catch (e) {
+      setPairingError((e as Error).message || 'Could not create a pairing code.');
+    } finally {
+      setPairingBusy(false);
+    }
+  }, [roomId]);
+
+  const handleRevokePairing = useCallback(async () => {
+    setPairingBusy(true);
+    setPairingError(null);
+    try {
+      await revokePairing(roomId);
+      setPairing(null);
+      toastRef.current.warning('Mobile unpaired', 'The phone was disconnected and its pairing code revoked.');
+    } catch (e) {
+      setPairingError((e as Error).message || 'Could not revoke the pairing.');
+    } finally {
+      setPairingBusy(false);
+    }
+  }, [roomId]);
+
+  // ---- wrap-up ------------------------------------------------------------------
+  const timer = useSessionTimer(persistence.sessionStartedAt);
+  const snapshotCount = persistence.snapshots.length;
+
+  const handleExportPdf = useCallback(async () => {
+    const { fileName, bytes } = await exportCasePdf({
+      roomId,
+      caseDetails: persistence.caseDetails,
+      snapshots: persistence.snapshots,
+      chatMessages: persistence.chatMessages,
+      participants: [...(self ? [{ name: self.name, role: self.role }] : []), ...participants],
+      sessionStartedAt: persistence.sessionStartedAt,
+    });
+    downloadBytes(fileName, bytes);
+    setPdfExported(true);
+    void postAudit(roomId, 'pdf_exported', { bytes: bytes.byteLength });
+  }, [roomId, persistence.caseDetails, persistence.snapshots, persistence.chatMessages, persistence.sessionStartedAt, participants, self]);
+
+  const handleConfirmEnd = useCallback(
+    async (clearData: boolean) => {
+      if (recorder.status === 'recording' || recorder.status === 'paused') await recorder.stop().catch(() => undefined);
+      if (clearData) await persistence.clear().catch(() => undefined);
+      void postAudit(roomId, 'session_wrapup', { durationSeconds: timer.elapsedSeconds, snapshots: snapshotCount, cleared: clearData });
+      clearStoredRoomToken(roomId);
+      releaseAll();
+      [webcamStream, intraoralStream, audioStream, localScreenStream].forEach((s) => s?.getTracks().forEach((t) => t.stop()));
+      router.push('/');
+    },
+    [recorder, persistence, roomId, timer.elapsedSeconds, snapshotCount, releaseAll, webcamStream, intraoralStream, audioStream, localScreenStream, router]
+  );
+
+  const swapCameras = useCallback(() => {
+    const intra = devices.selectedIntraoralId;
+    const web = devices.selectedWebcamId;
+    devices.setSelectedIntraoralId(web);
+    devices.setSelectedWebcamId(intra);
+  }, [devices]);
+
+  // ===== render ===================================================================
+  if (joinError) return <JoinErrorScreen roomId={roomId} error={joinError} />;
+  if (!self || !role) return <RoomLoading label={isConnected ? 'Joining the consultation...' : 'Connecting to the server...'} />;
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-clinical-dark overflow-hidden select-none">
-      {/* Session Top Header */}
-      <SessionHeader
-        roomId={roomId}
-        role={role}
-        participantName={participantName}
-        participants={participants}
-        isAudioMuted={isAudioMuted}
-        onToggleAudio={toggleAudio}
-        onTriggerSnapshot={() => triggerSnapshot('intraoral')}
-        onOpenMobileModal={() => setIsMobileModalOpen(true)}
-        onOpenDeviceModal={() => setIsDeviceModalOpen(true)}
-        onOpenGallery={() => setIsGalleryOpen(true)}
-        onOpenChat={() => {
-          setIsChatOpen(true);
-          setUnreadChatCount(0);
-        }}
-        snapshotCount={caseSnapshots.length}
-        unreadChatCount={unreadChatCount}
-        onLeaveCall={handleLeaveCall}
-        iceConnectionState={iceConnectionState}
-      />
+    <div className="flex-1 flex flex-col h-full bg-clinical-dark overflow-hidden select-none relative">
+      <ErrorBoundary label="session header" compact>
+        <SessionHeader
+          roomId={roomId}
+          role={role}
+          participantName={self.name}
+          participants={participants}
+          isAudioMuted={isAudioMuted}
+          onToggleAudio={toggleAudio}
+          onTriggerSnapshot={handleTriggerSnapshot}
+          onOpenMobileModal={() => setIsMobileModalOpen(true)}
+          onOpenDeviceModal={() => setIsDeviceModalOpen(true)}
+          onOpenGallery={() => setIsGalleryOpen(true)}
+          onOpenChat={() => {
+            setIsChatOpen(true);
+            setUnreadChatCount(0);
+          }}
+          snapshotCount={snapshotCount}
+          unreadChatCount={unreadChatCount}
+          onEndCall={() => setIsWrapUpOpen(true)}
+          links={links}
+          onCopyInvite={isJunior ? handleCopyInvite : undefined}
+          recordingSlot={
+            <RecordingHud
+              status={recorder.status}
+              elapsedMs={recorder.elapsedMs}
+              sink={recorder.sink}
+              remote={remoteRecordings}
+              onOpenControls={() => setIsRecordingOpen(true)}
+            />
+          }
+          sessionStartedAt={persistence.sessionStartedAt}
+          onOpenRecording={() => setIsRecordingOpen(true)}
+          isRecording={isLocallyRecording}
+          onShareScreen={toggleScreenShare}
+          isScreenSharing={!!localScreenStream}
+          screenShareSupported={screen.isSupported}
+          onOpenSettings={() => setIsSettingsOpen(true)}
+          micDevices={devices.audioDevices}
+          selectedMicId={devices.selectedAudioId}
+          onSelectMic={devices.setSelectedAudioId}
+          speakerDevices={audioOut.speakers}
+          selectedSpeakerId={audioOut.selectedSpeakerId}
+          onSelectSpeaker={audioOut.setSelectedSpeakerId}
+          speakerSelectionSupported={audioOut.isSupported}
+        />
+      </ErrorBoundary>
 
-      {/* Safari Audio Autoplay Unlock Banner */}
       {!isAudioUnlocked && (
-        <div className="bg-gradient-to-r from-amber-900/90 to-amber-950/90 border-b border-amber-600/70 text-amber-100 px-4 py-2 flex items-center justify-between shadow-lg z-40 animate-pulse">
+        <div className="bg-gradient-to-r from-amber-900/90 to-amber-950/90 border-b border-amber-600/70 text-amber-100 px-4 py-2 flex items-center justify-between shadow-lg z-40">
           <div className="flex items-center gap-2.5">
-            <VolumeX className="w-4 h-4 text-amber-300 shrink-0" />
-            <span className="text-xs font-semibold">
-              Safari Audio Protection Active: Incoming voice from clinical mentors is muted until enabled.
-            </span>
+            <VolumeX className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
+            <span className="text-xs font-semibold">Browser audio protection is on: incoming voice stays muted until you enable it.</span>
           </div>
           <button
-            onClick={unlockAudioContext}
+            type="button"
+            onClick={unlockAudio}
             className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded transition shadow-sm flex items-center gap-1.5 shrink-0"
           >
-            <Volume2 className="w-3.5 h-3.5" />
-            <span>Enable Clinical Audio</span>
+            <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Enable clinical audio</span>
           </button>
         </div>
       )}
 
-      {/* Network Bandwidth Banner */}
-      <LowBandwidthBanner stats={networkStats} onToggleForceMode={toggleForcedLowBandwidth} />
+      {recorder.recoverable.length > 0 && <RecoveryBanner recoverable={recorder.recoverable} onRecover={recorder.recover} onDiscard={recorder.discard} />}
 
-      {/* Warning Toast if P2P Limit reached or USB saturated */}
+      <LowBandwidthBanner stats={bannerStats} qualityLimitationReason={monitor.metrics?.qualityLimitationReason ?? null} onToggleForceMode={monitor.toggleForcedLowBandwidth} />
+
       {connectionWarning && (
-        <div className="bg-amber-950/80 border-b border-amber-800 text-amber-200 px-4 py-1.5 text-xs font-medium flex items-center justify-between">
-          <span>{connectionWarning}</span>
+        <div role="status" className="bg-amber-950/80 border-b border-amber-800 text-amber-200 px-4 py-1.5 text-xs font-medium">
+          {connectionWarning}
         </div>
       )}
 
-      {/* Main Focus + Carousel Multi-Feed Video Dashboard */}
-      <MultiFeedDashboard
-        currentUserRole={role}
-        currentUserId={socket?.id || 'me'}
-        currentUserName={participantName}
-        webcamStream={activeWebcam}
-        intraoralStream={activeIntraoral}
-        mobileStream={activeMobile}
-        seniorStream={activeSenior}
-        onBroadcastStroke={broadcastStroke}
-        externalStrokes={externalStrokes}
-        onTriggerSnapshot={(feedType) => triggerSnapshot(feedType)}
-        networkStats={networkStats}
-        isMobileBackgrounded={isMobileBackgrounded}
-      />
+      {lastError && (
+        <div className="px-3 pt-2">
+          <HardwareFixCard
+            error={lastError}
+            device={lastError.deviceKind === 'microphone' ? 'microphone' : 'camera'}
+            onRetry={() => void handleRetryDevice()}
+            retrying={retryingDevice}
+            compact
+          />
+          <button type="button" onClick={clearError} className="sr-only">
+            Dismiss hardware message
+          </button>
+        </div>
+      )}
 
-      {/* Freeze & Annotate Studio Modal (Active when snapshot captured) */}
-      {activeFreezeSnapshot && (
-        <FreezeAnnotateStudio
-          snapshot={activeFreezeSnapshot}
+      <div className="flex items-center justify-end gap-2 px-3 pt-2">
+        <button
+          type="button"
+          onClick={handleClearMarkings}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+        >
+          <Eraser className="w-3.5 h-3.5" aria-hidden="true" /> Clear all live markings
+        </button>
+      </div>
+
+      <ErrorBoundary label="video feeds" className="flex-1 min-h-0">
+        <MultiFeedDashboard
           currentUserRole={role}
-          currentUserId={socket?.id || 'me'}
-          currentUserName={participantName}
-          onClose={() => setActiveFreezeSnapshot(null)}
-          onSaveToGallery={handleSaveAnnotatedSnapshot}
-          onBroadcastAnnotationUpdate={(update) => socket?.emit('freeze-annotation-update', update)}
-          externalUpdate={freezeAnnotationUpdate}
+          currentUserId={self.id}
+          currentUserName={self.name}
+          webcamStream={activeWebcam}
+          intraoralStream={activeIntraoral}
+          mobileStream={remoteMobile}
+          seniorStream={activeSenior}
+          screenStream={sharedScreen}
+          screenLabel={localScreenStream ? 'Your shared screen' : 'Shared screen / radiograph'}
+          onBroadcastStroke={broadcastStroke}
+          externalStrokes={externalStrokes}
+          onTriggerSnapshot={triggerSnapshot}
+          onTriggerScreenSnapshot={() => void handleScreenSnapshot()}
+          networkStats={networkStats}
+          isMobileBackgrounded={isMobileBackgrounded}
+          pausedFeeds={pausedFeeds}
+          speakingFeeds={speakingFeeds}
+          mutedFeeds={mutedFeeds}
+          isModalOpen={isWrapUpOpen || isSettingsOpen || isRecordingOpen || isMobileModalOpen || isDeviceModalOpen || isGalleryOpen || isChatOpen || !!activeFreezeSnapshot}
+          onFocusChange={handleFocusChange}
+          clearSignal={clearSignal}
+          onPrimaryCanvasReady={handlePrimaryCanvas}
+        />
+      </ErrorBoundary>
+
+      {firstTrouble && (
+        <ReconnectOverlay
+          visible
+          scope="global"
+          target={firstTrouble.target}
+          disconnectedSince={troubleSince[firstTrouble.target]}
+          onForceReconnect={() => forceReconnect(participants.find((p) => p.role === firstTrouble.peerRole)?.id, true)}
         />
       )}
 
-      {/* Mobile Pairing QR Modal */}
+      <ShutterFlash trigger={shutterCount} soundEnabled={shutterSound} announcement="Snapshot captured" />
+
+      {activeFreezeSnapshot && (
+        <ErrorBoundary label="annotation studio" onReset={() => setActiveFreezeSnapshot(null)}>
+          <FreezeAnnotateStudio
+            key={activeFreezeSnapshot.id}
+            snapshot={activeFreezeSnapshot}
+            currentUserRole={role}
+            currentUserId={self.id}
+            currentUserName={self.name}
+            onClose={() => setActiveFreezeSnapshot(null)}
+            onSaveToGallery={persistence.upsertSnapshot}
+            onBroadcastAnnotationUpdate={(update) => socket?.emit('freeze-annotation-update', update)}
+            externalUpdate={freezeAnnotationUpdate}
+            onImportImage={handleImportImage}
+          />
+        </ErrorBoundary>
+      )}
+
       <MobilePairingModal
-        roomId={roomId}
-        localIp={serverConfig.localIp}
-        httpPort={serverConfig.httpPort}
-        httpsPort={serverConfig.httpsPort}
         isOpen={isMobileModalOpen}
         onClose={() => setIsMobileModalOpen(false)}
+        pairing={pairing}
+        onGenerate={handleGeneratePairing}
+        onRevoke={handleRevokePairing}
+        isGenerating={pairingBusy}
+        error={pairingError}
+        isMobileConnected={mobileLinkState === 'connected'}
+        mobileStatus={mobileDeviceStatus}
       />
 
-      {/* USB Hardware Device Settings Modal */}
       <IntraoralCamManager
-        videoDevices={videoDevices}
-        selectedWebcamId={selectedWebcamId}
-        selectedIntraoralId={selectedIntraoralId}
-        onSelectWebcam={setSelectedWebcamId}
-        onSelectIntraoral={setSelectedIntraoralId}
-        onRefreshDevices={refreshDevices}
-        usbContentionWarning={usbContentionWarning}
+        videoDevices={devices.videoDevices}
+        audioDevices={devices.audioDevices}
+        speakerDevices={audioOut.speakers}
+        selectedWebcamId={devices.selectedWebcamId}
+        selectedIntraoralId={devices.selectedIntraoralId}
+        selectedAudioId={devices.selectedAudioId}
+        selectedSpeakerId={audioOut.selectedSpeakerId}
+        onSelectWebcam={devices.setSelectedWebcamId}
+        onSelectIntraoral={devices.setSelectedIntraoralId}
+        onSelectAudio={devices.setSelectedAudioId}
+        onSelectSpeaker={audioOut.setSelectedSpeakerId}
+        speakerSelectionSupported={audioOut.isSupported}
+        onPlayTestChime={audioOut.playTestChime}
+        onSwapCameras={swapCameras}
+        onRefreshDevices={devices.refreshDevices}
+        usbContentionWarning={devices.usbContentionWarning}
+        activeIntraoralStream={hardware.activeIntraoralStream}
+        activeWebcamStream={hardware.activeWebcamStream}
+        activeAudioStream={audioStream}
         isOpen={isDeviceModalOpen}
         onClose={() => setIsDeviceModalOpen(false)}
       />
 
-      {/* Case Gallery & PDF Summary Export Drawer */}
       <CaseGalleryDrawer
         isOpen={isGalleryOpen}
         onClose={() => setIsGalleryOpen(false)}
-        snapshots={caseSnapshots}
-        onDeleteSnapshot={handleDeleteSnapshot}
+        snapshots={persistence.snapshots}
+        onDeleteSnapshot={persistence.removeSnapshot}
         onSelectSnapshotToAnnotate={(snap) => {
           setActiveFreezeSnapshot(snap);
           setIsGalleryOpen(false);
         }}
         roomId={roomId}
-        dentistName={participantName}
+        dentistName={self.name}
         consultants={participants.filter((p) => p.role === 'senior-doctor')}
-        chatMessages={chatMessages}
+        chatMessages={persistence.chatMessages}
+        caseDetails={persistence.caseDetails}
+        onCaseDetailsChange={persistence.updateCaseDetails}
+        sessionStartedAt={persistence.sessionStartedAt}
+        onEndAndClearCase={async () => {
+          await persistence.clear();
+          toastRef.current.info('Case data cleared', 'Snapshots, chat and notes were removed from this device.');
+        }}
+        onPdfExported={({ bytes }) => {
+          setPdfExported(true);
+          void postAudit(roomId, 'pdf_exported', { bytes });
+        }}
+        persistenceAvailable={persistence.persistenceAvailable}
       />
 
-      {/* Ephemeral Clinical In-Call Chat */}
       <InCallChat
-        messages={chatMessages}
+        messages={persistence.chatMessages}
         onSendMessage={sendChatMessage}
         isOpen={isChatOpen}
         onClose={() => setIsChatOpen(false)}
         currentUserRole={role}
+        currentUserId={self.id}
+      />
+
+      <RecordingControls isOpen={isRecordingOpen} onClose={() => setIsRecordingOpen(false)} recorder={recorder} participantName={self.name} />
+
+      <SettingsPanel
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        onOpenShortcuts={() => setIsShortcutsOpen(true)}
+        links={links.map((l) => ({ label: l.label, state: l.state === 'absent' ? 'none' : l.state }))}
+        metrics={monitor.metrics}
+        activeTier={monitor.effectiveTier}
+        transport={sfuActive ? 'sfu' : 'p2p'}
+        getPeerConnections={getPeerConnections}
+      />
+      <ShortcutsLegend open={isShortcutsOpen} onOpenChange={setIsShortcutsOpen} showTrigger={false} />
+
+      <WrapUpModal
+        isOpen={isWrapUpOpen}
+        sessionDurationSeconds={timer.elapsedSeconds}
+        snapshotCount={snapshotCount}
+        unexportedSnapshotCount={pdfExported ? 0 : snapshotCount}
+        isRecording={recorder.status === 'recording' || recorder.status === 'paused'}
+        recordingElapsedSeconds={Math.floor(recorder.elapsedMs / 1000)}
+        hasUnsavedRecording={recorder.status === 'finalizing'}
+        recordingBytes={recorder.bytesWritten}
+        pdfExported={pdfExported}
+        onExportPdf={handleExportPdf}
+        onStopRecording={() => recorder.stop()}
+        onConfirmEnd={handleConfirmEnd}
+        onCancel={() => setIsWrapUpOpen(false)}
       />
     </div>
   );

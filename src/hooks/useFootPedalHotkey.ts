@@ -1,47 +1,68 @@
 'use client';
 
-import { useEffect, useCallback } from 'react';
+import { useEffect, useRef } from 'react';
 
 interface UseFootPedalHotkeyProps {
   onTriggerSnapshot: () => void;
   enabled?: boolean;
+  /** Extra guard from the page (e.g. any custom modal open). A `[aria-modal="true"]` dialog is also detected automatically. */
+  isModalOpen?: boolean;
+  debounceMs?: number;
 }
 
+const TEXT_ENTRY_SELECTOR = 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"], [role="combobox"]';
+
 /**
- * Listens for keyboard triggers (Spacebar, Enter, or USB foot pedal emulation)
- * to take a hands-free clinical snapshot without contaminating sterile gloves.
+ * USB foot pedals emulate Space / NumpadEnter. Ignored while typing, while a modal is open,
+ * on key auto-repeat, and debounced (default 500 ms) so a pedal bounce never double-captures.
  */
 export function useFootPedalHotkey({
   onTriggerSnapshot,
   enabled = true,
+  isModalOpen = false,
+  debounceMs = 500,
 }: UseFootPedalHotkeyProps) {
-  const handleKeyDown = useCallback(
-    (e: KeyboardEvent) => {
-      if (!enabled) return;
-
-      // Don't trigger if user is actively typing in a chat or notes input field
-      const target = e.target as HTMLElement;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-
-      // Spacebar or Enter (standard USB foot pedals emulate these keys)
-      if (e.code === 'Space' || e.key === ' ' || e.code === 'NumpadEnter') {
-        e.preventDefault();
-        console.log('[Hands-Free] Snapshot triggered via Foot Pedal / Hotkey:', e.code);
-        onTriggerSnapshot();
-      }
-    },
-    [enabled, onTriggerSnapshot]
-  );
+  const cbRef = useRef(onTriggerSnapshot);
+  const lastRef = useRef(0);
+  const handledRef = useRef(false);
+  useEffect(() => {
+    cbRef.current = onTriggerSnapshot;
+  }, [onTriggerSnapshot]);
 
   useEffect(() => {
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleKeyDown]);
+    if (!enabled) return;
+
+    const isTyping = (t: EventTarget | null) => {
+      const el = t as HTMLElement | null;
+      return !!el && (el.isContentEditable || (typeof el.matches === 'function' && el.matches(TEXT_ENTRY_SELECTOR)));
+    };
+    const isPedalKey = (e: KeyboardEvent) => e.code === 'Space' || e.key === ' ' || e.code === 'NumpadEnter';
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isPedalKey(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isTyping(e.target) || isTyping(document.activeElement)) return;
+      if (isModalOpen || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      // Swallow the key so a focused button does not also "click"
+      e.preventDefault();
+      handledRef.current = true;
+      if (e.repeat) return;
+      const now = Date.now();
+      if (now - lastRef.current < debounceMs) return;
+      lastRef.current = now;
+      cbRef.current();
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (handledRef.current && isPedalKey(e)) {
+        handledRef.current = false;
+        e.preventDefault(); // Firefox/Chrome fire button click on Space keyup
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [enabled, isModalOpen, debounceMs]);
 }

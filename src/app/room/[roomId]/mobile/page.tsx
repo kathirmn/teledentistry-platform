@@ -1,324 +1,517 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { io, Socket } from 'socket.io-client';
 import {
+  BatteryLow,
   Camera,
   Flashlight,
   FlashlightOff,
   FlipHorizontal,
+  Focus,
   Mic,
   MicOff,
+  QrCode,
+  ScanLine,
+  SlidersHorizontal,
+  Sun,
   Wifi,
-  ShieldCheck,
-  CheckCircle2,
-  VideoOff,
+  WifiOff,
+  ZoomIn,
 } from 'lucide-react';
+import { ROOM_ID_PATTERN, type JoinErrorPayload, type MobileDeviceStatusPayload } from '@/lib/protocol';
+import { ApiError, clearRoomToken, fetchIceServers, readRoomToken, redeemPairing, storeRoomToken } from '@/lib/lobby-api';
+import { classifyMediaError, type MediaErrorInfo } from '@/lib/media-errors';
+import { HardwareFixCard } from '@/components/ui/HardwareFixCard';
+import { ConsentNotice } from '@/components/ui/ConsentNotice';
+import { useToast } from '@/components/ui/Toast';
+import { applyTierToSender } from '@/lib/webrtc/sender-params';
+import type { LowBandwidthTier } from '@/lib/webrtc-types';
+
+type Phase = 'init' | 'unpaired' | 'ready' | 'revoked';
+type FocusMode = 'continuous' | 'manual';
+
+interface RangeCap { min: number; max: number; step?: number }
+interface ExtCaps {
+  torch?: boolean;
+  zoom?: RangeCap;
+  exposureCompensation?: RangeCap;
+  focusMode?: string[];
+}
+interface BatteryManagerLike extends EventTarget { level: number; charging: boolean }
+interface WakeLockSentinelLike extends EventTarget { release: () => Promise<void> }
+
+const FALLBACK_ICE: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+const STATUS_INTERVAL_MS = 60_000;
+const LOW_BATTERY = 0.2;
+
+// Pairing tokens are single-use: de-duplicate redemption across React StrictMode double effects.
+const redeemInFlight = new Map<string, ReturnType<typeof redeemPairing>>();
 
 export default function MobileCompanionPage() {
   const params = useParams();
-  const roomId = (params.roomId as string) || 'CASE-DEMO';
+  const roomId = String((params as { roomId?: string }).roomId ?? '').toUpperCase();
+  const toast = useToast();
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const socketRef = useRef<Socket | null>(null);
+  const tokenRef = useRef<string | null>(null);
+  const joinedRef = useRef(false); // per-connection: reset on every (re)connect/disconnect
   const peerConnections = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const iceCandidatesQueue = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const rtcConfigRef = useRef<RTCConfiguration>({ iceServers: FALLBACK_ICE });
+  const iceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+  const batteryRef = useRef<BatteryManagerLike | null>(null);
+  const wakeActiveRef = useRef(false);
+  const lowBatteryWarned = useRef(false);
+  const camSeq = useRef(0);
+  const tierRef = useRef<LowBandwidthTier>('optimal');
+  const pointers = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStart = useRef<{ dist: number; zoom: number } | null>(null);
 
+  const [phase, setPhase] = useState<Phase>('init');
   const [isConnected, setIsConnected] = useState(false);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [isTorchOn, setIsTorchOn] = useState(false);
-  const [hasTorchSupport, setHasTorchSupport] = useState(false);
+  const [caps, setCaps] = useState<ExtCaps>({});
+  const [zoom, setZoom] = useState(1);
+  const [exposure, setExposure] = useState(0);
+  const [focusMode, setFocusMode] = useState<FocusMode>('continuous');
   const [isAssistantAudioEnabled, setIsAssistantAudioEnabled] = useState(false);
-  const [videoStatus, setVideoStatus] = useState<string>('Requesting camera permissions...');
+  const [videoStatus, setVideoStatus] = useState('Preparing...');
+  const [camError, setCamError] = useState<MediaErrorInfo | null>(null);
+  const [wakeLockActive, setWakeLockActive] = useState(false);
+  const [wakeLockSupported, setWakeLockSupported] = useState(true);
+  const [battery, setBattery] = useState<{ level: number; charging: boolean } | null>(null);
+  const [showControls, setShowControls] = useState(false);
+  const [revokedMsg, setRevokedMsg] = useState('');
+  const [retryNonce, setRetryNonce] = useState(0);
 
-  const iceCandidatesQueue = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
-
-  // ICE Servers (Xirsys STUN/TURN servers for robust NAT/firewall traversal)
-  const rtcConfigRef = useRef<RTCConfiguration>({
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-    ],
-  });
-
-  // Pre-fetch Xirsys STUN/TURN credentials from server API
+  // The companion is a camera viewfinder: always render in the dark theme.
   useEffect(() => {
-    fetch('/api/ice-servers')
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-          console.log(`[Mobile WebRTC] Loaded ${data.iceServers.length} ICE server(s) from Xirsys`);
-          rtcConfigRef.current = { iceServers: data.iceServers };
-        }
-      })
-      .catch(() => {});
+    const root = document.documentElement;
+    const prev = root.getAttribute('data-theme');
+    root.setAttribute('data-theme', 'surgical-dark');
+    root.classList.add('dark');
+    return () => { if (prev) root.setAttribute('data-theme', prev); };
   }, []);
 
-  const hasJoinedRoomRef = useRef(false);
+  // ---------------------------------------------------------------------
+  // Auth: redeem ?pt= or reuse stored token
+  // ---------------------------------------------------------------------
+  useEffect(() => {
+    if (!ROOM_ID_PATTERN.test(roomId)) { setPhase('unpaired'); return; }
+    let cancelled = false;
+    const url = new URL(window.location.href);
+    const pt = url.searchParams.get('pt');
 
-  // Helper to bind local camera tracks to remote offered transceivers
+    const strip = () => {
+      url.searchParams.delete('pt');
+      try { window.history.replaceState(null, '', url.pathname + (url.search ? url.search : '') + url.hash); } catch { /* ignore */ }
+    };
+
+    (async () => {
+      if (pt) {
+        const key = `${roomId}:${pt}`;
+        let p = redeemInFlight.get(key);
+        if (!p) { p = redeemPairing(roomId, pt); redeemInFlight.set(key, p); }
+        try {
+          const res = await p;
+          storeRoomToken(roomId, res.token);
+          tokenRef.current = res.token;
+          strip();
+          if (!cancelled) setPhase('ready');
+          return;
+        } catch (err) {
+          strip();
+          const existing = readRoomToken(roomId);
+          if (existing) { tokenRef.current = existing; if (!cancelled) setPhase('ready'); return; }
+          if (!cancelled) {
+            setRevokedMsg(err instanceof ApiError && err.status !== 0 ? 'This QR code was already used or has expired.' : 'Could not reach the server to pair.');
+            setPhase('unpaired');
+          }
+          return;
+        }
+      }
+      const stored = readRoomToken(roomId);
+      if (stored) { tokenRef.current = stored; setPhase('ready'); }
+      else setPhase('unpaired');
+    })();
+    return () => { cancelled = true; };
+  }, [roomId]);
+
+  // ---------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------
+  const stopCamera = useCallback(() => {
+    camSeq.current++;
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+  }, []);
+
+  const closeAllPeers = useCallback(() => {
+    peerConnections.current.forEach((pc) => { try { pc.close(); } catch { /* ignore */ } });
+    peerConnections.current.clear();
+    iceCandidatesQueue.current.clear();
+  }, []);
+
+  const releaseWakeLock = useCallback(async () => {
+    const wl = wakeLockRef.current;
+    wakeLockRef.current = null;
+    wakeActiveRef.current = false;
+    setWakeLockActive(false);
+    try { await wl?.release(); } catch { /* ignore */ }
+  }, []);
+
+  const emitDeviceStatus = useCallback(() => {
+    const s = socketRef.current;
+    if (!s?.connected || !joinedRef.current) return;
+    const b = batteryRef.current;
+    const payload: MobileDeviceStatusPayload = {
+      batteryLevel: b ? b.level : null,
+      charging: b ? b.charging : null,
+      wakeLockActive: wakeActiveRef.current,
+    };
+    s.emit('mobile-device-status', payload);
+  }, []);
+
+  const handleRevoked = useCallback((message: string) => {
+    stopCamera();
+    closeAllPeers();
+    void releaseWakeLock();
+    clearRoomToken(roomId);
+    tokenRef.current = null;
+    socketRef.current?.disconnect();
+    setIsConnected(false);
+    setRevokedMsg(message);
+    setPhase('revoked');
+  }, [closeAllPeers, releaseWakeLock, roomId, stopCamera]);
+
+  const acquireWakeLock = useCallback(async () => {
+    const nav = navigator as unknown as { wakeLock?: { request: (t: 'screen') => Promise<WakeLockSentinelLike> } };
+    if (!nav.wakeLock) { setWakeLockSupported(false); return; }
+    if (wakeLockRef.current) return;
+    try {
+      const sentinel = await nav.wakeLock.request('screen');
+      wakeLockRef.current = sentinel;
+      wakeActiveRef.current = true;
+      setWakeLockActive(true);
+      sentinel.addEventListener('release', () => {
+        if (wakeLockRef.current === sentinel) wakeLockRef.current = null;
+        wakeActiveRef.current = false;
+        setWakeLockActive(false);
+        emitDeviceStatus();
+      });
+      emitDeviceStatus();
+    } catch {
+      wakeActiveRef.current = false;
+      setWakeLockActive(false);
+    }
+  }, [emitDeviceStatus]);
+
+  const tryJoin = useCallback(() => {
+    const s = socketRef.current;
+    const token = tokenRef.current;
+    if (!s?.connected || !token || !streamRef.current || joinedRef.current) return;
+    joinedRef.current = true;
+    s.emit('join-room', { roomId, token });
+  }, [roomId]);
+
+  // ---------------------------------------------------------------------
+  // Peer connection helpers
+  // ---------------------------------------------------------------------
   const bindTracksToOffer = useCallback(async (pc: RTCPeerConnection) => {
-    if (!streamRef.current) return;
-    const videoTrack = streamRef.current.getVideoTracks()[0];
-    const audioTrack = streamRef.current.getAudioTracks()[0];
-
+    const stream = streamRef.current;
+    if (!stream) return;
+    const videoTrack = stream.getVideoTracks()[0];
+    const audioTrack = stream.getAudioTracks()[0];
     const transceivers = pc.getTransceivers();
-    const videoTransceiver = transceivers.find(
-      (t) => t.receiver.track?.kind === 'video' || t.sender.track?.kind === 'video'
-    );
-    const audioTransceiver = transceivers.find(
-      (t) => t.receiver.track?.kind === 'audio' || t.sender.track?.kind === 'audio'
-    );
+    const videoTransceiver = transceivers.find((t) => t.receiver.track?.kind === 'video' || t.sender.track?.kind === 'video');
+    const audioTransceiver = transceivers.find((t) => t.receiver.track?.kind === 'audio' || t.sender.track?.kind === 'audio');
 
     if (videoTransceiver && videoTrack) {
       videoTransceiver.direction = 'sendonly';
       await videoTransceiver.sender.replaceTrack(videoTrack);
     } else if (videoTrack) {
-      pc.addTrack(videoTrack, streamRef.current);
+      pc.addTrack(videoTrack, stream);
     }
-
     if (audioTransceiver && audioTrack) {
       audioTransceiver.direction = 'sendonly';
       await audioTransceiver.sender.replaceTrack(audioTrack);
     } else if (audioTrack) {
-      pc.addTrack(audioTrack, streamRef.current);
+      pc.addTrack(audioTrack, stream);
     }
   }, []);
 
-  // Create or get peer connection for a target peer (Mobile acts as responder)
-  const getOrCreatePeerConnection = useCallback(
-    (targetPeerId: string) => {
-      if (peerConnections.current.has(targetPeerId)) {
-        return peerConnections.current.get(targetPeerId)!;
+  /** Applies the clinic's low-bandwidth tier (bitrate / fps / resolution) to this phone's outgoing video. */
+  const applyTierToPeer = useCallback((pc: RTCPeerConnection, force = false) => {
+    pc.getSenders().forEach((sender) => {
+      if (sender.track?.kind === 'video') void applyTierToSender(sender, 'mobile', tierRef.current, { force });
+    });
+  }, []);
+
+  const getOrCreatePeerConnection = useCallback((targetPeerId: string) => {
+    const existing = peerConnections.current.get(targetPeerId);
+    if (existing && existing.connectionState !== 'closed') return existing;
+
+    const pc = new RTCPeerConnection(rtcConfigRef.current);
+    peerConnections.current.set(targetPeerId, pc);
+
+    pc.onicecandidate = (e) => {
+      if (e.candidate && socketRef.current) {
+        socketRef.current.emit('signal', { targetPeerId, signal: e.candidate, senderRole: 'mobile-cam', streamType: 'mobile' });
       }
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') {
+        try { pc.restartIce(); } catch { /* ignore */ }
+      } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        applyTierToPeer(pc, true);
+      }
+    };
+    return pc;
+  }, [applyTierToPeer]);
 
-      const pc = new RTCPeerConnection(rtcConfigRef.current);
-      peerConnections.current.set(targetPeerId, pc);
+  const applyIceServers = useCallback((servers: RTCIceServer[]) => {
+    rtcConfigRef.current = { ...rtcConfigRef.current, iceServers: servers };
+    peerConnections.current.forEach((pc) => {
+      try {
+        pc.setConfiguration({ ...pc.getConfiguration(), iceServers: servers });
+        pc.restartIce();
+      } catch (err) {
+        console.warn('[Mobile WebRTC] setConfiguration failed', err);
+      }
+    });
+  }, []);
 
-      pc.onicecandidate = (e) => {
-        if (e.candidate && socketRef.current) {
-          socketRef.current.emit('signal', {
-            targetPeerId,
-            signal: e.candidate,
-            senderRole: 'mobile-cam',
-            streamType: 'mobile',
-          });
-        }
-      };
-
-      pc.oniceconnectionstatechange = () => {
-        console.log(`[Mobile WebRTC] ICE state with ${targetPeerId}: ${pc.iceConnectionState}`);
-      };
-
-      return pc;
-    },
-    []
-  );
-
-  // Start mobile camera stream
-  const startCamera = async (mode: 'environment' | 'user') => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-    }
-
+  const loadIceServers = useCallback(async () => {
+    const token = tokenRef.current;
+    if (!token) return;
     try {
-      setVideoStatus('Requesting camera permissions...');
-      let stream: MediaStream;
-      const audioConstraint = isAssistantAudioEnabled
-        ? { echoCancellation: true, noiseSuppression: true }
-        : false;
+      const { iceServers, ttlSeconds } = await fetchIceServers(token);
+      if (Array.isArray(iceServers) && iceServers.length > 0) applyIceServers(iceServers);
+      if (iceTimerRef.current) clearTimeout(iceTimerRef.current);
+      const refreshMs = Math.max(60_000, Math.floor((ttlSeconds || 3600) * 0.8 * 1000));
+      iceTimerRef.current = setTimeout(() => { void loadIceServers(); }, refreshMs);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return; // join-error/revocation path handles it
+      iceTimerRef.current = setTimeout(() => { void loadIceServers(); }, 30_000);
+    }
+  }, [applyIceServers]);
 
+  // ---------------------------------------------------------------------
+  // Camera
+  // ---------------------------------------------------------------------
+  const startCamera = useCallback(async (mode: 'environment' | 'user') => {
+    const seq = ++camSeq.current;
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    setCamError(null);
+    setIsTorchOn(false);
+    setVideoStatus('Requesting camera permissions...');
+
+    const audio = isAssistantAudioEnabled ? { echoCancellation: true, noiseSuppression: true } : false;
+    const size = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    try {
+      let stream: MediaStream;
       if (mode === 'environment') {
-        // Forcing iPhone rear camera: try exact first, then fallback to ideal (Hardening Item 5)
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { exact: 'environment' },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-            },
-            audio: audioConstraint,
-          });
+          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: 'environment' }, ...size }, audio });
         } catch (exactErr) {
-          console.warn('[Camera] Exact environment constraint unavailable, falling back to ideal', exactErr);
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { ideal: 'environment' },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-            },
-            audio: audioConstraint,
-          });
+          if ((exactErr as DOMException)?.name === 'NotAllowedError') throw exactErr;
+          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, ...size }, audio });
         }
       } else {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'user' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-          audio: audioConstraint,
-        });
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'user' }, ...size }, audio });
       }
+      if (seq !== camSeq.current) { stream.getTracks().forEach((t) => t.stop()); return; }
 
       streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
+      if (videoRef.current) videoRef.current.srcObject = stream;
 
-      // Check if torch/flashlight is supported
       const track = stream.getVideoTracks()[0];
-      const capabilities = track.getCapabilities ? (track.getCapabilities() as any) : {};
-      setHasTorchSupport(Boolean(capabilities?.torch));
-
-      setVideoStatus('Streaming Live to Clinic PC');
-
-      // Update tracks on all active peer connections seamlessly via bindTracksToOffer
-      peerConnections.current.forEach(async (pc) => {
-        await bindTracksToOffer(pc);
+      try { track.contentHint = 'motion'; } catch { /* unsupported */ }
+      track.addEventListener('ended', () => {
+        if (seq === camSeq.current) {
+          setVideoStatus('Camera stopped');
+          toast.toast({ id: 'cam-ended', variant: 'error', title: 'Camera stopped', description: 'Another app may have taken the camera.' });
+        }
       });
 
-      // Join room now that camera hardware is verified active
-      joinRoomIfReady();
-    } catch (err: any) {
-      console.error('Mobile camera start error:', err);
-      setVideoStatus(`Camera Error: ${err?.message || 'Access Denied'}`);
-    }
-  };
-
-  const joinRoomIfReady = useCallback(() => {
-    if (hasJoinedRoomRef.current) return;
-    if (socketRef.current?.connected && streamRef.current) {
-      hasJoinedRoomRef.current = true;
-      console.log(`[Mobile Companion] Camera ready and socket connected. Joining room: ${roomId}`);
-      socketRef.current.emit('join-room', {
-        roomId,
-        role: 'mobile-cam',
-        participantId: `mobile-${Date.now()}`,
-        name: 'Mobile Companion Cam',
+      const c = (track.getCapabilities ? track.getCapabilities() : {}) as unknown as ExtCaps;
+      setCaps({
+        torch: Boolean(c.torch),
+        zoom: c.zoom && typeof c.zoom.max === 'number' ? c.zoom : undefined,
+        exposureCompensation: c.exposureCompensation && typeof c.exposureCompensation.max === 'number' ? c.exposureCompensation : undefined,
+        focusMode: Array.isArray(c.focusMode) ? c.focusMode : undefined,
       });
+      setZoom(c.zoom?.min ?? 1);
+      setExposure(0);
+      setFocusMode('continuous');
+
+      setVideoStatus('Streaming live to clinic PC');
+      for (const pc of peerConnections.current.values()) {
+        await bindTracksToOffer(pc).catch((e) => console.warn('[Mobile WebRTC] rebind failed', e));
+      }
+      tryJoin();
+      void acquireWakeLock();
+    } catch (err) {
+      if (seq !== camSeq.current) return;
+      const info = classifyMediaError(err, isAssistantAudioEnabled ? 'camera and microphone' : 'camera');
+      setCamError(info);
+      setVideoStatus(info.title);
     }
-  }, [roomId]);
+  }, [acquireWakeLock, bindTracksToOffer, isAssistantAudioEnabled, toast, tryJoin]);
 
   useEffect(() => {
-    startCamera(facingMode);
+    if (phase !== 'ready') return;
+    void startCamera(facingMode);
+    return () => { stopCamera(); };
+  }, [phase, facingMode, isAssistantAudioEnabled, retryNonce, startCamera, stopCamera]);
+
+  // ---------------------------------------------------------------------
+  // Visibility + wake lock re-acquire
+  // ---------------------------------------------------------------------
+  useEffect(() => {
+    if (phase !== 'ready') return;
+    const onVis = () => {
+      const hidden = document.visibilityState === 'hidden';
+      socketRef.current?.emit('mobile-visibility-change', { roomId, isBackgrounded: hidden });
+      setVideoStatus(hidden ? 'Paused by OS (backgrounded)' : 'Streaming live to clinic PC');
+      if (!hidden) void acquireWakeLock(); // wake locks are released when the tab is hidden
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [phase, roomId, acquireWakeLock]);
+
+  // ---------------------------------------------------------------------
+  // Battery
+  // ---------------------------------------------------------------------
+  useEffect(() => {
+    if (phase !== 'ready') return;
+    const nav = navigator as unknown as { getBattery?: () => Promise<BatteryManagerLike> };
+    if (!nav.getBattery) return;
+    let cancelled = false;
+    let mgr: BatteryManagerLike | null = null;
+    const onChange = () => {
+      if (!mgr) return;
+      setBattery({ level: mgr.level, charging: mgr.charging });
+      if (mgr.level < LOW_BATTERY && !mgr.charging) {
+        if (!lowBatteryWarned.current) {
+          lowBatteryWarned.current = true;
+          toast.toast({ id: 'low-battery', variant: 'warning', title: 'Battery low', description: `${Math.round(mgr.level * 100)}% left. Plug in the phone to avoid interruption.`, durationMs: 10000 });
+        }
+      } else if (mgr.level >= LOW_BATTERY + 0.05 || mgr.charging) {
+        lowBatteryWarned.current = false;
+      }
+      emitDeviceStatus();
+    };
+    nav.getBattery().then((m) => {
+      if (cancelled) return;
+      mgr = m;
+      batteryRef.current = m;
+      m.addEventListener('levelchange', onChange);
+      m.addEventListener('chargingchange', onChange);
+      onChange();
+    }).catch(() => {});
+    const interval = setInterval(emitDeviceStatus, STATUS_INTERVAL_MS);
     return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-      }
+      cancelled = true;
+      clearInterval(interval);
+      mgr?.removeEventListener('levelchange', onChange);
+      mgr?.removeEventListener('chargingchange', onChange);
+      batteryRef.current = null;
     };
-  }, [facingMode, isAssistantAudioEnabled]);
+  }, [phase, emitDeviceStatus, toast]);
 
-  // Page Visibility API: Detect iOS/Android backgrounding & notify clinic PC (Hardening Item 2)
+  // ---------------------------------------------------------------------
+  // Socket
+  // ---------------------------------------------------------------------
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      const isHidden = document.visibilityState === 'hidden';
-      if (socketRef.current) {
-        socketRef.current.emit('mobile-visibility-change', {
-          roomId,
-          isBackgrounded: isHidden,
-        });
-      }
-      setVideoStatus(isHidden ? 'Paused by OS (Backgrounded)' : 'Streaming Live to Clinic PC');
-    };
+    if (phase !== 'ready' || !tokenRef.current) return;
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [roomId]);
-
-  // Connect to Socket.io signaling
-  useEffect(() => {
-    const s = io({
-      transports: ['websocket', 'polling'],
-      reconnectionAttempts: 10,
-    });
+    void loadIceServers();
+    const s = io({ transports: ['websocket', 'polling'], reconnectionAttempts: 20 });
+    socketRef.current = s;
+    let hadConnectedOnce = false;
 
     s.on('connect', () => {
       setIsConnected(true);
-      joinRoomIfReady();
-    });
-
-    s.on('disconnect', () => setIsConnected(false));
-
-    // Update ICE servers when room state provides Xirsys credentials
-    s.on('room-state', (data: { participants?: any[]; iceServers?: RTCIceServer[] }) => {
-      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-        console.log(`[Mobile WebRTC] Received ${data.iceServers.length} Xirsys STUN/TURN servers via signaling`);
-        rtcConfigRef.current = { iceServers: data.iceServers };
+      // Re-join on EVERY connect. After a drop our socket id changed, so old peer
+      // connections are stale: rebuild them when the clinic PC re-offers.
+      joinedRef.current = false;
+      if (hadConnectedOnce) {
+        closeAllPeers();
+        toast.toast({ id: 'net', variant: 'success', title: 'Reconnected', description: 'Re-joining the consultation...' });
+        void loadIceServers();
       }
+      hadConnectedOnce = true;
+      tryJoin();
+    });
+    s.on('disconnect', () => {
+      setIsConnected(false);
+      joinedRef.current = false;
+      toast.toast({ id: 'net', variant: 'warning', title: 'Connection lost', description: 'Trying to reconnect...', durationMs: 0 });
+    });
+    s.on('connect_error', () => setIsConnected(false));
+
+    s.on('room-state', (data: { iceServers?: RTCIceServer[] }) => {
+      if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) applyIceServers(data.iceServers);
+      emitDeviceStatus();
+    });
+    s.on('ice-servers-refreshed', (data?: { iceServers?: RTCIceServer[] }) => {
+      if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) applyIceServers(data.iceServers);
+      else void loadIceServers();
     });
 
-    // Handle peer WebRTC signals (Offers, Answers, ICE candidates)
-    s.on('signal', async ({ senderPeerId, signal }) => {
-      const pc = getOrCreatePeerConnection(senderPeerId);
+    s.on('join-error', (e: JoinErrorPayload) => {
+      joinedRef.current = false;
+      if (e?.code === 'REVOKED') { handleRevoked('The clinic PC unpaired this phone.'); return; }
+      if (e?.code === 'UNAUTHORIZED' || e?.code === 'INVALID') {
+        handleRevoked('Your pairing expired or is no longer valid.');
+        return;
+      }
+      toast.toast({ id: 'join-error', variant: 'error', title: e?.code === 'ROOM_FULL' ? 'Room is full' : e?.code === 'RATE_LIMITED' ? 'Too many attempts' : 'Could not join', description: e?.message });
+    });
+    s.on('pairing-revoked', () => handleRevoked('The clinic PC unpaired this phone.'));
 
+    s.on('signal', async ({ senderPeerId, signal }: { senderPeerId: string; signal: RTCSessionDescriptionInit & RTCIceCandidateInit }) => {
+      const pc = getOrCreatePeerConnection(senderPeerId);
       try {
         if ('sdp' in signal) {
           if (signal.type === 'offer') {
-            // If we have an unexpected local offer in-flight, rollback safely
             if (pc.signalingState !== 'stable') {
-              try {
-                await pc.setLocalDescription({ type: 'rollback' });
-              } catch (rbErr) {
-                console.warn('[Mobile WebRTC] Rollback error:', rbErr);
-              }
+              try { await pc.setLocalDescription({ type: 'rollback' }); } catch (rbErr) { console.warn('[Mobile WebRTC] Rollback error:', rbErr); }
             }
-
-            // 1. Establish offered transceivers from remote description
             await pc.setRemoteDescription(new RTCSessionDescription(signal));
-
-            // 2. Bind active camera tracks to the offered transceivers (direction: sendonly)
             await bindTracksToOffer(pc);
 
-            // 3. Drain queued ICE candidates
             const queued = iceCandidatesQueue.current.get(senderPeerId) || [];
-            for (const cand of queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(console.warn);
-            }
+            for (const cand of queued) await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(console.warn);
             iceCandidatesQueue.current.delete(senderPeerId);
 
-            // 4. Create answer
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
+            applyTierToPeer(pc, true);
 
             const videoTrack = streamRef.current?.getVideoTracks()[0];
-            const trackMeta = videoTrack
-              ? [
-                  {
-                    trackId: videoTrack.id,
-                    streamId: streamRef.current?.id,
-                    feedType: 'mobile',
-                  },
-                ]
-              : [];
-
-            s.emit('signal', {
-              targetPeerId: senderPeerId,
-              signal: answer,
-              senderRole: 'mobile-cam',
-              streamType: 'mobile',
-              trackMeta,
-            });
-            console.log(`[Mobile WebRTC] Answered offer from peer ${senderPeerId} with ${trackMeta.length} tracks`);
+            const trackMeta = videoTrack ? [{ trackId: videoTrack.id, streamId: streamRef.current?.id, feedType: 'mobile' }] : [];
+            s.emit('signal', { targetPeerId: senderPeerId, signal: answer, senderRole: 'mobile-cam', streamType: 'mobile', trackMeta });
           } else if (signal.type === 'answer') {
             if (pc.signalingState === 'have-local-offer') {
               await pc.setRemoteDescription(new RTCSessionDescription(signal));
               const queued = iceCandidatesQueue.current.get(senderPeerId) || [];
-              for (const cand of queued) {
-                await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(console.warn);
-              }
+              for (const cand of queued) await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(console.warn);
               iceCandidatesQueue.current.delete(senderPeerId);
             }
           }
         } else if ('candidate' in signal && signal.candidate) {
           if (pc.remoteDescription && pc.remoteDescription.type) {
-            try {
-              await pc.addIceCandidate(new RTCIceCandidate(signal));
-            } catch (candErr) {
-              console.warn('[Mobile WebRTC] Error adding ICE candidate:', candErr);
-            }
+            await pc.addIceCandidate(new RTCIceCandidate(signal)).catch((e) => console.warn('[Mobile WebRTC] ICE candidate error:', e));
           } else {
             const queue = iceCandidatesQueue.current.get(senderPeerId) || [];
             queue.push(signal);
@@ -330,136 +523,236 @@ export default function MobileCompanionPage() {
       }
     });
 
-    s.on('peer-left', ({ socketId }) => {
-      if (peerConnections.current.has(socketId)) {
-        peerConnections.current.get(socketId)?.close();
-        peerConnections.current.delete(socketId);
-      }
+    // Server relays {tier, senderId, senderRole}; the phone follows the tier the clinic's monitor decided on
+    s.on('low-bandwidth-state', (d: { tier?: LowBandwidthTier }) => {
+      if (d?.tier !== 'optimal' && d?.tier !== 'moderate' && d?.tier !== 'critical') return;
+      tierRef.current = d.tier;
+      peerConnections.current.forEach((pc) => applyTierToPeer(pc));
+    });
+
+    s.on('peer-left', ({ socketId }: { socketId: string }) => {
+      peerConnections.current.get(socketId)?.close();
+      peerConnections.current.delete(socketId);
       iceCandidatesQueue.current.delete(socketId);
     });
 
-    socketRef.current = s;
-
     return () => {
+      if (iceTimerRef.current) clearTimeout(iceTimerRef.current);
+      s.removeAllListeners();
       s.disconnect();
+      socketRef.current = null;
+      joinedRef.current = false;
+      closeAllPeers();
+      toast.dismiss('net');
     };
-  }, [roomId, getOrCreatePeerConnection, bindTracksToOffer, joinRoomIfReady]);
+  }, [phase, applyIceServers, applyTierToPeer, bindTracksToOffer, closeAllPeers, emitDeviceStatus, getOrCreatePeerConnection, handleRevoked, loadIceServers, toast, tryJoin]);
 
-  // Toggle Torch/Flashlight
-  const toggleTorch = async () => {
-    if (!streamRef.current) return;
-    const track = streamRef.current.getVideoTracks()[0];
-    if (!track) return;
+  useEffect(() => () => { void releaseWakeLock(); }, [releaseWakeLock]);
 
+  // ---------------------------------------------------------------------
+  // Camera controls
+  // ---------------------------------------------------------------------
+  const applyAdvanced = useCallback(async (c: Record<string, unknown>) => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return false;
     try {
-      const nextTorch = !isTorchOn;
-      await (track as any).applyConstraints({
-        advanced: [{ torch: nextTorch }],
-      });
-      setIsTorchOn(nextTorch);
+      await track.applyConstraints({ advanced: [c] } as unknown as MediaTrackConstraints);
+      return true;
     } catch (err) {
-      console.warn('Torch constraint error:', err);
+      console.warn('applyConstraints failed', c, err);
+      return false;
+    }
+  }, []);
+
+  const toggleTorch = async () => {
+    const next = !isTorchOn;
+    if (await applyAdvanced({ torch: next })) setIsTorchOn(next);
+    else toast.warning('Torch unavailable', 'This camera does not allow the flashlight right now.');
+  };
+
+  const changeZoom = useCallback(async (value: number) => {
+    const zc = caps.zoom;
+    if (!zc) return;
+    const v = Math.min(zc.max, Math.max(zc.min, value));
+    setZoom(v);
+    await applyAdvanced({ zoom: v });
+  }, [caps.zoom, applyAdvanced]);
+
+  const changeExposure = async (value: number) => {
+    setExposure(value);
+    await applyAdvanced({ exposureCompensation: value });
+  };
+
+  const changeFocus = async (mode: FocusMode) => {
+    if (await applyAdvanced({ focusMode: mode })) setFocusMode(mode);
+    else toast.warning('Focus mode not supported');
+  };
+
+  // Pinch-to-zoom on the viewfinder
+  const dist = () => {
+    const pts = Array.from(pointers.current.values());
+    return pts.length >= 2 ? Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) : 0;
+  };
+  const onPointerDown = (e: React.PointerEvent) => {
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size === 2) pinchStart.current = { dist: dist(), zoom };
+  };
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (!pointers.current.has(e.pointerId)) return;
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size === 2 && pinchStart.current && pinchStart.current.dist > 0) {
+      void changeZoom(pinchStart.current.zoom * (dist() / pinchStart.current.dist));
     }
   };
-
-  // Flip Front/Back camera
-  const toggleCameraFacing = () => {
-    setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'));
+  const onPointerUp = (e: React.PointerEvent) => {
+    pointers.current.delete(e.pointerId);
+    if (pointers.current.size < 2) pinchStart.current = null;
   };
 
+  // ---------------------------------------------------------------------
+  // Render
+  // ---------------------------------------------------------------------
+  if (phase === 'init') {
+    return (
+      <main id="main" className="flex-1 min-h-screen flex items-center justify-center bg-black text-slate-200">
+        <p className="text-sm" role="status">Connecting to clinic...</p>
+      </main>
+    );
+  }
+
+  if (phase === 'unpaired' || phase === 'revoked') {
+    return (
+      <main id="main" className="flex-1 min-h-screen flex items-center justify-center p-5 bg-black text-white overflow-y-auto">
+        <div className="w-full max-w-sm text-center space-y-4">
+          {phase === 'revoked' ? <ScanLine className="w-12 h-12 text-amber-400 mx-auto" aria-hidden /> : <QrCode className="w-12 h-12 text-cyan-400 mx-auto" aria-hidden />}
+          <h1 className="text-lg font-bold">{phase === 'revoked' ? 'Phone unpaired' : 'Scan a fresh QR code'}</h1>
+          <p className="text-sm text-slate-300" role="status">
+            {revokedMsg || 'Scan a fresh QR code from the clinic PC to connect this phone as a camera.'}
+          </p>
+          <p className="text-xs text-slate-400">On the clinic PC open the room, choose &quot;Pair mobile camera&quot; and scan the new code.</p>
+          <ConsentNotice variant="mobile" className="text-left" />
+        </div>
+      </main>
+    );
+  }
+
+  const zc = caps.zoom;
+  const ec = caps.exposureCompensation;
+  const canFocus = !!caps.focusMode && caps.focusMode.includes('manual');
+  const lowBatt = battery && battery.level < LOW_BATTERY && !battery.charging;
+
   return (
-    <div className="relative w-full h-full min-h-screen bg-black flex flex-col justify-between overflow-hidden text-white select-none">
-      {/* Top Header Status Bar */}
+    <main id="main" className="relative w-full h-full min-h-screen bg-black flex flex-col justify-between overflow-hidden text-white select-none">
       <div className="relative z-20 flex items-center justify-between p-4 bg-gradient-to-b from-black/80 to-transparent">
         <div className="flex items-center gap-2">
-          <span className={`w-3 h-3 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-500'}`} />
+          <span className={`w-3 h-3 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-500'}`} aria-hidden />
           <div>
-            <h1 className="text-xs font-black tracking-wider uppercase text-cyan-400">
-              Mobile Companion Camera
-            </h1>
-            <p className="text-[10px] text-slate-300 font-mono">Room: {roomId}</p>
+            <h1 className="text-xs font-black tracking-wider uppercase text-cyan-400">Mobile Companion Camera</h1>
+            <p className="text-xs text-slate-300 font-mono">Room: {roomId}</p>
           </div>
         </div>
-
-        <div className="flex items-center gap-1.5 bg-slate-900/80 px-2.5 py-1 rounded-full border border-slate-700 text-[11px] font-mono">
-          <Wifi className="w-3.5 h-3.5 text-cyan-400" />
-          <span>{isConnected ? 'ONLINE' : 'CONNECTING'}</span>
+        <div className="flex items-center gap-1.5">
+          {battery && (
+            <span className={`flex items-center gap-1 px-2 py-1 rounded-full border text-xs font-mono ${lowBatt ? 'bg-amber-950/80 border-amber-600 text-amber-300' : 'bg-slate-900/80 border-slate-700 text-slate-200'}`} aria-label={`Battery ${Math.round(battery.level * 100)} percent${battery.charging ? ', charging' : ''}`}>
+              <BatteryLow className="w-3.5 h-3.5" aria-hidden />{Math.round(battery.level * 100)}%{battery.charging ? '+' : ''}
+            </span>
+          )}
+          <span className="flex items-center gap-1.5 bg-slate-900/80 px-2.5 py-1 rounded-full border border-slate-700 text-xs font-mono" role="status">
+            {isConnected ? <Wifi className="w-3.5 h-3.5 text-cyan-400" aria-hidden /> : <WifiOff className="w-3.5 h-3.5 text-rose-400" aria-hidden />}
+            <span>{isConnected ? 'ONLINE' : 'CONNECTING'}</span>
+          </span>
         </div>
       </div>
 
-      {/* Fullscreen Video Viewfinder */}
-      <div className="absolute inset-0 z-10 flex items-center justify-center bg-black">
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted // Strictly muted on mobile to eliminate acoustic loop with PC
-          className="w-full h-full object-cover"
-        />
-
-        {/* Live indicator overlay */}
-        <div className="absolute top-20 left-4 z-20 bg-black/60 backdrop-blur-md px-3 py-1 rounded-lg border border-slate-700/60 text-xs">
-          <span className="text-slate-300 font-medium">{videoStatus}</span>
+      <div
+        className="absolute inset-0 z-10 flex items-center justify-center bg-black"
+        style={{ touchAction: 'none' }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+      >
+        <video ref={videoRef} autoPlay playsInline muted aria-label="Camera viewfinder" className="w-full h-full object-cover" />
+        <div className="absolute top-20 left-4 right-4 z-20 flex flex-wrap gap-2 pointer-events-none">
+          <span className="bg-black/60 backdrop-blur-md px-3 py-1 rounded-lg border border-slate-700/60 text-xs text-slate-200 font-medium" role="status">{videoStatus}</span>
+          <span className={`bg-black/60 backdrop-blur-md px-3 py-1 rounded-lg border text-xs font-medium ${wakeLockActive ? 'border-emerald-700 text-emerald-300' : 'border-slate-700/60 text-slate-300'}`}>
+            {wakeLockSupported ? (wakeLockActive ? 'Screen stays awake' : 'Screen may lock') : 'Wake lock unsupported'}
+          </span>
+          {zc && zoom > zc.min + 0.01 && <span className="bg-black/60 px-3 py-1 rounded-lg border border-slate-700/60 text-xs text-cyan-300 font-mono">{zoom.toFixed(1)}x</span>}
         </div>
+        {camError && (
+          <div className="absolute inset-x-4 top-36 z-30 max-w-sm mx-auto">
+            <HardwareFixCard error={camError} device="camera" onRetry={() => setRetryNonce((n) => n + 1)} />
+          </div>
+        )}
       </div>
 
-      {/* Bottom Controls Bar */}
-      <div className="relative z-20 p-6 bg-gradient-to-t from-black/95 via-black/80 to-transparent flex flex-col gap-4">
-        {/* Assistant Audio Switch info */}
+      <div className="relative z-20 p-4 pb-6 bg-gradient-to-t from-black/95 via-black/80 to-transparent flex flex-col gap-3">
+        {lowBatt && (
+          <p role="alert" className="text-xs text-amber-300 bg-amber-950/70 border border-amber-700 rounded-lg px-3 py-2">
+            Battery is under 20%. Plug the phone in to keep the feed running.
+          </p>
+        )}
+
+        {showControls && (
+          <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3 space-y-3" aria-label="Camera controls">
+            {zc ? (
+              <label className="block text-xs text-slate-200">
+                <span className="flex items-center gap-1.5 mb-1"><ZoomIn className="w-4 h-4 text-cyan-400" aria-hidden /> Zoom <span className="font-mono text-slate-400">{zoom.toFixed(1)}x</span></span>
+                <input type="range" aria-label="Zoom" min={zc.min} max={zc.max} step={zc.step || 0.1} value={zoom} onChange={(e) => void changeZoom(Number(e.target.value))} className="w-full accent-cyan-500" />
+              </label>
+            ) : <p className="text-xs text-slate-400">Zoom is not supported by this camera.</p>}
+            {ec && (
+              <label className="block text-xs text-slate-200">
+                <span className="flex items-center gap-1.5 mb-1"><Sun className="w-4 h-4 text-amber-400" aria-hidden /> Exposure <span className="font-mono text-slate-400">{exposure.toFixed(1)}</span></span>
+                <input type="range" aria-label="Exposure compensation" min={ec.min} max={ec.max} step={ec.step || 0.1} value={exposure} onChange={(e) => void changeExposure(Number(e.target.value))} className="w-full accent-amber-400" />
+              </label>
+            )}
+            {caps.focusMode && (
+              <div className="flex items-center gap-2 text-xs text-slate-200">
+                <Focus className="w-4 h-4 text-cyan-400" aria-hidden /> Focus
+                <div className="ml-auto inline-flex rounded-lg overflow-hidden border border-slate-700" role="group" aria-label="Focus mode">
+                  <button type="button" aria-pressed={focusMode === 'continuous'} onClick={() => void changeFocus('continuous')} className={`px-3 py-1.5 text-xs font-bold ${focusMode === 'continuous' ? 'bg-cyan-600 text-white' : 'bg-slate-800 text-slate-300'}`}>Auto</button>
+                  <button type="button" aria-pressed={focusMode === 'manual'} disabled={!canFocus} onClick={() => void changeFocus('manual')} className={`px-3 py-1.5 text-xs font-bold disabled:opacity-40 ${focusMode === 'manual' ? 'bg-cyan-600 text-white' : 'bg-slate-800 text-slate-300'}`}>Lock</button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="flex items-center justify-between bg-slate-900/90 border border-slate-800 p-2.5 rounded-xl text-xs">
           <div className="flex items-center gap-2">
-            {isAssistantAudioEnabled ? (
-              <Mic className="w-4 h-4 text-emerald-400" />
-            ) : (
-              <MicOff className="w-4 h-4 text-slate-400" />
-            )}
+            {isAssistantAudioEnabled ? <Mic className="w-4 h-4 text-emerald-400" aria-hidden /> : <MicOff className="w-4 h-4 text-slate-400" aria-hidden />}
             <div>
-              <p className="font-semibold text-slate-200">
-                {isAssistantAudioEnabled ? 'Assistant Mic Active' : 'Audio Muted (Anti-Feedback)'}
-              </p>
-              <p className="text-[10px] text-slate-400">
-                Muted by default to prevent speaker echo with the clinic PC
-              </p>
+              <p className="font-semibold text-slate-200">{isAssistantAudioEnabled ? 'Assistant mic active' : 'Audio muted (anti-feedback)'}</p>
+              <p className="text-xs text-slate-400">Muted by default to prevent echo with the clinic PC</p>
             </div>
           </div>
-          <button
-            onClick={() => setIsAssistantAudioEnabled(!isAssistantAudioEnabled)}
-            className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
-              isAssistantAudioEnabled
-                ? 'bg-rose-900/60 text-rose-300 border border-rose-700'
-                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-            }`}
-          >
-            {isAssistantAudioEnabled ? 'Mute' : 'Enable Mic'}
+          <button type="button" aria-pressed={isAssistantAudioEnabled} onClick={() => setIsAssistantAudioEnabled((v) => !v)} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${isAssistantAudioEnabled ? 'bg-rose-900/60 text-rose-300 border border-rose-700' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'}`}>
+            {isAssistantAudioEnabled ? 'Mute' : 'Enable mic'}
           </button>
         </div>
 
-        {/* Big Touch Controls */}
-        <div className="flex items-center justify-around">
-          {/* Torch Toggle */}
-          <button
-            onClick={toggleTorch}
-            disabled={!hasTorchSupport}
-            className={`p-4 rounded-2xl border transition flex flex-col items-center gap-1 ${
-              isTorchOn
-                ? 'bg-amber-500/20 text-amber-300 border-amber-500/60 shadow-lg'
-                : 'bg-slate-900/80 text-slate-400 border-slate-800 disabled:opacity-40'
-            }`}
-          >
-            {isTorchOn ? <Flashlight className="w-6 h-6 text-amber-400" /> : <FlashlightOff className="w-6 h-6" />}
-            <span className="text-[10px] font-bold">Torch</span>
+        <div className="flex items-center justify-around gap-2">
+          <button type="button" onClick={toggleTorch} disabled={!caps.torch} aria-pressed={isTorchOn} aria-label={isTorchOn ? 'Turn torch off' : 'Turn torch on'} className={`p-3 min-w-[76px] rounded-2xl border transition flex flex-col items-center gap-1 ${isTorchOn ? 'bg-amber-500/20 text-amber-300 border-amber-500/60' : 'bg-slate-900/80 text-slate-300 border-slate-800 disabled:opacity-40'}`}>
+            {isTorchOn ? <Flashlight className="w-6 h-6 text-amber-400" aria-hidden /> : <FlashlightOff className="w-6 h-6" aria-hidden />}
+            <span className="text-xs font-bold">Torch</span>
           </button>
-
-          {/* Flip Camera */}
-          <button
-            onClick={toggleCameraFacing}
-            className="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 text-slate-300 hover:text-white transition flex flex-col items-center gap-1 active:scale-95"
-          >
-            <FlipHorizontal className="w-6 h-6 text-cyan-400" />
-            <span className="text-[10px] font-bold">Flip Lens</span>
+          <button type="button" onClick={() => setFacingMode((p) => (p === 'environment' ? 'user' : 'environment'))} aria-label="Flip camera lens" className="p-3 min-w-[76px] rounded-2xl bg-slate-900/80 border border-slate-800 text-slate-200 hover:text-white transition flex flex-col items-center gap-1 active:scale-95">
+            <FlipHorizontal className="w-6 h-6 text-cyan-400" aria-hidden />
+            <span className="text-xs font-bold">Flip lens</span>
+          </button>
+          <button type="button" onClick={() => setShowControls((v) => !v)} aria-expanded={showControls} aria-label="Zoom, exposure and focus controls" className="p-3 min-w-[76px] rounded-2xl bg-slate-900/80 border border-slate-800 text-slate-200 hover:text-white transition flex flex-col items-center gap-1 active:scale-95">
+            <SlidersHorizontal className="w-6 h-6 text-cyan-400" aria-hidden />
+            <span className="text-xs font-bold">Controls</span>
           </button>
         </div>
+
+        <details className="text-xs text-slate-300">
+          <summary className="cursor-pointer inline-flex items-center gap-1.5 font-semibold"><Camera className="w-3.5 h-3.5" aria-hidden /> Consent &amp; privacy</summary>
+          <ConsentNotice variant="mobile" className="mt-2" />
+        </details>
       </div>
-    </div>
+    </main>
   );
 }

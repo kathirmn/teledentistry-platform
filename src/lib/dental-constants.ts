@@ -57,3 +57,91 @@ export const CLINICAL_CONDITION_TAGS = [
   { label: 'Calculus / Plaque', color: '#84cc16' }, // Lime
   { label: 'Sound / Clear', color: '#10b981' },   // Green
 ];
+
+// ---------------------------------------------------------------------------
+// Odontogram helpers (pure)
+// ---------------------------------------------------------------------------
+export type ToothSystemName = 'FDI' | 'Universal';
+
+export const FDI_UPPER_ROW = ['18', '17', '16', '15', '14', '13', '12', '11', '21', '22', '23', '24', '25', '26', '27', '28'];
+export const FDI_LOWER_ROW = ['48', '47', '46', '45', '44', '43', '42', '41', '31', '32', '33', '34', '35', '36', '37', '38'];
+
+const BY_FDI = new Map(DENTAL_TEETH.map((t) => [t.fdi, t]));
+const BY_UNIVERSAL = new Map(DENTAL_TEETH.map((t) => [t.universal, t]));
+
+export function getToothByFdi(fdi: string): ToothInfo | undefined {
+  return BY_FDI.get(fdi);
+}
+
+/** Label for a tooth in the requested numbering system ("14" / "#5"). */
+export function toothLabel(tooth: ToothInfo, system: ToothSystemName): string {
+  return system === 'FDI' ? tooth.fdi : `#${tooth.universal}`;
+}
+
+/** Resolves a badge's `toothNumber` ('14', '#5', '5') to its tooth, honouring the badge's own system. */
+export function resolveBadgeTooth(toothNumber: string, system: ToothSystemName): ToothInfo | undefined {
+  const raw = toothNumber.trim().replace(/^#/, '');
+  if (system === 'Universal') return BY_UNIVERSAL.get(raw) ?? (toothNumber.trim().startsWith('#') ? undefined : BY_FDI.get(raw));
+  return BY_FDI.get(raw);
+}
+
+export function conditionColor(label: string | undefined, fallback = '#94a3b8'): string {
+  return CLINICAL_CONDITION_TAGS.find((t) => t.label === label)?.color ?? fallback;
+}
+
+export interface ToothFinding {
+  tooth: ToothInfo;
+  /** condition label -> number of badges placing it */
+  conditions: Array<{ label: string; color: string; count: number }>;
+  total: number;
+  /** ids of snapshots that contain a badge on this tooth */
+  snapshotIds: string[];
+}
+
+export interface OdontogramSummary {
+  /** keyed by FDI number; only teeth with at least one badge */
+  byTooth: Map<string, ToothFinding>;
+  totalBadges: number;
+  /** badges whose number could not be mapped to one of the 32 teeth */
+  unmapped: number;
+}
+
+interface SnapshotLike {
+  id: string;
+  annotations?: { badges?: Array<{ toothNumber: string; system: ToothSystemName; conditionTag?: string; color: string }> };
+}
+
+/** Aggregates every DentalBadge placed across all snapshots into per-tooth findings. */
+export function aggregateOdontogram(snapshots: SnapshotLike[]): OdontogramSummary {
+  const byTooth = new Map<string, ToothFinding>();
+  let totalBadges = 0;
+  let unmapped = 0;
+  for (const snap of snapshots) {
+    for (const b of snap.annotations?.badges ?? []) {
+      totalBadges += 1;
+      const tooth = resolveBadgeTooth(b.toothNumber, b.system);
+      if (!tooth) {
+        unmapped += 1;
+        continue;
+      }
+      let f = byTooth.get(tooth.fdi);
+      if (!f) {
+        f = { tooth, conditions: [], total: 0, snapshotIds: [] };
+        byTooth.set(tooth.fdi, f);
+      }
+      f.total += 1;
+      if (!f.snapshotIds.includes(snap.id)) f.snapshotIds.push(snap.id);
+      const label = b.conditionTag || 'Flagged';
+      const existing = f.conditions.find((c) => c.label === label);
+      if (existing) existing.count += 1;
+      else f.conditions.push({ label, color: conditionColor(label, b.color), count: 1 });
+    }
+  }
+  return { byTooth, totalBadges, unmapped };
+}
+
+/** Findings ordered by FDI quadrant sequence (upper arch then lower) for tables. */
+export function orderedFindings(summary: OdontogramSummary): ToothFinding[] {
+  const order = [...FDI_UPPER_ROW, ...FDI_LOWER_ROW];
+  return order.map((fdi) => summary.byTooth.get(fdi)).filter((f): f is ToothFinding => !!f);
+}

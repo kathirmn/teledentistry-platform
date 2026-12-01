@@ -1,0 +1,162 @@
+/**
+ * Shared client <-> server protocol contract (v1).
+ * The server (CommonJS, server/*.js) mirrors these shapes with Zod schemas in server/validation.js.
+ * Any change here MUST be reflected there.
+ */
+import type { ParticipantRole, VideoFeedType } from './webrtc-types';
+
+// ---------------------------------------------------------------------------
+// Room access tokens (issued + verified ONLY by the server, HS256 JWT via `jose`)
+// ---------------------------------------------------------------------------
+export type TokenKind = 'room' | 'invite' | 'pairing';
+
+export interface RoomTokenClaims {
+  kind: 'room';
+  roomId: string;
+  role: ParticipantRole; // authoritative role — never taken from the URL
+  name: string;
+  sub: string; // participantId
+  exp: number;
+  jti: string;
+}
+
+// sessionStorage key where the client keeps its room token for a room
+export const roomTokenStorageKey = (roomId: string) => `td:token:${roomId.toUpperCase()}`;
+export const ROOM_ID_PATTERN = /^CASE-[A-Z0-9]{6}$/;
+
+// ---------------------------------------------------------------------------
+// HTTP API (served by server.js / server/http-api.js). JSON in/out.
+// Authenticated routes use `Authorization: Bearer <room token>`.
+// Errors: { error: { code: string; message: string } } with 4xx/5xx status.
+// ---------------------------------------------------------------------------
+export interface CreateRoomRequest { name: string }
+export interface CreateRoomResponse {
+  roomId: string;
+  token: string; // junior-dentist room token
+  inviteUrl: string; // `${APP_URL}/?room=<roomId>&invite=<inviteToken>` for the senior specialist
+  inviteToken: string;
+  expiresAt: number;
+}
+// POST /api/rooms/:roomId/join
+export interface JoinRoomRequest { invite: string; name: string }
+export interface JoinRoomResponse { token: string; role: ParticipantRole; roomId: string; expiresAt: number }
+// POST /api/rooms/:roomId/invite  (junior Bearer) -> fresh invite link
+export interface InviteResponse { inviteUrl: string; inviteToken: string; expiresAt: number }
+// POST /api/rooms/:roomId/pairing  (junior Bearer)
+export interface PairingResponse { pairingToken: string; url: string; lanUrls: string[]; expiresAt: number }
+// POST /api/rooms/:roomId/pairing/redeem  { pairingToken }  -> single use
+export interface RedeemPairingResponse { token: string; role: 'mobile-cam'; roomId: string; expiresAt: number }
+// POST /api/rooms/:roomId/pairing/revoke  (junior Bearer) -> { ok: true }
+// GET  /api/ice-servers  (Bearer) -> IceServersResponse
+export interface IceServersResponse { iceServers: RTCIceServer[]; ttlSeconds: number }
+// POST /api/livekit-token (Bearer) -> 404 if SFU not configured
+export interface LiveKitTokenResponse { url: string; token: string }
+// POST /api/audit (Bearer) { event: ClientAuditEvent; meta?: Record<string, string | number | boolean> } -> 204
+export type ClientAuditEvent =
+  | 'snapshot_captured'
+  | 'local_recording_started'
+  | 'local_recording_stopped'
+  | 'pdf_exported'
+  | 'session_wrapup';
+// GET /api/health -> { status: 'ok' | 'degraded', checks: Record<string, 'ok' | 'down' | 'disabled'> }
+
+// ---------------------------------------------------------------------------
+// Socket.IO events
+// ---------------------------------------------------------------------------
+export interface JoinRoomPayload { roomId: string; token: string }
+export interface JoinErrorPayload { code: 'UNAUTHORIZED' | 'ROOM_FULL' | 'INVALID' | 'RATE_LIMITED' | 'REVOKED'; message: string }
+
+export interface RoomStatePayload {
+  self: { id: string; name: string; role: ParticipantRole };
+  participants: Array<{ id: string; name: string; role: ParticipantRole; socketId: string; joinedAt: number; streamEpoch: number }>;
+  iceServers: RTCIceServer[];
+  iceTtlSeconds: number;
+  isLiveKitAvailable: boolean;
+  recording: RecordingStatePayload | null;
+  localIp?: string;
+  httpPort?: number;
+  httpsPort?: number;
+}
+
+export interface RecordingStatePayload {
+  isRecording: boolean;
+  isPaused: boolean;
+  startedBy: string; // display name
+  startedByRole: ParticipantRole;
+  mode: RecordingMode;
+  timestamp: number; // ms epoch when recording started (or state changed)
+  startedById?: string; // server-stamped participantId of the recorder (only they can stop it)
+}
+export type RecordingMode = 'follow-focus' | 'pip' | 'raw';
+
+export interface ParticipantMediaStatePayload {
+  participantId: string;
+  audioMuted: boolean;
+  videoEnabled: boolean;
+  speaking?: boolean;
+}
+
+export interface MobileDeviceStatusPayload {
+  batteryLevel: number | null; // 0..1
+  charging: boolean | null;
+  wakeLockActive: boolean;
+}
+
+export interface QosTelemetryPayload {
+  rttMs: number;
+  packetLossPercent: number;
+  uplinkKbps: number;
+  tier: 'optimal' | 'moderate' | 'critical';
+  qualityLimitationReason?: string;
+  fps?: number;
+}
+
+/** Client -> server events (all payloads validated server-side, server stamps sender identity). */
+export const ClientEvents = {
+  JOIN_ROOM: 'join-room',
+  SIGNAL: 'signal',
+  TRACK_METADATA: 'track-metadata',
+  TELESTRATION_STROKE: 'telestration-stroke',
+  TELESTRATION_CLEAR: 'telestration-clear',
+  REQUEST_HARDWARE_SNAPSHOT: 'request-hardware-snapshot',
+  SNAPSHOT_CAPTURED: 'snapshot-captured', // FALLBACK ONLY (DataChannel is primary), max 10MB, relayed to others only
+  FREEZE_ANNOTATION_UPDATE: 'freeze-annotation-update',
+  LOW_BANDWIDTH_STATE: 'low-bandwidth-state',
+  MOBILE_VISIBILITY_CHANGE: 'mobile-visibility-change',
+  MOBILE_DEVICE_STATUS: 'mobile-device-status',
+  CHAT_MESSAGE: 'chat-message',
+  RECORDING_STATE_CHANGED: 'recording-state-changed',
+  PARTICIPANT_MEDIA_STATE: 'participant-media-state',
+  QOS_TELEMETRY: 'qos-telemetry', // server-side logging only, not relayed
+} as const;
+
+/** Server -> client only events. */
+export const ServerEvents = {
+  ROOM_STATE: 'room-state',
+  JOIN_ERROR: 'join-error',
+  ROOM_WARNING: 'room-warning',
+  PEER_JOINED: 'peer-joined',
+  PEER_LEFT: 'peer-left',
+  PAIRING_REVOKED: 'pairing-revoked',
+  ICE_SERVERS_REFRESHED: 'ice-servers-refreshed',
+} as const;
+
+/** Server-stamped relay envelope for `signal` and `track-metadata`. targetPeerId on emit is the peer's socketId. */
+export interface RelayedSignalPayload {
+  senderPeerId: string; // socket id
+  senderId: string; // participantId (token sub)
+  senderRole: ParticipantRole;
+  senderStreamEpoch: number;
+  signal?: unknown;
+  tracks?: unknown;
+  streamType?: VideoFeedType;
+  trackMeta?: unknown;
+}
+
+export interface PeerLeftPayload { socketId: string; participantId: string; role: ParticipantRole; streamEpoch: number }
+
+export interface IceServersRefreshedPayload { iceServers: RTCIceServer[]; iceTtlSeconds: number }
+
+export const SNAPSHOT_SOCKET_MAX_BYTES = 10 * 1024 * 1024;
+
+export type { ParticipantRole, VideoFeedType };

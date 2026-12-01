@@ -1,184 +1,239 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { LowBandwidthTier, NetworkHealthStats } from '@/lib/webrtc-types';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import type { Socket } from 'socket.io-client';
+import type { LowBandwidthTier, NetworkHealthStats, ParticipantRole, VideoFeedType } from '@/lib/webrtc-types';
+import type { QosTelemetryPayload } from '@/lib/protocol';
+import {
+  INITIAL_TIER_STATE,
+  computeTier,
+  mergeSamples,
+  parseStatsReport,
+  type PeerStatsSample,
+  type StatsSnapshot,
+  type TierState,
+} from '@/lib/webrtc/stats';
+import { pausedFeedsForTier, worseTier } from '@/lib/webrtc/sender-params';
 
-interface UseBandwidthMonitorProps {
+// Pure helpers re-exported for unit tests / other modules
+export { computeTier, parseStatsReport, mergeSamples } from '@/lib/webrtc/stats';
+export type { PeerStatsSample, StatsSnapshot, TierState } from '@/lib/webrtc/stats';
+
+export const STATS_POLL_MS = 2000;
+export const QOS_TELEMETRY_MS = 10_000;
+/** Ignore the bandwidth-estimator value for the first ticks after a PC connects: GCC starts at ~300 kbps and ramps up. */
+const UPLINK_WARMUP_TICKS = 4;
+/** An estimate is only meaningful while we actually send video. */
+const MIN_SENT_KBPS_FOR_UPLINK = 40;
+
+export interface MonitorPeerSource {
+  peerId: string;
+  role: ParticipantRole;
+  pc: RTCPeerConnection;
+}
+
+export interface UseBandwidthMonitorProps {
+  /** From useWebRTC().getPeerConnections */
+  getPeerConnections: () => MonitorPeerSource[];
+  /** From useWebRTC().applySenderTier: called whenever the effective tier changes. */
+  applySenderTier?: (tier: LowBandwidthTier) => void;
+  /** Tier reported by the remote side (useWebRTC().remoteTier); the sender follows the worse of both. */
+  remoteTier?: LowBandwidthTier;
+  /** Called with the LOCAL measured/forced tier only (wire to broadcastTier). */
   onTierChange?: (tier: LowBandwidthTier) => void;
+  /** Socket used to emit qos-telemetry (~every 10 s). */
+  socket?: Socket | null;
+  /** Legacy props, ignored (kept so older call sites still type-check). */
   webcamStream?: MediaStream | null;
   intraoralStream?: MediaStream | null;
 }
 
-interface MetricSample {
-  rtt: number;
-  loss: number;
-  uplink: number;
+export interface LiveMetrics {
+  rttMs: number | null;
+  packetLossPercent: number;
+  /** availableOutgoingBitrate when sending, else null */
+  uplinkKbps: number | null;
+  sentKbps: number;
+  fps: number | null;
+  qualityLimitationReason: string;
 }
 
-export function useBandwidthMonitor({
-  onTierChange,
-  webcamStream,
-  intraoralStream,
-}: UseBandwidthMonitorProps) {
-  const [stats, setStats] = useState<NetworkHealthStats>({
-    rttMs: 35,
-    packetLossPercent: 0.5,
-    currentUplinkKbps: 2400,
-    activeTier: 'optimal',
-    forcedLowBandwidth: false,
-  });
+const DEFAULT_STATS: NetworkHealthStats = {
+  rttMs: 0,
+  packetLossPercent: 0,
+  currentUplinkKbps: 0,
+  activeTier: 'optimal',
+  forcedLowBandwidth: false,
+};
 
-  // Moving average history window (last 4 samples = ~8-12 seconds)
-  const historyRef = useRef<MetricSample[]>([]);
-  // Hysteresis counters to prevent flickering between tiers
-  const degradeStreakRef = useRef<number>(0);
-  const recoveryStreakRef = useRef<number>(0);
+export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remoteTier = 'optimal', onTierChange, socket }: UseBandwidthMonitorProps) {
+  const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
+  const [localTier, setLocalTier] = useState<LowBandwidthTier>('optimal');
+  const [forcedTier, setForcedTierState] = useState<LowBandwidthTier | null>(null);
 
-  // Apply frame rate and constraints degradation to local streams
-  const applyTierToTracks = useCallback((tier: LowBandwidthTier) => {
-    const isCritical = tier === 'critical';
+  const cbRef = useRef({ getPeerConnections, applySenderTier, onTierChange, socket });
+  cbRef.current = { getPeerConnections, applySenderTier, onTierChange, socket };
 
-    // Intraoral Camera: Always prioritize sharp resolution, reducing FPS rather than detail (Specification 1)
-    if (intraoralStream) {
-      const track = intraoralStream.getVideoTracks()[0];
-      if (track && track.readyState === 'live') {
-        const targetFps = isCritical ? 10 : tier === 'moderate' ? 15 : 25;
-        try {
-          track.applyConstraints({ frameRate: { ideal: targetFps, max: targetFps } }).catch(() => {});
-        } catch (e) {
-          console.warn('Could not apply intraoral constraints', e);
-        }
-      }
-    }
+  const tierStateRef = useRef<TierState>({ ...INITIAL_TIER_STATE });
+  const historyRef = useRef<PeerStatsSample[]>([]);
+  const snapshotsRef = useRef<Map<string, StatsSnapshot>>(new Map());
+  const connectedTicksRef = useRef(0);
+  const forcedRef = useRef<LowBandwidthTier | null>(null);
+  const localTierRef = useRef<LowBandwidthTier>('optimal');
+  const lastTelemetryRef = useRef(0);
+  const polling = useRef(false);
 
-    // Specification 2: Aggressive Asymmetric Bandwidth Throttling
-    // When available uplink drops to critical (< 800 Kbps), programmatically set track.enabled = false
-    // for secondary feeds ("Clinician / Face Webcam"), reallocating 100% bandwidth to intraoral camera and clinical audio.
-    if (webcamStream) {
-      const track = webcamStream.getVideoTracks()[0];
-      if (track && track.readyState === 'live') {
-        if (isCritical) {
-          // Throttled: mute track so WebRTC stops transmitting video packets completely
-          track.enabled = false;
-          console.log('[Bandwidth Monitor] Critical uplink (<800Kbps): Asymmetrically throttled clinician webcam (track.enabled = false)');
-        } else {
-          // Restored: re-enable track and scale constraints based on network tier
-          track.enabled = true;
-          const targetFps = tier === 'moderate' ? 15 : 20;
-          const targetWidth = tier === 'moderate' ? 640 : 1280;
-          const targetHeight = tier === 'moderate' ? 480 : 720;
-          try {
-            track
-              .applyConstraints({
-                width: { ideal: targetWidth, max: targetWidth },
-                height: { ideal: targetHeight, max: targetHeight },
-                frameRate: { ideal: targetFps, max: targetFps },
-              })
-              .catch(() => {});
-          } catch (e) {
-            console.warn('Could not apply webcam constraints', e);
-          }
-        }
-      }
-    }
-  }, [intraoralStream, webcamStream]);
+  const effectiveTier = useMemo(() => worseTier(forcedTier ?? localTier, remoteTier), [forcedTier, localTier, remoteTier]);
 
-  // Periodic network evaluation with moving average & hysteresis
+  // Apply encoder parameters whenever the effective tier changes (also covers remote + manual overrides)
   useEffect(() => {
-    const interval = setInterval(() => {
-      if (stats.forcedLowBandwidth) return;
+    cbRef.current.applySenderTier?.(effectiveTier);
+  }, [effectiveTier]);
 
-      // Sample raw instantaneous metrics (synthetic baseline or WebRTC stats)
-      const rawLoss = Math.random() * 1.5;
-      const rawRtt = Math.floor(30 + Math.random() * 20);
-      const rawUplink = Math.floor(2000 + Math.random() * 600);
+  const commitLocalTier = useCallback((tier: LowBandwidthTier) => {
+    if (tier === localTierRef.current) return;
+    localTierRef.current = tier;
+    setLocalTier(tier);
+    cbRef.current.onTierChange?.(tier);
+  }, []);
 
-      // Add to sliding window (max 4 samples)
-      historyRef.current.push({ rtt: rawRtt, loss: rawLoss, uplink: rawUplink });
-      if (historyRef.current.length > 4) {
-        historyRef.current.shift();
-      }
+  useEffect(() => {
+    const tick = async () => {
+      if (polling.current) return;
+      polling.current = true;
+      try {
+        const peers = cbRef.current.getPeerConnections().filter((p) => {
+          const st = p.pc.iceConnectionState;
+          return st === 'connected' || st === 'completed';
+        });
 
-      // Compute Moving Average over sliding window
-      const count = historyRef.current.length;
-      const avgRtt = Math.round(historyRef.current.reduce((acc, s) => acc + s.rtt, 0) / count);
-      const avgLoss = Math.round((historyRef.current.reduce((acc, s) => acc + s.loss, 0) / count) * 10) / 10;
-      const avgUplink = Math.round(historyRef.current.reduce((acc, s) => acc + s.uplink, 0) / count);
+        // Forget snapshots of PCs that vanished
+        const alive = new Set(peers.map((p) => p.peerId));
+        snapshotsRef.current.forEach((_v, k) => {
+          if (!alive.has(k)) snapshotsRef.current.delete(k);
+        });
 
-      // Instantaneous threshold evaluation
-      let sampleTier: LowBandwidthTier = 'optimal';
-      if (avgUplink < 800 || avgLoss > 8 || avgRtt > 250) {
-        sampleTier = 'critical';
-      } else if (avgUplink < 1800 || avgLoss > 3 || avgRtt > 120) {
-        sampleTier = 'moderate';
-      }
-
-      setStats((prev) => {
-        if (prev.forcedLowBandwidth) return prev;
-
-        let targetTier = prev.activeTier;
-
-        // Hysteresis logic: only change tier if sustained over multiple ticks
-        if (sampleTier !== prev.activeTier) {
-          if (sampleTier === 'critical' || (sampleTier === 'moderate' && prev.activeTier === 'optimal')) {
-            // Degrading: require 3 consecutive poor samples (~6-9 seconds)
-            degradeStreakRef.current += 1;
-            recoveryStreakRef.current = 0;
-            if (degradeStreakRef.current >= 3) {
-              targetTier = sampleTier;
-              degradeStreakRef.current = 0;
-            }
-          } else {
-            // Recovering: require 4 consecutive good samples (~8-12 seconds)
-            recoveryStreakRef.current += 1;
-            degradeStreakRef.current = 0;
-            if (recoveryStreakRef.current >= 4) {
-              targetTier = sampleTier;
-              recoveryStreakRef.current = 0;
-            }
-          }
-        } else {
-          degradeStreakRef.current = 0;
-          recoveryStreakRef.current = 0;
+        if (peers.length === 0) {
+          connectedTicksRef.current = 0;
+          historyRef.current = [];
+          tierStateRef.current = { ...INITIAL_TIER_STATE };
+          setMetrics(null);
+          if (!forcedRef.current) commitLocalTier('optimal');
+          return;
         }
+        connectedTicksRef.current += 1;
 
-        if (targetTier !== prev.activeTier) {
-          console.log(`[Bandwidth Monitor] Tier transitioning with debounce to: ${targetTier}`);
-          onTierChange?.(targetTier);
-          applyTierToTracks(targetTier);
-        }
+        const parsed = await Promise.all(
+          peers.map(async (p) => {
+            try {
+              const report = await p.pc.getStats();
+              const { sample, snapshot } = parseStatsReport(report, snapshotsRef.current.get(p.peerId) ?? null);
+              snapshotsRef.current.set(p.peerId, snapshot);
+              return sample;
+            } catch {
+              return null;
+            }
+          })
+        );
+        const merged = mergeSamples(parsed.filter((s): s is PeerStatsSample => s !== null));
+        if (!merged) return;
 
-        return {
-          ...prev,
-          rttMs: avgRtt,
-          packetLossPercent: avgLoss,
-          currentUplinkKbps: avgUplink,
-          activeTier: targetTier,
+        const uplinkReliable = connectedTicksRef.current > UPLINK_WARMUP_TICKS && merged.sentKbps >= MIN_SENT_KBPS_FOR_UPLINK;
+        const sample: PeerStatsSample = { ...merged, availableUplinkKbps: uplinkReliable ? merged.availableUplinkKbps : null };
+
+        const result = computeTier(tierStateRef.current, sample, historyRef.current);
+        tierStateRef.current = result.state;
+        historyRef.current = result.history;
+
+        const live: LiveMetrics = {
+          rttMs: result.averaged?.rttMs ?? merged.rttMs,
+          packetLossPercent: result.averaged?.lossPercent ?? merged.lossPercent,
+          uplinkKbps: result.averaged?.uplinkKbps ?? null,
+          sentKbps: merged.sentKbps,
+          fps: merged.fps,
+          qualityLimitationReason: merged.qualityLimitationReason,
         };
-      });
-    }, 2500);
+        setMetrics(live);
+        if (!forcedRef.current) commitLocalTier(result.state.tier);
 
-    return () => clearInterval(interval);
-  }, [stats.forcedLowBandwidth, onTierChange, applyTierToTracks]);
+        const now = Date.now();
+        const sock = cbRef.current.socket;
+        if (sock?.connected && now - lastTelemetryRef.current >= QOS_TELEMETRY_MS) {
+          lastTelemetryRef.current = now;
+          // The server's zod schema silently drops (and strikes) non-finite / out-of-range numbers
+          const clamp = (v: number, max: number) => (Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : 0);
+          const payload: QosTelemetryPayload = {
+            rttMs: clamp(live.rttMs ?? 0, 1e6),
+            packetLossPercent: clamp(live.packetLossPercent, 100),
+            uplinkKbps: clamp(live.uplinkKbps ?? live.sentKbps, 1e7),
+            tier: forcedRef.current ?? result.state.tier,
+            qualityLimitationReason: live.qualityLimitationReason,
+            ...(live.fps !== null && Number.isFinite(live.fps) ? { fps: clamp(live.fps, 1000) } : {}),
+          };
+          sock.emit('qos-telemetry', payload);
+        }
+      } finally {
+        polling.current = false;
+      }
+    };
 
-  // Manual Low-Bandwidth Mode toggle
-  const toggleForcedLowBandwidth = useCallback(() => {
-    setStats((prev) => {
-      const nextForced = !prev.forcedLowBandwidth;
-      const nextTier: LowBandwidthTier = nextForced ? 'critical' : 'optimal';
-      onTierChange?.(nextTier);
-      applyTierToTracks(nextTier);
-      return {
-        ...prev,
-        forcedLowBandwidth: nextForced,
-        activeTier: nextTier,
-      };
-    });
-  }, [onTierChange, applyTierToTracks]);
+    const id = setInterval(() => void tick(), STATS_POLL_MS);
+    return () => clearInterval(id);
+  }, [commitLocalTier]);
+
+  /** null clears the override and resumes automatic tiering. */
+  const setForcedTier = useCallback(
+    (tier: LowBandwidthTier | null) => {
+      forcedRef.current = tier;
+      setForcedTierState(tier);
+      if (tier) {
+        localTierRef.current = tier;
+        setLocalTier(tier);
+        cbRef.current.onTierChange?.(tier);
+      } else {
+        tierStateRef.current = { ...INITIAL_TIER_STATE };
+        historyRef.current = [];
+        localTierRef.current = 'optimal';
+        setLocalTier('optimal');
+        cbRef.current.onTierChange?.('optimal');
+      }
+    },
+    []
+  );
+
+  const toggleForcedLowBandwidth = useCallback(() => setForcedTier(forcedRef.current ? null : 'critical'), [setForcedTier]);
+
+  const stats: NetworkHealthStats = useMemo(
+    () =>
+      metrics
+        ? {
+            rttMs: metrics.rttMs ?? 0,
+            packetLossPercent: metrics.packetLossPercent,
+            currentUplinkKbps: metrics.uplinkKbps ?? metrics.sentKbps,
+            activeTier: forcedTier ?? localTier,
+            forcedLowBandwidth: forcedTier !== null,
+          }
+        : { ...DEFAULT_STATS, activeTier: forcedTier ?? localTier, forcedLowBandwidth: forcedTier !== null },
+    [metrics, forcedTier, localTier]
+  );
+
+  /** Per-feed "Paused for bandwidth" flags (webcam, senior-cam and mobile are halted in the critical tier). */
+  const pausedFeeds: Record<VideoFeedType, boolean> = useMemo(() => pausedFeedsForTier(effectiveTier), [effectiveTier]);
 
   return {
+    /** Legacy shape for LowBandwidthBanner; zeros while `metrics` is null */
     stats,
+    /** null when no peer connection is connected: show "no data" instead of numbers */
+    metrics,
+    /** Tier measured/forced on this side */
+    activeTier: forcedTier ?? localTier,
+    /** Worse of local and remote tier: what the encoders actually run at */
+    effectiveTier,
+    forcedTier,
+    setForcedTier,
     toggleForcedLowBandwidth,
-    applyTierToTracks,
+    pausedFeeds,
+    /** Alias kept for old call sites */
+    applyTierToTracks: applySenderTier,
   };
 }

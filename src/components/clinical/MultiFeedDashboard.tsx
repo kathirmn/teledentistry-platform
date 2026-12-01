@@ -1,26 +1,29 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   VideoFeedType,
   ParticipantRole,
   TelestrationStroke,
   NetworkHealthStats,
 } from '@/lib/webrtc-types';
-import { VideoViewport } from './VideoViewport';
+import { VideoViewport, FeedPauseReason, ViewportFeedType } from './VideoViewport';
 import { useFootPedalHotkey } from '@/hooks/useFootPedalHotkey';
 
 interface FeedSlot {
   id: string;
-  type: VideoFeedType;
+  type: ViewportFeedType;
   label: string;
   stream: MediaStream | null;
-  resolutionText?: string;
-  isPausedForBandwidth?: boolean;
-  isPausedByOS?: boolean;
+  pausedReason: FeedPauseReason | null;
 }
 
-interface MultiFeedDashboardProps {
+export interface FeedLinkMetrics {
+  bitrateKbps?: number | null;
+  packetLossPercent?: number | null;
+}
+
+export interface MultiFeedDashboardProps {
   currentUserRole: ParticipantRole;
   currentUserId: string;
   currentUserName: string;
@@ -28,11 +31,33 @@ interface MultiFeedDashboardProps {
   intraoralStream: MediaStream | null;
   mobileStream: MediaStream | null;
   seniorStream: MediaStream | null;
+  /** Screen share / radiograph feed. A 'screen' slot appears in the carousel only while this is non-null. */
+  screenStream?: MediaStream | null;
+  screenLabel?: string;
   onBroadcastStroke: (stroke: TelestrationStroke) => void;
   externalStrokes?: TelestrationStroke[];
   onTriggerSnapshot: (feedType: VideoFeedType) => void;
+  /** Called instead when the primary feed is the screen/radiograph slot. */
+  onTriggerScreenSnapshot?: () => void;
   networkStats: NetworkHealthStats;
   isMobileBackgrounded?: boolean;
+  /** Explicit per-feed pause reason; overrides the automatic critical-tier / backgrounded derivation. Use `reconnecting` for ICE drops. */
+  pausedFeeds?: Partial<Record<VideoFeedType, FeedPauseReason>>;
+  /** Active-speaker glow per feed. */
+  speakingFeeds?: Partial<Record<ViewportFeedType, boolean>>;
+  /** Remote-muted icon per feed. */
+  mutedFeeds?: Partial<Record<ViewportFeedType, boolean>>;
+  feedMetrics?: Partial<Record<ViewportFeedType, FeedLinkMetrics>>;
+  /** Suppress the foot pedal while a page-level modal is open. */
+  isModalOpen?: boolean;
+  /** Focus the screen slot automatically when sharing starts (default true). */
+  autoFocusScreen?: boolean;
+  /** Fires with the feed shown in the primary viewport whenever it changes (for follow-focus recording). */
+  onFocusChange?: (feed: ViewportFeedType) => void;
+  /** Increment to wipe every live marking on every viewport. */
+  clearSignal?: number;
+  /** Receives the primary viewport's telestration canvas (null while unavailable) for recording burn-in. */
+  onPrimaryCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
 }
 
 export function MultiFeedDashboard({
@@ -43,120 +68,113 @@ export function MultiFeedDashboard({
   intraoralStream,
   mobileStream,
   seniorStream,
+  screenStream = null,
+  screenLabel = 'Shared Screen / Radiograph',
   onBroadcastStroke,
   externalStrokes = [],
   onTriggerSnapshot,
+  onTriggerScreenSnapshot,
   networkStats,
   isMobileBackgrounded = false,
+  pausedFeeds = {},
+  speakingFeeds = {},
+  mutedFeeds = {},
+  feedMetrics = {},
+  isModalOpen = false,
+  autoFocusScreen = true,
+  onFocusChange,
+  clearSignal,
+  onPrimaryCanvasReady,
 }: MultiFeedDashboardProps) {
-  // Focus + Carousel layout state
   // Default primary view is 'intraoral' for dental priority
-  const [primaryFeedType, setPrimaryFeedType] = useState<VideoFeedType>('intraoral');
+  const [primaryFeedType, setPrimaryFeedType] = useState<ViewportFeedType>('intraoral');
+  const hasScreen = Boolean(screenStream);
+  const prevHadScreen = useRef(false);
 
-  // Activate hands-free Foot Pedal (Spacebar) to trigger snapshot of primary feed
+  useEffect(() => {
+    if (hasScreen && !prevHadScreen.current && autoFocusScreen) setPrimaryFeedType('screen');
+    if (!hasScreen && prevHadScreen.current) setPrimaryFeedType((p) => (p === 'screen' ? 'intraoral' : p));
+    prevHadScreen.current = hasScreen;
+  }, [hasScreen, autoFocusScreen]);
+
+  const effectivePrimary: ViewportFeedType = primaryFeedType === 'screen' && !hasScreen ? 'intraoral' : primaryFeedType;
+
+  useEffect(() => {
+    onFocusChange?.(effectivePrimary);
+  }, [effectivePrimary, onFocusChange]);
+
   useFootPedalHotkey({
     onTriggerSnapshot: () => {
-      console.log('[Dashboard] Foot pedal triggered snapshot of primary feed:', primaryFeedType);
-      onTriggerSnapshot(primaryFeedType);
+      if (effectivePrimary === 'screen') onTriggerScreenSnapshot?.();
+      else onTriggerSnapshot(effectivePrimary);
     },
     enabled: true,
+    isModalOpen,
   });
 
-  // Construct available video feeds list
   const isCriticalTier = networkStats.activeTier === 'critical';
 
-  const feeds: FeedSlot[] = [
-    {
-      id: 'intraoral',
-      type: 'intraoral',
-      label: 'USB Intraoral Camera',
-      stream: intraoralStream,
-      resolutionText: isCriticalTier ? '720p @ 10fps' : '1080p @ 20fps',
-      isPausedForBandwidth: false, // Intraoral is NEVER paused
-      isPausedByOS: false,
-    },
-    {
-      id: 'webcam',
-      type: 'webcam',
-      label: 'Clinician / Face Webcam',
-      stream: webcamStream,
-      resolutionText: isCriticalTier ? '240p @ 5fps' : '720p @ 15fps',
-      isPausedForBandwidth: false,
-      isPausedByOS: false,
-    },
-    {
-      id: 'mobile',
-      type: 'mobile',
-      label: 'Mobile Companion (Over-The-Shoulder)',
-      stream: mobileStream,
-      resolutionText: isCriticalTier ? 'Paused (BW)' : isMobileBackgrounded ? 'Backgrounded' : '720p @ 20fps',
-      isPausedForBandwidth: isCriticalTier, // Paused in critical tier to protect rural uplink
-      isPausedByOS: isMobileBackgrounded,
-    },
-    {
-      id: 'senior-cam',
-      type: 'senior-cam',
-      label: 'Senior Specialist Feed',
-      stream: seniorStream,
-      resolutionText: '720p @ 20fps',
-      isPausedForBandwidth: false,
-      isPausedByOS: false,
-    },
-  ];
+  // Same rule for every secondary feed: explicit prop > OS background > critical-tier bandwidth pause.
+  // Intraoral (the clinical feed) is never auto-paused.
+  const reasonFor = (type: VideoFeedType, bandwidthPausable: boolean, osBackgroundable = false): FeedPauseReason | null =>
+    pausedFeeds[type] ?? (osBackgroundable && isMobileBackgrounded ? 'os-background' : bandwidthPausable && isCriticalTier ? 'bandwidth' : null);
 
-  // Identify primary feed and secondary carousel feeds
-  const primaryFeed = feeds.find((f) => f.type === primaryFeedType) || feeds[0];
+  const feeds: FeedSlot[] = [
+    { id: 'intraoral', type: 'intraoral', label: 'USB Intraoral Camera', stream: intraoralStream, pausedReason: reasonFor('intraoral', false) },
+    { id: 'webcam', type: 'webcam', label: 'Clinician / Face Webcam', stream: webcamStream, pausedReason: reasonFor('webcam', true) },
+    { id: 'mobile', type: 'mobile', label: 'Mobile Companion', stream: mobileStream, pausedReason: reasonFor('mobile', true, true) },
+    { id: 'senior-cam', type: 'senior-cam', label: 'Senior Specialist Feed', stream: seniorStream, pausedReason: reasonFor('senior-cam', false) },
+  ];
+  if (hasScreen) {
+    feeds.push({ id: 'screen', type: 'screen', label: screenLabel, stream: screenStream, pausedReason: null });
+  }
+
+  const primaryFeed = feeds.find((f) => f.type === effectivePrimary) || feeds[0];
   const carouselFeeds = feeds.filter((f) => f.type !== primaryFeed.type);
 
-  const handleSwapFocus = (type: VideoFeedType) => {
-    setPrimaryFeedType(type);
-  };
+  const renderViewport = (feed: FeedSlot, isPrimary: boolean) => (
+    <VideoViewport
+      feedType={feed.type}
+      label={feed.label}
+      stream={feed.stream}
+      isPrimary={isPrimary}
+      currentUserRole={currentUserRole}
+      currentUserId={currentUserId}
+      currentUserName={currentUserName}
+      onSwapFocus={isPrimary ? undefined : () => setPrimaryFeedType(feed.type)}
+      onBroadcastStroke={onBroadcastStroke}
+      externalStrokes={externalStrokes}
+      pausedReason={feed.pausedReason}
+      clearSignal={clearSignal}
+      onCanvasReady={isPrimary ? onPrimaryCanvasReady : undefined}
+      isSpeaking={speakingFeeds[feed.type] ?? false}
+      isAudioMuted={mutedFeeds[feed.type] ?? false}
+      bitrateKbps={feedMetrics[feed.type]?.bitrateKbps ?? null}
+      packetLossPercent={feedMetrics[feed.type]?.packetLossPercent ?? null}
+      onSnapshot={
+        feed.type === 'screen'
+          ? onTriggerScreenSnapshot
+          : () => onTriggerSnapshot(feed.type as VideoFeedType)
+      }
+    />
+  );
 
   return (
-    <div className="flex-1 flex flex-col lg:flex-row gap-3 p-3 bg-clinical-dark overflow-hidden">
-      {/* Primary High-Magnification Viewport (Center / Main) - Static DOM Slot */}
+    <div className="flex-1 flex flex-col lg:flex-row gap-3 p-3 bg-clinical-dark overflow-hidden min-h-0">
+      {/* Primary viewport: static DOM slot */}
       <div className="flex-1 flex flex-col min-h-0 bg-slate-950/60 rounded-xl overflow-hidden border border-slate-800 shadow-inner">
-        <VideoViewport
-          key="static-primary-viewport"
-          feedType={primaryFeed.type}
-          label={primaryFeed.label}
-          stream={primaryFeed.stream}
-          isPrimary={true}
-          currentUserRole={currentUserRole}
-          currentUserId={currentUserId}
-          currentUserName={currentUserName}
-          onBroadcastStroke={onBroadcastStroke}
-          externalStrokes={externalStrokes}
-          resolutionText={primaryFeed.resolutionText}
-          isPausedForBandwidth={primaryFeed.isPausedForBandwidth}
-          isPausedByOS={primaryFeed.isPausedByOS}
-        />
+        <React.Fragment key="static-primary-viewport">{renderViewport(primaryFeed, true)}</React.Fragment>
       </div>
 
-      {/* Side Carousel Viewports (Webcam, Mobile, Senior Doctor) - Static DOM Slots */}
+      {/* Secondary carousel: static DOM slots (index keys keep <video> elements mounted across swaps) */}
       <div className="lg:w-80 xl:w-96 flex flex-row lg:flex-col gap-2.5 overflow-x-auto lg:overflow-y-auto shrink-0 pb-1 lg:pb-0">
-        <div className="hidden lg:flex items-center justify-between px-1 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+        <div className="hidden lg:flex items-center justify-between px-1 text-xs font-semibold text-slate-400 uppercase tracking-wider">
           <span>Secondary Feeds</span>
-          <span className="text-[10px] text-cyan-400 font-normal">Click to focus</span>
+          <span className="text-cyan-400 font-normal normal-case">Click to focus</span>
         </div>
-
         {carouselFeeds.map((feed, index) => (
           <div key={`static-carousel-slot-${index}`} className="min-w-[200px] sm:min-w-[240px] lg:min-w-0">
-            <VideoViewport
-              feedType={feed.type}
-              label={feed.label}
-              stream={feed.stream}
-              isPrimary={false}
-              currentUserRole={currentUserRole}
-              currentUserId={currentUserId}
-              currentUserName={currentUserName}
-              onSwapFocus={() => handleSwapFocus(feed.type)}
-              onBroadcastStroke={onBroadcastStroke}
-              externalStrokes={externalStrokes}
-              resolutionText={feed.resolutionText}
-              isPausedForBandwidth={feed.isPausedForBandwidth}
-              isPausedByOS={feed.isPausedByOS}
-            />
+            {renderViewport(feed, false)}
           </div>
         ))}
       </div>
