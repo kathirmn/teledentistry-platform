@@ -1,0 +1,13 @@
+node_modules
+.next
+.git
+.env
+.env.*
+!.env.example
+*.log
+coverage
+test-results
+playwright-report
+Dockerfile
+docker-compose.yml
+README.md

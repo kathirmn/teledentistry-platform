@@ -1,0 +1,262 @@
+'use strict';
+const crypto = require('crypto');
+
+/**
+ * Room store interface (all methods async):
+ *   ensureRoom(roomId, init?)                  -> room {id, createdAt, pairingEpoch, recording}
+ *   getRoom(roomId)                            -> room | null
+ *   addParticipant(roomId, p, {maxSenior})     -> {ok:true, participant, replaced|null} | {ok:false, reason:'ROOM_FULL'}
+ *        p = {id(sub), name, role, socketId, joinedAt}; participant gets monotonic streamEpoch (per room+sub).
+ *        Same sub re-joining replaces the previous entry (returned as `replaced` so caller can kick its socket).
+ *   removeParticipant(roomId, sub, socketId)   -> removed participant | null (no-op if socketId is not the current one)
+ *   listParticipants(roomId)                   -> participant[]
+ *   touch(entries[{roomId,sub}])               -> heartbeat (Redis impl expires un-touched entries)
+ *   setRecording / getRecording
+ *   getPairingEpoch / bumpPairingEpoch
+ *   consumeJti(roomId, jti, ttlSeconds)        -> true the first time, false afterwards (single-use tokens)
+ *   ping() / close()
+ */
+
+const DAY = 24 * 3600;
+const HEARTBEAT_STALE_MS = 90_000;
+
+function seniorCap(livekit) {
+  return livekit ? 4 : 1;
+}
+
+function checkCaps(list, p, maxSenior) {
+  // `list` already excludes the participant with the same sub (they are being replaced)
+  const count = (r) => list.filter((x) => x.role === r).length;
+  if (p.role === 'junior-dentist' && count('junior-dentist') >= 1) return false;
+  if (p.role === 'mobile-cam' && count('mobile-cam') >= 1) return false;
+  if (p.role === 'senior-doctor' && count('senior-doctor') >= maxSenior) return false;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+function createMemoryStore({ now = Date.now } = {}) {
+  const rooms = new Map(); // id -> {room, participants: Map<sub,p>, epochs: Map<sub,n>, jtis: Map<jti,expMs>}
+  const get = (id) => rooms.get(id);
+
+  const sweep = setInterval(() => {
+    const t = now();
+    for (const [id, r] of rooms) {
+      for (const [j, exp] of r.jtis) if (exp < t) r.jtis.delete(j);
+      if (r.participants.size === 0 && t - r.room.lastActivity > DAY * 1000) rooms.delete(id);
+    }
+  }, 5 * 60 * 1000);
+  sweep.unref();
+
+  return {
+    kind: 'memory',
+    async ensureRoom(roomId, init = {}) {
+      let r = get(roomId);
+      if (!r) {
+        r = {
+          room: { id: roomId, createdAt: now(), pairingEpoch: 0, recording: null, lastActivity: now(), ...init },
+          participants: new Map(),
+          epochs: new Map(),
+          jtis: new Map(),
+        };
+        rooms.set(roomId, r);
+      }
+      return { ...r.room };
+    },
+    async getRoom(roomId) {
+      const r = get(roomId);
+      return r ? { ...r.room } : null;
+    },
+    async addParticipant(roomId, p, { maxSenior }) {
+      await this.ensureRoom(roomId);
+      const r = get(roomId);
+      const old = r.participants.get(p.id) || null;
+      const others = [...r.participants.values()].filter((x) => x.id !== p.id);
+      if (!checkCaps(others, p, maxSenior)) return { ok: false, reason: 'ROOM_FULL' };
+      const streamEpoch = (r.epochs.get(p.id) || 0) + 1;
+      r.epochs.set(p.id, streamEpoch);
+      const participant = { ...p, streamEpoch };
+      r.participants.set(p.id, participant);
+      r.room.lastActivity = now();
+      return { ok: true, participant, replaced: old };
+    },
+    async removeParticipant(roomId, sub, socketId) {
+      const r = get(roomId);
+      const cur = r && r.participants.get(sub);
+      if (!cur || cur.socketId !== socketId) return null;
+      r.participants.delete(sub);
+      r.room.lastActivity = now();
+      if (r.participants.size === 0) r.room.recording = null;
+      return cur;
+    },
+    async listParticipants(roomId) {
+      const r = get(roomId);
+      return r ? [...r.participants.values()] : [];
+    },
+    async touch() {},
+    async setRecording(roomId, rec) {
+      const r = get(roomId);
+      if (r) r.room.recording = rec;
+    },
+    async getRecording(roomId) {
+      const r = get(roomId);
+      return r ? r.room.recording : null;
+    },
+    async getPairingEpoch(roomId) {
+      const r = get(roomId);
+      return r ? r.room.pairingEpoch : 0;
+    },
+    async bumpPairingEpoch(roomId) {
+      await this.ensureRoom(roomId);
+      const r = get(roomId);
+      r.room.pairingEpoch += 1;
+      return r.room.pairingEpoch;
+    },
+    async consumeJti(roomId, jti, ttlSeconds) {
+      await this.ensureRoom(roomId);
+      const r = get(roomId);
+      const t = now();
+      const exp = r.jtis.get(jti);
+      if (exp && exp > t) return false;
+      r.jtis.set(jti, t + ttlSeconds * 1000);
+      return true;
+    },
+    async ping() {
+      return true;
+    },
+    async close() {
+      clearInterval(sweep);
+    },
+    _rooms: rooms,
+  };
+}
+
+// ---------------------------------------------------------------------------
+/** Redis-backed store (node-redis v4+/v5/v6 client). Multi-instance safe; per-room lock guards cap checks. */
+function createRedisStore({ client, now = Date.now, logger }) {
+  const k = (id, s = '') => `td:room:${id}${s ? ':' + s : ''}`;
+
+  async function withLock(roomId, fn) {
+    const lockKey = `td:lock:${roomId}`;
+    const token = crypto.randomUUID();
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      const ok = await client.set(lockKey, token, { NX: true, PX: 5000 });
+      if (ok) break;
+      if (Date.now() > deadline) throw new Error('room lock timeout');
+      await new Promise((r) => setTimeout(r, 15 + Math.random() * 25));
+    }
+    try {
+      return await fn();
+    } finally {
+      try {
+        await client.eval("if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end", {
+          keys: [lockKey],
+          arguments: [token],
+        });
+      } catch (err) {
+        logger && logger.warn({ err: err.message }, 'room lock release failed');
+      }
+    }
+  }
+
+  const parse = (s) => {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return null;
+    }
+  };
+
+  async function listFresh(roomId) {
+    const [raw, seen] = await Promise.all([client.hGetAll(k(roomId, 'p')), client.hGetAll(k(roomId, 'seen'))]);
+    const t = now();
+    const out = [];
+    for (const [sub, json] of Object.entries(raw)) {
+      const p = parse(json);
+      if (!p) continue;
+      const s = Number(seen[sub] || p.joinedAt);
+      if (t - s > HEARTBEAT_STALE_MS) continue; // stale: owning node died
+      out.push(p);
+    }
+    return out;
+  }
+
+  const expire = (roomId) =>
+    Promise.all(['', 'p', 'seen', 'epochs'].map((s) => client.expire(k(roomId, s), DAY)));
+
+  return {
+    kind: 'redis',
+    async ensureRoom(roomId, init = {}) {
+      const createdAt = String(init.createdAt || now());
+      await client.hSetNX(k(roomId), 'createdAt', createdAt);
+      await client.hSetNX(k(roomId), 'pairingEpoch', '0');
+      await client.expire(k(roomId), DAY);
+      return this.getRoom(roomId);
+    },
+    async getRoom(roomId) {
+      const h = await client.hGetAll(k(roomId));
+      if (!h || !h.createdAt) return null;
+      return {
+        id: roomId,
+        createdAt: Number(h.createdAt),
+        pairingEpoch: Number(h.pairingEpoch || 0),
+        recording: h.recording ? parse(h.recording) : null,
+      };
+    },
+    async addParticipant(roomId, p, { maxSenior }) {
+      await this.ensureRoom(roomId);
+      return withLock(roomId, async () => {
+        const list = await listFresh(roomId);
+        const old = list.find((x) => x.id === p.id) || null;
+        if (!checkCaps(list.filter((x) => x.id !== p.id), p, maxSenior)) return { ok: false, reason: 'ROOM_FULL' };
+        const streamEpoch = await client.hIncrBy(k(roomId, 'epochs'), p.id, 1);
+        const participant = { ...p, streamEpoch };
+        await client.hSet(k(roomId, 'p'), p.id, JSON.stringify(participant));
+        await client.hSet(k(roomId, 'seen'), p.id, String(now()));
+        await expire(roomId);
+        return { ok: true, participant, replaced: old };
+      });
+    },
+    async removeParticipant(roomId, sub, socketId) {
+      return withLock(roomId, async () => {
+        const cur = parse(await client.hGet(k(roomId, 'p'), sub));
+        if (!cur || cur.socketId !== socketId) return null;
+        await client.hDel(k(roomId, 'p'), sub);
+        await client.hDel(k(roomId, 'seen'), sub);
+        if ((await client.hLen(k(roomId, 'p'))) === 0) await client.hDel(k(roomId), 'recording');
+        return cur;
+      });
+    },
+    listParticipants: listFresh,
+    async touch(entries) {
+      if (!entries.length) return;
+      const t = String(now());
+      await Promise.all(entries.map((e) => client.hSet(k(e.roomId, 'seen'), e.sub, t)));
+    },
+    async setRecording(roomId, rec) {
+      if (rec) await client.hSet(k(roomId), 'recording', JSON.stringify(rec));
+      else await client.hDel(k(roomId), 'recording');
+    },
+    async getRecording(roomId) {
+      const s = await client.hGet(k(roomId), 'recording');
+      return s ? parse(s) : null;
+    },
+    async getPairingEpoch(roomId) {
+      return Number((await client.hGet(k(roomId), 'pairingEpoch')) || 0);
+    },
+    async bumpPairingEpoch(roomId) {
+      await this.ensureRoom(roomId);
+      return client.hIncrBy(k(roomId), 'pairingEpoch', 1);
+    },
+    async consumeJti(roomId, jti, ttlSeconds) {
+      const ok = await client.set(`td:jti:${roomId}:${jti}`, '1', { NX: true, EX: Math.max(1, ttlSeconds) });
+      return ok === 'OK';
+    },
+    async ping() {
+      return (await client.ping()) === 'PONG';
+    },
+    async close() {},
+  };
+}
+
+module.exports = { createMemoryStore, createRedisStore, seniorCap, HEARTBEAT_STALE_MS };

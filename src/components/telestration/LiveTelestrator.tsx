@@ -1,17 +1,14 @@
 'use client';
 
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useCallback } from 'react';
 import {
   NormalizedPoint,
   TelestrationStroke,
   VideoFeedType,
   ParticipantRole,
 } from '@/lib/webrtc-types';
-import {
-  normalizeCoordinates,
-  denormalizeCoordinates,
-  calculateRenderedVideoBox,
-} from '@/lib/coordinate-utils';
+import { normalizeCoordinates, denormalizeCoordinates } from '@/lib/coordinate-utils';
+import { ROLE_COLORS } from '@/lib/annotation-render';
 
 interface LiveTelestratorProps {
   feedType: VideoFeedType;
@@ -24,14 +21,29 @@ interface LiveTelestratorProps {
   currentUserName: string;
   onBroadcastStroke: (stroke: TelestrationStroke) => void;
   externalStrokes?: TelestrationStroke[];
+  /** Increment (or change) to wipe every live marking on this feed ("Clear all live markings"). */
+  clearSignal?: number;
+  /** Receives the overlay canvas (and null on unmount) so the recorder can composite it. */
+  onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
+  /** Alternative to onCanvasReady: a ref that is kept in sync with the overlay canvas. */
+  canvasRef?: React.MutableRefObject<HTMLCanvasElement | null>;
 }
 
-interface ActiveStroke {
+interface LiveStroke {
+  id: string;
   points: NormalizedPoint[];
   color: string;
   width: number;
   createdAt: number;
+  authorName: string;
+  authorRole: ParticipantRole;
+  /** true while the local user is still drawing it (no fading) */
+  active?: boolean;
 }
+
+const FADE_DURATION = 2500;
+const MAX_LIVE_STROKES = 200;
+const roleColor = (role: ParticipantRole) => ROLE_COLORS[role] ?? '#06b6d4';
 
 export function LiveTelestrator({
   feedType,
@@ -43,201 +55,276 @@ export function LiveTelestrator({
   currentUserId,
   currentUserName,
   onBroadcastStroke,
-  externalStrokes = [],
+  externalStrokes,
+  clearSignal,
+  onCanvasReady,
+  canvasRef: externalCanvasRef,
 }: LiveTelestratorProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const canvasEl = useRef<HTMLCanvasElement | null>(null);
   const isDrawingRef = useRef(false);
   const currentPointsRef = useRef<NormalizedPoint[]>([]);
-  const [fadingStrokes, setFadingStrokes] = useState<ActiveStroke[]>([]);
+  const strokesRef = useRef<LiveStroke[]>([]);
+  const processedIdsRef = useRef<Set<string>>(new Set());
+  const dirtyRef = useRef(false);
 
-  // Update canvas size to match container
+  // Latest props for the rAF loop / handlers (avoids stale closures and loop restarts)
+  const live = useRef({ isMirrored, currentUserRole, currentUserId, currentUserName, onBroadcastStroke, feedType, canDraw });
+  live.current = { isMirrored, currentUserRole, currentUserId, currentUserName, onBroadcastStroke, feedType, canDraw };
+
+  const setCanvas = useCallback(
+    (el: HTMLCanvasElement | null) => {
+      canvasEl.current = el;
+      if (externalCanvasRef) externalCanvasRef.current = el;
+      onCanvasReady?.(el);
+    },
+    [externalCanvasRef, onCanvasReady],
+  );
+
   const resizeCanvas = useCallback(() => {
-    if (!canvasRef.current || !containerRef.current) return;
-    const rect = containerRef.current.getBoundingClientRect();
-    canvasRef.current.width = rect.width;
-    canvasRef.current.height = rect.height;
+    const canvas = canvasEl.current;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
+    const rect = container.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      dirtyRef.current = true;
+    }
   }, [containerRef]);
 
   useEffect(() => {
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);
-    return () => window.removeEventListener('resize', resizeCanvas);
-  }, [resizeCanvas]);
-
-  // Merge incoming external strokes into fading strokes
-  useEffect(() => {
-    if (externalStrokes.length > 0) {
-      const latest = externalStrokes[externalStrokes.length - 1];
-      if (latest && latest.feedType === feedType) {
-        setFadingStrokes((prev) => [
-          ...prev,
-          {
-            points: latest.points,
-            color: latest.color,
-            width: latest.width,
-            createdAt: Date.now(),
-          },
-        ]);
-      }
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+      ro = new ResizeObserver(resizeCanvas);
+      ro.observe(containerRef.current);
     }
-  }, [externalStrokes, feedType]);
+    return () => {
+      window.removeEventListener('resize', resizeCanvas);
+      ro?.disconnect();
+    };
+  }, [resizeCanvas, containerRef]);
 
-  // Animation frame loop to render and fade out transient laser strokes
+  // Ingest EVERY new external stroke (not just the last one)
   useEffect(() => {
-    let animId: number;
+    const list = externalStrokes ?? [];
+    const processed = processedIdsRef.current;
+    const now = Date.now();
+    const present = new Set<string>();
+    for (const s of list) {
+      present.add(s.id);
+      if (processed.has(s.id)) continue;
+      processed.add(s.id);
+      if (s.feedType !== live.current.feedType || !s.points || s.points.length < 2) continue;
+      if (s.authorId && s.authorId === live.current.currentUserId) continue; // own strokes are already drawn locally
+      strokesRef.current.push({
+        id: s.id,
+        points: s.points,
+        color: s.color,
+        width: s.width || 4,
+        createdAt: now,
+        authorName: s.authorName,
+        authorRole: s.authorRole,
+      });
+    }
+    // Forget ids that left the list so the Set cannot grow forever
+    if (processed.size > present.size) {
+      processed.forEach((id) => {
+        if (!present.has(id)) processed.delete(id);
+      });
+    }
+    if (strokesRef.current.length > MAX_LIVE_STROKES) {
+      strokesRef.current = strokesRef.current.slice(-MAX_LIVE_STROKES);
+    }
+    dirtyRef.current = true;
+  }, [externalStrokes]);
+
+  // Clear all live markings
+  useEffect(() => {
+    if (clearSignal === undefined) return;
+    strokesRef.current = [];
+    currentPointsRef.current = [];
+    dirtyRef.current = true;
+  }, [clearSignal]);
+
+  // Render loop (mutates refs only; no React state in the hot path)
+  useEffect(() => {
+    let animId = 0;
+    let wasDrawing = false;
 
     const render = () => {
-      const canvas = canvasRef.current;
+      animId = requestAnimationFrame(render);
+      const canvas = canvasEl.current;
       const video = videoRef.current;
-      if (!canvas || !video) {
-        animId = requestAnimationFrame(render);
-        return;
+      if (!canvas) return;
+
+      const now = Date.now();
+      const strokes = strokesRef.current;
+      // prune faded
+      if (strokes.length > 0) {
+        const kept = strokes.filter((s) => s.active || now - s.createdAt < FADE_DURATION);
+        if (kept.length !== strokes.length) {
+          strokesRef.current = kept;
+          dirtyRef.current = true;
+        }
       }
+      const hasLive = strokesRef.current.length > 0;
+      if (!hasLive && !dirtyRef.current && !wasDrawing) return;
 
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
-
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      dirtyRef.current = false;
+      wasDrawing = hasLive;
+      if (!hasLive) return;
 
-      const now = Date.now();
-      const FADE_DURATION = 2500; // 2.5 seconds persistence for telestration laser
-      const videoWidth = video.videoWidth || canvas.width;
-      const videoHeight = video.videoHeight || canvas.height;
+      const vw = video?.videoWidth || canvas.width;
+      const vh = video?.videoHeight || canvas.height;
+      const mirrored = live.current.isMirrored;
 
-      // Draw all active fading strokes
-      setFadingStrokes((prev) => {
-        const remaining = prev.filter((s) => now - s.createdAt < FADE_DURATION);
+      for (const stroke of strokesRef.current) {
+        if (stroke.points.length < 2) continue;
+        const age = now - stroke.createdAt;
+        const opacity = stroke.active ? 1 : Math.max(0, 1 - age / FADE_DURATION);
+        ctx.save();
+        ctx.beginPath();
+        ctx.strokeStyle = stroke.color;
+        ctx.lineWidth = stroke.width || 3.5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.globalAlpha = opacity;
+        ctx.shadowColor = stroke.color;
+        ctx.shadowBlur = 8;
 
-        remaining.forEach((stroke) => {
-          if (stroke.points.length < 2) return;
-
-          const age = now - stroke.createdAt;
-          const opacity = Math.max(0, 1 - age / FADE_DURATION);
-
-          ctx.save();
-          ctx.beginPath();
-          ctx.strokeStyle = stroke.color;
-          ctx.lineWidth = stroke.width || 3.5;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.globalAlpha = opacity;
-          ctx.shadowColor = stroke.color;
-          ctx.shadowBlur = 8; // Glowing surgical laser effect
-
-          const firstPoint = denormalizeCoordinates(
-            stroke.points[0],
-            canvas.width,
-            canvas.height,
-            videoWidth,
-            videoHeight,
-            isMirrored
-          );
-          ctx.moveTo(firstPoint.x, firstPoint.y);
-
-          for (let i = 1; i < stroke.points.length; i++) {
-            const p = denormalizeCoordinates(
-              stroke.points[i],
-              canvas.width,
-              canvas.height,
-              videoWidth,
-              videoHeight,
-              isMirrored
-            );
-            ctx.lineTo(p.x, p.y);
-          }
-          ctx.stroke();
-          ctx.restore();
+        let last = { x: 0, y: 0 };
+        stroke.points.forEach((pt, i) => {
+          const p = denormalizeCoordinates(pt, canvas.width, canvas.height, vw, vh, mirrored);
+          if (i === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+          last = p;
         });
+        ctx.stroke();
+        ctx.restore();
 
-        return remaining;
-      });
-
-      animId = requestAnimationFrame(render);
+        // Author name pill at the stroke head
+        if (stroke.authorName && opacity > 0.05) {
+          const color = roleColor(stroke.authorRole);
+          ctx.save();
+          ctx.globalAlpha = Math.min(1, opacity * 1.2);
+          ctx.font = '600 12px sans-serif';
+          const label = stroke.authorName.length > 22 ? `${stroke.authorName.slice(0, 21)}…` : stroke.authorName;
+          const w = ctx.measureText(label).width + 14;
+          const h = 18;
+          const x = Math.min(Math.max(2, last.x + 8), Math.max(2, canvas.width - w - 2));
+          const y = Math.min(Math.max(2, last.y - h - 8), Math.max(2, canvas.height - h - 2));
+          ctx.fillStyle = 'rgba(15,23,42,0.9)';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.rect(x, y, w, h);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, x + 7, y + h / 2 + 0.5);
+          ctx.restore();
+        }
+      }
     };
 
     animId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(animId);
-  }, [videoRef, isMirrored]);
+  }, [videoRef]);
 
-  // Pointer event handlers for drawing
-  const handlePointerDown = (e: React.PointerEvent) => {
-    if (!canDraw || !containerRef.current || !videoRef.current) return;
-    isDrawingRef.current = true;
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+  const localStrokeId = useRef<string | null>(null);
 
-    const rect = containerRef.current.getBoundingClientRect();
+  const toNormalized = (e: React.PointerEvent): NormalizedPoint | null => {
+    const container = containerRef.current;
     const video = videoRef.current;
-    const pt = normalizeCoordinates(
+    if (!container || !video) return null;
+    return normalizeCoordinates(
       e.clientX,
       e.clientY,
-      rect,
+      container.getBoundingClientRect(),
       video.videoWidth,
       video.videoHeight,
-      isMirrored
+      live.current.isMirrored,
     );
+  };
 
+  const handlePointerDown = (e: React.PointerEvent) => {
+    if (!live.current.canDraw) return;
+    const pt = toNormalized(e);
+    if (!pt) return;
+    isDrawingRef.current = true;
+    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
     currentPointsRef.current = [pt];
+    localStrokeId.current = `stroke-${live.current.currentUserId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    strokesRef.current.push({
+      id: localStrokeId.current,
+      points: [pt],
+      color: roleColor(live.current.currentUserRole),
+      width: 4,
+      createdAt: Date.now(),
+      authorName: live.current.currentUserName,
+      authorRole: live.current.currentUserRole,
+      active: true,
+    });
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
-    if (!isDrawingRef.current || !containerRef.current || !videoRef.current) return;
-
-    const rect = containerRef.current.getBoundingClientRect();
-    const video = videoRef.current;
-    const pt = normalizeCoordinates(
-      e.clientX,
-      e.clientY,
-      rect,
-      video.videoWidth,
-      video.videoHeight,
-      isMirrored
-    );
-
+    if (!isDrawingRef.current) return;
+    const pt = toNormalized(e);
+    if (!pt) return;
     currentPointsRef.current.push(pt);
-
-    // Keep adding live stroke to fading list locally
-    setFadingStrokes((prev) => [
-      ...prev.slice(0, -1),
-      {
-        points: [...currentPointsRef.current],
-        color: currentUserRole === 'senior-doctor' ? '#06b6d4' : '#f59e0b', // Cyan for senior, Amber for junior
-        width: 4,
-        createdAt: Date.now(),
-      },
-    ]);
+    const mine = strokesRef.current.find((s) => s.id === localStrokeId.current);
+    if (mine) {
+      mine.points = [...currentPointsRef.current];
+      dirtyRef.current = true;
+    }
   };
 
   const handlePointerUp = () => {
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
-
-    if (currentPointsRef.current.length > 1) {
-      const stroke: TelestrationStroke = {
-        id: `stroke-${Date.now()}`,
+    const id = localStrokeId.current;
+    const pts = currentPointsRef.current;
+    const mine = strokesRef.current.find((s) => s.id === id);
+    if (mine) {
+      mine.active = false;
+      mine.createdAt = Date.now(); // start fading now
+    }
+    if (pts.length > 1 && id) {
+      const l = live.current;
+      l.onBroadcastStroke({
+        id,
         tool: 'laser',
-        color: currentUserRole === 'senior-doctor' ? '#06b6d4' : '#f59e0b',
+        color: roleColor(l.currentUserRole),
         width: 4,
-        points: [...currentPointsRef.current],
-        feedType,
-        authorId: currentUserId,
-        authorName: currentUserName,
-        authorRole: currentUserRole,
+        points: [...pts],
+        feedType: l.feedType,
+        authorId: l.currentUserId,
+        authorName: l.currentUserName,
+        authorRole: l.currentUserRole,
         timestamp: Date.now(),
         isTransient: true,
-      };
-
-      onBroadcastStroke(stroke);
+      });
+      // the echoed copy from the server must not be drawn twice
+      processedIdsRef.current.add(id);
     }
     currentPointsRef.current = [];
+    localStrokeId.current = null;
   };
 
   return (
     <canvas
-      ref={canvasRef}
+      ref={setCanvas}
       style={{ touchAction: 'none' }}
-      className={`absolute inset-0 z-20 touch-none pointer-events-${canDraw ? 'auto' : 'none'} ${
-        canDraw ? 'cursor-crosshair' : ''
-      }`}
+      aria-hidden="true"
+      className={`absolute inset-0 z-20 touch-none ${canDraw ? 'pointer-events-auto cursor-crosshair' : 'pointer-events-none'}`}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}

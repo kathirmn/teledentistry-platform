@@ -8,6 +8,8 @@ export interface Participant {
   role: ParticipantRole;
   socketId: string;
   joinedAt: number;
+  /** Monotonic per-participant counter assigned by the server on every (re)join. */
+  streamEpoch?: number;
 }
 
 export interface NormalizedPoint {
@@ -87,3 +89,31 @@ export interface SignalMessage {
   signal: RTCSessionDescriptionInit | RTCIceCandidateInit | { type: string; payload?: unknown };
   streamType?: VideoFeedType;
 }
+
+// ---------------------------------------------------------------------------
+// Additive types (WebRTC core v1)
+// ---------------------------------------------------------------------------
+
+/** Remote video feed as exposed by useWebRTC / useLiveKitTransport. */
+export interface RemoteFeed {
+  stream: MediaStream;
+  /** 'screen' is a client-only slot (shared screen / radiograph): it is announced over the DataChannel, never through the server's feedType enum. */
+  feedType: VideoFeedType | 'screen';
+  /** Transport peer key (socket id for P2P, participant identity for SFU). */
+  peerId: string;
+  participantId?: string;
+  streamEpoch?: number;
+}
+
+export type LinkState = 'none' | 'connecting' | 'connected' | 'reconnecting' | 'failed';
+
+export interface PeerConnectionInfo {
+  participantId: string;
+  socketId: string;
+  role: ParticipantRole;
+  iceState: RTCIceConnectionState;
+  connectionState: RTCPeerConnectionState;
+  link: LinkState;
+}
+
+export type PausedFeeds = Record<VideoFeedType, boolean>;

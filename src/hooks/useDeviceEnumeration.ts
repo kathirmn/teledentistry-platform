@@ -1,6 +1,7 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { getPref, setPref } from '@/lib/persistence/prefs';
 
 export interface MediaDeviceInfoSummary {
   deviceId: string;
@@ -32,13 +33,49 @@ export interface CameraStreamResult {
   error?: string;
 }
 
+type DevicePrefKey = 'selectedIntraoralId' | 'selectedWebcamId' | 'selectedAudioId';
+export const PREF_INTRAORAL_KEY: DevicePrefKey = 'selectedIntraoralId';
+export const PREF_WEBCAM_KEY: DevicePrefKey = 'selectedWebcamId';
+export const PREF_AUDIO_KEY: DevicePrefKey = 'selectedAudioId';
+
+export type DeviceKind = 'intraoral' | 'webcam' | 'microphone';
+
+/** Typed acquisition failure; feed to <HardwareFixCard> (NotAllowedError / NotFoundError / NotReadableError ...). */
+export interface DeviceAcquisitionError {
+  deviceKind: DeviceKind;
+  name: string;
+  message: string;
+}
+
+// Same JSON encoding + 'td:pref:' namespace as src/lib/persistence/prefs.ts so both readers interoperate
+const readPref = (key: DevicePrefKey): string => getPref(key) ?? '';
+const writePref = (key: DevicePrefKey, value: string) => setPref(key, value || null);
+
 export function useDeviceEnumeration() {
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfoSummary[]>([]);
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfoSummary[]>([]);
-  const [selectedWebcamId, setSelectedWebcamId] = useState<string>('');
-  const [selectedIntraoralId, setSelectedIntraoralId] = useState<string>('');
-  const [selectedAudioId, setSelectedAudioId] = useState<string>('');
+  const [audioOutputDevices, setAudioOutputDevices] = useState<MediaDeviceInfoSummary[]>([]);
+  const [selectedWebcamId, setSelectedWebcamIdState] = useState<string>('');
+  const [selectedIntraoralId, setSelectedIntraoralIdState] = useState<string>('');
+  const [selectedAudioId, setSelectedAudioIdState] = useState<string>('');
   const [usbContentionWarning, setUsbContentionWarning] = useState<string | null>(null);
+  const [lastError, setLastError] = useState<DeviceAcquisitionError | null>(null);
+  const lastAttemptRef = useRef<{ deviceId: string; isIntraoral: boolean } | null>(null);
+  // Persisted preferences, restored (when the device is still present) before any auto-assignment
+  const prefsRef = useRef<{ intra: string; web: string; audio: string } | null>(null);
+
+  const setSelectedWebcamId = useCallback((id: string) => {
+    setSelectedWebcamIdState(id);
+    writePref(PREF_WEBCAM_KEY, id);
+  }, []);
+  const setSelectedIntraoralId = useCallback((id: string) => {
+    setSelectedIntraoralIdState(id);
+    writePref(PREF_INTRAORAL_KEY, id);
+  }, []);
+  const setSelectedAudioId = useCallback((id: string) => {
+    setSelectedAudioIdState(id);
+    writePref(PREF_AUDIO_KEY, id);
+  }, []);
 
   // Enumerate all available hardware devices
   const refreshDevices = useCallback(async () => {
@@ -48,6 +85,7 @@ export function useDeviceEnumeration() {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const vDevices: MediaDeviceInfoSummary[] = [];
       const aDevices: MediaDeviceInfoSummary[] = [];
+      const oDevices: MediaDeviceInfoSummary[] = [];
 
       devices.forEach((d, idx) => {
         if (d.kind === 'videoinput') {
@@ -62,16 +100,38 @@ export function useDeviceEnumeration() {
             label: d.label || `Microphone ${idx + 1}`,
             kind: d.kind,
           });
+        } else if (d.kind === 'audiooutput') {
+          oDevices.push({
+            deviceId: d.deviceId,
+            label: d.label || `Speaker ${idx + 1}`,
+            kind: d.kind,
+          });
         }
       });
 
       setVideoDevices(vDevices);
       setAudioDevices(aDevices);
+      setAudioOutputDevices(oDevices);
+
+      if (!prefsRef.current) {
+        prefsRef.current = {
+          intra: readPref(PREF_INTRAORAL_KEY),
+          web: readPref(PREF_WEBCAM_KEY),
+          audio: readPref(PREF_AUDIO_KEY),
+        };
+      }
+      const prefs = prefsRef.current;
+      const has = (list: MediaDeviceInfoSummary[], id: string) => !!id && list.some((d) => d.deviceId === id);
+      const prefIntra = has(vDevices, prefs.intra) ? prefs.intra : '';
+      const prefWeb = has(vDevices, prefs.web) && prefs.web !== prefIntra ? prefs.web : '';
+      if (prefIntra) setSelectedIntraoralIdState((prev) => prev || prefIntra);
+      if (prefWeb) setSelectedWebcamIdState((prev) => prev || prefWeb);
+      if (has(aDevices, prefs.audio)) setSelectedAudioIdState((prev) => prev || prefs.audio);
 
       // Smart auto-assign device selections: distinguish built-in webcam from USB intraoral wand
       if (vDevices.length === 1) {
         // Exactly 1 camera available: assign to clinician webcam, leave intraoral empty awaiting USB wand
-        setSelectedWebcamId((prev) => prev || vDevices[0].deviceId);
+        setSelectedWebcamIdState((prev) => prev || (vDevices[0].deviceId !== prefIntra ? vDevices[0].deviceId : ''));
       } else if (vDevices.length > 1) {
         // 2 or more cameras: detect external intraoral wand vs clinician face webcam
         const intraKeywords = /intraoral|dental|wand|endoscope|mouth|uvc|usb\s*video|external/i;
@@ -81,18 +141,18 @@ export function useDeviceEnumeration() {
         const candidateWebcam = vDevices.find((d) => webcamKeywords.test(d.label));
 
         if (candidateIntra && candidateWebcam && candidateIntra.deviceId !== candidateWebcam.deviceId) {
-          setSelectedIntraoralId((prev) => prev || candidateIntra.deviceId);
-          setSelectedWebcamId((prev) => prev || candidateWebcam.deviceId);
+          setSelectedIntraoralIdState((prev) => prev || candidateIntra.deviceId);
+          setSelectedWebcamIdState((prev) => prev || candidateWebcam.deviceId);
         } else {
           // Fallback: first camera as webcam, second as intraoral (guaranteed distinct)
           const first = vDevices[0]?.deviceId || '';
           const second = vDevices[1]?.deviceId || '';
-          setSelectedWebcamId((prev) => prev || first);
-          setSelectedIntraoralId((prev) => prev || (second !== first ? second : ''));
+          setSelectedWebcamIdState((prev) => prev || first);
+          setSelectedIntraoralIdState((prev) => prev || (second !== first ? second : ''));
         }
       }
       if (aDevices.length > 0) {
-        setSelectedAudioId((prev) => prev || aDevices[0].deviceId);
+        setSelectedAudioIdState((prev) => prev || aDevices[0].deviceId);
       }
     } catch (err) {
       console.error('Failed to enumerate media devices:', err);
@@ -125,9 +185,14 @@ export function useDeviceEnumeration() {
   const acquireCameraWithFallback = useCallback(
     async (deviceId: string, isIntraoral = false): Promise<CameraStreamResult> => {
       setUsbContentionWarning(null);
+      setLastError(null);
+      lastAttemptRef.current = { deviceId, isIntraoral };
 
       if (!deviceId) {
-        throw new Error('No device ID specified for camera acquisition');
+        const e = new Error('No device ID specified for camera acquisition');
+        e.name = 'NotFoundError';
+        setLastError({ deviceKind: isIntraoral ? 'intraoral' : 'webcam', name: e.name, message: e.message });
+        throw e;
       }
 
       // Strict resolution ladder: always locking to exact deviceId
@@ -187,7 +252,7 @@ export function useDeviceEnumeration() {
             },
           ];
 
-      let lastError: unknown;
+      let ladderError: unknown;
 
       for (let i = 0; i < constraintLadder.length; i++) {
         const constraints = constraintLadder[i];
@@ -226,7 +291,7 @@ export function useDeviceEnumeration() {
             fallbackUsed,
           };
         } catch (err: unknown) {
-          lastError = err;
+          ladderError = err;
           const errorName = (err as Error)?.name;
           console.warn(
             `Ladder step ${i + 1} failed for ${isIntraoral ? 'intraoral' : 'webcam'} camera (${errorName}):`,
@@ -245,14 +310,45 @@ export function useDeviceEnumeration() {
         }
       }
 
-      throw lastError || new Error('Could not initialize camera stream after fallback ladder.');
+      const finalErr = (ladderError as Error) || new Error('Could not initialize camera stream after fallback ladder.');
+      setLastError({
+        deviceKind: isIntraoral ? 'intraoral' : 'webcam',
+        name: finalErr.name || 'Error',
+        message: finalErr.message || 'Could not initialize camera stream.',
+      });
+      throw finalErr;
     },
     []
   );
 
+  /** Lets the page report non-camera failures (e.g. microphone getUserMedia) through the same channel. */
+  const reportError = useCallback((deviceKind: DeviceKind, err: unknown) => {
+    const e = err as Error;
+    setLastError({ deviceKind, name: e?.name || 'Error', message: e?.message || String(err) });
+  }, []);
+
+  const clearError = useCallback(() => setLastError(null), []);
+
+  /**
+   * Re-scan hardware and re-attempt the last failed camera acquisition (after the user closed
+   * Windows Camera / Teams / granted permission). Resolves with the new stream, or null if none applicable.
+   */
+  const retry = useCallback(async (): Promise<CameraStreamResult | null> => {
+    const attempt = lastAttemptRef.current;
+    setLastError(null);
+    await refreshDevices();
+    if (!attempt || !attempt.deviceId) return null;
+    try {
+      return await acquireCameraWithFallback(attempt.deviceId, attempt.isIntraoral);
+    } catch {
+      return null; // lastError already set by acquireCameraWithFallback
+    }
+  }, [refreshDevices, acquireCameraWithFallback]);
+
   return {
     videoDevices,
     audioDevices,
+    audioOutputDevices,
     selectedWebcamId,
     selectedIntraoralId,
     selectedAudioId,
@@ -262,5 +358,9 @@ export function useDeviceEnumeration() {
     refreshDevices,
     acquireCameraWithFallback,
     usbContentionWarning,
+    lastError,
+    clearError,
+    reportError,
+    retry,
   };
 }

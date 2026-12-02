@@ -2,73 +2,103 @@
 
 import React from 'react';
 import { NetworkHealthStats } from '@/lib/webrtc-types';
-import { Activity, Wifi, ShieldAlert, CheckCircle, Sliders } from 'lucide-react';
+import { Activity, Sliders, Cpu } from 'lucide-react';
 
-interface LowBandwidthBannerProps {
-  stats: NetworkHealthStats;
+/** Same shape as NetworkHealthStats but metrics may be null until the first getStats() sample arrives. */
+export interface LowBandwidthStats extends Omit<NetworkHealthStats, 'rttMs' | 'packetLossPercent' | 'currentUplinkKbps'> {
+  rttMs: number | null;
+  packetLossPercent: number | null;
+  currentUplinkKbps: number | null;
+}
+
+export interface LowBandwidthBannerProps {
+  stats: LowBandwidthStats;
+  /** RTCOutboundRtpStreamStats.qualityLimitationReason: 'none' | 'bandwidth' | 'cpu' | 'other'. */
+  qualityLimitationReason?: string | null;
   onToggleForceMode: () => void;
 }
 
-export function LowBandwidthBanner({ stats, onToggleForceMode }: LowBandwidthBannerProps) {
-  const getTierBadge = () => {
+const num = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
+
+export function LowBandwidthBanner({ stats, qualityLimitationReason = null, onToggleForceMode }: LowBandwidthBannerProps) {
+  const tier = (() => {
     switch (stats.activeTier) {
       case 'critical':
         return {
-          label: 'Critical Rural Tier',
-          bg: 'bg-rose-950/40 text-rose-300 border-rose-800/60',
-          desc: 'Audio prioritized; intraoral held at sharp 720p @ 10fps; secondary feeds paused',
+          label: 'Critical rural tier',
+          bg: 'bg-rose-950/40 text-rose-200 border-rose-800/60',
+          desc: 'Audio prioritized; intraoral held at 720p @ 10fps; secondary feeds paused',
         };
       case 'moderate':
         return {
-          label: 'Moderate Bandwidth',
-          bg: 'bg-amber-950/40 text-amber-300 border-amber-800/60',
+          label: 'Moderate bandwidth',
+          bg: 'bg-amber-950/40 text-amber-200 border-amber-800/60',
           desc: 'Intraoral 720p @ 15fps; webcam 360p; FEC audio active',
         };
-      case 'optimal':
       default:
         return {
-          label: 'Optimal Connection',
-          bg: 'bg-emerald-950/40 text-emerald-300 border-emerald-800/60',
+          label: 'Optimal connection',
+          bg: 'bg-emerald-950/40 text-emerald-200 border-emerald-800/60',
           desc: 'Full HD multi-feed streaming with high-fidelity audio',
         };
     }
-  };
+  })();
 
-  const tier = getTierBadge();
+  const measuring = !num(stats.rttMs) && !num(stats.packetLossPercent) && !num(stats.currentUplinkKbps);
+  const limited = qualityLimitationReason && qualityLimitationReason !== 'none' ? qualityLimitationReason : null;
+
+  const Metric = ({ name, value }: { name: string; value: string | null }) => (
+    <span>
+      {name}: <strong className="text-slate-100">{value ?? '--'}</strong>
+    </span>
+  );
 
   return (
-    <div className="flex items-center justify-between px-3 py-1.5 bg-slate-950/80 border-b border-slate-800 text-[11px] select-none">
-      <div className="flex items-center gap-3">
-        {/* Tier badge */}
-        <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md border font-semibold ${tier.bg}`}>
-          <Activity className="w-3.5 h-3.5 animate-pulse" />
+    <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-950/80 border-b border-slate-800 text-xs select-none">
+      <div className="flex items-center gap-3 min-w-0">
+        <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md border font-semibold shrink-0 ${tier.bg}`}>
+          <Activity className="w-3.5 h-3.5 motion-safe:animate-pulse" aria-hidden="true" />
           <span>{tier.label}</span>
         </div>
 
-        {/* Telemetry metrics */}
-        <div className="hidden sm:flex items-center gap-3 text-slate-400 font-mono">
-          <span>RTT: <strong className="text-slate-200">{stats.rttMs}ms</strong></span>
-          <span>Loss: <strong className="text-slate-200">{stats.packetLossPercent}%</strong></span>
-          <span>Uplink: <strong className="text-slate-200">{stats.currentUplinkKbps} Kbps</strong></span>
+        <div className="hidden sm:flex items-center gap-3 text-slate-400 font-mono" aria-live="off">
+          {measuring ? (
+            <span className="italic">Measuring…</span>
+          ) : (
+            <>
+              <Metric name="RTT" value={num(stats.rttMs) ? `${Math.round(stats.rttMs)}ms` : null} />
+              <Metric name="Loss" value={num(stats.packetLossPercent) ? `${stats.packetLossPercent.toFixed(1)}%` : null} />
+              <Metric name="Uplink" value={num(stats.currentUplinkKbps) ? `${Math.round(stats.currentUplinkKbps)} kbps` : null} />
+            </>
+          )}
         </div>
 
-        <span className="hidden md:inline text-slate-500 text-[10px]">({tier.desc})</span>
+        {limited && (
+          <span
+            className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-800/60 bg-amber-950/40 text-amber-200 font-medium shrink-0"
+            title="Reported by the browser encoder (qualityLimitationReason)"
+          >
+            {limited === 'cpu' && <Cpu className="w-3.5 h-3.5" aria-hidden="true" />}
+            {limited === 'cpu' ? 'Limited by CPU' : limited === 'bandwidth' ? 'Limited by bandwidth' : `Limited: ${limited}`}
+          </span>
+        )}
+
+        <span className="hidden xl:inline text-slate-500 truncate">({tier.desc})</span>
       </div>
 
-      {/* Low-Bandwidth Mode manual switch */}
-      <div className="flex items-center gap-2">
-        <button
-          onClick={onToggleForceMode}
-          className={`flex items-center gap-1 px-2.5 py-0.5 rounded-md border transition text-[11px] font-medium ${
-            stats.forcedLowBandwidth
-              ? 'bg-cyan-600 text-white border-cyan-400 shadow'
-              : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
-          }`}
-        >
-          <Sliders className="w-3 h-3" />
-          {stats.forcedLowBandwidth ? 'Low-BW Mode: FORCED ON' : 'Low-BW Mode: AUTO'}
-        </button>
-      </div>
+      <button
+        type="button"
+        onClick={onToggleForceMode}
+        aria-pressed={stats.forcedLowBandwidth}
+        className={`flex items-center gap-1 px-2.5 py-1 rounded-md border transition text-xs font-medium shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+          stats.forcedLowBandwidth
+            ? 'bg-cyan-600 text-white border-cyan-400 shadow'
+            : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
+        }`}
+      >
+        <Sliders className="w-3.5 h-3.5" aria-hidden="true" />
+        {stats.forcedLowBandwidth ? 'Low-BW mode: FORCED ON' : 'Low-BW mode: AUTO'}
+      </button>
     </div>
   );
 }

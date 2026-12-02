@@ -1,8 +1,8 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { io, Socket } from 'socket.io-client';
-import {
+import type {
   Participant,
   ParticipantRole,
   VideoFeedType,
@@ -10,1118 +10,1404 @@ import {
   ChatMessage,
   TelestrationStroke,
   LowBandwidthTier,
+  RemoteFeed,
+  PeerConnectionInfo,
+  LinkState,
 } from '@/lib/webrtc-types';
+import type {
+  JoinErrorPayload,
+  RoomStatePayload,
+  RecordingStatePayload,
+  ParticipantMediaStatePayload,
+  MobileDeviceStatusPayload,
+} from '@/lib/protocol';
+import { SNAPSHOT_SOCKET_MAX_BYTES } from '@/lib/protocol';
+import { getIceServers } from '@/lib/api-client';
+import { mungeSdpForCodecsAndAudio, sortCodecsByPreference, extractDtlsFingerprint } from '@/lib/webrtc/sdp';
+import { applyTierToSender, setContentHintForFeed, worseTier } from '@/lib/webrtc/sender-params';
+import {
+  SnapshotAckTracker,
+  SnapshotReceiver,
+  SNAPSHOT_DC_OPEN_WAIT_MS,
+  SNAPSHOT_MAX_DC_BYTES,
+  ackTimeoutFor,
+  captureTrackFrame,
+  isSnapshotWireMessage,
+  sendSnapshotOverChannel,
+  utf8ByteLength,
+  waitForChannelOpen,
+} from '@/lib/webrtc/snapshot-transfer';
 
-interface UseWebRTCOptions {
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+export interface UseWebRTCOptions {
   roomId: string;
-  role: ParticipantRole;
-  participantName: string;
+  /** Room token (sessionStorage via getStoredRoomToken). While null the hook stays idle and joinError is UNAUTHORIZED. */
+  token: string | null;
   onSnapshotReceived?: (payload: FreezeFramePayload) => void;
+  onSnapshotSendFailed?: (snapshotId: string, reason: string) => void;
   onStrokeReceived?: (stroke: TelestrationStroke) => void;
   onClearStrokes?: () => void;
   onChatMessageReceived?: (msg: ChatMessage) => void;
+  /** Tier broadcast by the remote side (low-bandwidth-state). */
   onTierChanged?: (tier: LowBandwidthTier) => void;
+  onRecordingStateChanged?: (state: RecordingStatePayload | null) => void;
+  onPairingRevoked?: () => void;
+  /**
+   * SFU mode: when true the hook keeps signaling + DataChannels (telestration, snapshots) but does NOT
+   * attach local camera/mic tracks to the P2P peer connections (media travels via LiveKit instead).
+   */
+  disableP2PMedia?: boolean;
+  /** Called with every hidden remote <audio> element the hook creates (route it to the chosen speaker via setSinkId). */
+  registerAudioElement?: (el: HTMLAudioElement) => void;
+  unregisterAudioElement?: (el: HTMLAudioElement) => void;
 }
 
-export function useWebRTC({
-  roomId,
-  role,
-  participantName,
-  onSnapshotReceived,
-  onStrokeReceived,
-  onClearStrokes,
-  onChatMessageReceived,
-  onTierChanged,
-}: UseWebRTCOptions) {
+export interface SelfInfo {
+  id: string;
+  name: string;
+  role: ParticipantRole;
+}
+
+export interface PeerStatsSource {
+  peerId: string; // socket id (transport key)
+  participantId: string;
+  role: ParticipantRole;
+  pc: RTCPeerConnection;
+}
+
+export interface SnapshotSendResult {
+  id: string;
+  via: 'datachannel' | 'socket' | 'none' | 'failed';
+  error?: string;
+}
+
+interface PeerCtx {
+  socketId: string;
+  participantId: string;
+  role: ParticipantRole;
+  epoch: number;
+  pc: RTCPeerConnection;
+  initiator: boolean;
+  isMobile: boolean;
+  makingOffer: boolean;
+  ignoreOffer: boolean;
+  senders: { audio?: RTCRtpSender; intraoral?: RTCRtpSender; webcam?: RTCRtpSender; screen?: RTCRtpSender };
+  channels: { telestration?: RTCDataChannel; snapshot?: RTCDataChannel };
+  iceQueue: RTCIceCandidateInit[];
+  disconnectTimer: ReturnType<typeof setTimeout> | null;
+  restartAttempts: number;
+  metaSig: string;
+  screenSig: string;
+  receiver: SnapshotReceiver;
+  closed: boolean;
+}
+
+const DISCONNECT_RESTART_MS = 5000;
+const MAX_ICE_RESTARTS_BEFORE_REBUILD = 3;
+const SPEAKING_RMS_THRESHOLD = 0.015;
+const SPEAKING_HOLD_MS = 600;
+
+function deriveLink(ice: RTCIceConnectionState, conn: RTCPeerConnectionState): LinkState {
+  if (conn === 'closed' || ice === 'closed') return 'none';
+  if (conn === 'failed' || ice === 'failed') return 'failed';
+  if (ice === 'disconnected' || conn === 'disconnected') return 'reconnecting';
+  if (ice === 'connected' || ice === 'completed' || conn === 'connected') return 'connected';
+  return 'connecting';
+}
+
+function aggregateIce(infos: PeerConnectionInfo[]): RTCIceConnectionState {
+  if (infos.length === 0) return 'new';
+  if (infos.some((i) => i.iceState === 'failed')) return 'failed';
+  if (infos.some((i) => i.iceState === 'disconnected')) return 'disconnected';
+  if (infos.some((i) => i.iceState === 'checking' || i.iceState === 'new')) return 'checking';
+  return infos.every((i) => i.iceState === 'completed') ? 'completed' : 'connected';
+}
+
+function pickLink(infos: PeerConnectionInfo[], role: ParticipantRole): LinkState {
+  const ofRole = infos.filter((i) => i.role === role);
+  if (ofRole.length === 0) return 'none';
+  const order: LinkState[] = ['failed', 'reconnecting', 'connecting', 'connected', 'none'];
+  return order.find((l) => ofRole.some((i) => i.link === l)) ?? 'none';
+}
+
+// ---------------------------------------------------------------------------
+// Hook
+// ---------------------------------------------------------------------------
+export function useWebRTC(options: UseWebRTCOptions) {
+  const { roomId, token, disableP2PMedia } = options;
+  const optsRef = useRef(options);
+  optsRef.current = options;
+
   const [socket, setSocket] = useState<Socket | null>(null);
+  const socketRef = useRef<Socket | null>(null);
   const [isConnected, setIsConnected] = useState(false);
-  const [participants, setParticipants] = useState<Participant[]>([]);
-  const [remoteFeeds, setRemoteFeeds] = useState<Map<string, { stream: MediaStream; feedType: VideoFeedType; peerId: string }>>(
-    new Map()
-  );
+  const [joinError, setJoinError] = useState<JoinErrorPayload | null>(null);
+  const [self, setSelf] = useState<SelfInfo | null>(null);
+  const selfRef = useRef<SelfInfo | null>(null);
+  const [participants, setParticipantsState] = useState<Participant[]>([]);
+  const participantsRef = useRef<Participant[]>([]);
+  const [isLiveKitAvailable, setIsLiveKitAvailable] = useState(false);
+  const [remoteFeeds, setRemoteFeedsState] = useState<Map<string, RemoteFeed>>(new Map());
+  const remoteFeedsRef = useRef<Map<string, RemoteFeed>>(new Map());
+  const [remoteAudioStreams, setRemoteAudioStreams] = useState<Map<string, MediaStream>>(new Map());
   const [isMobileBackgrounded, setIsMobileBackgrounded] = useState(false);
   const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
-  const [serverConfig, setServerConfig] = useState<{
-    localIp: string;
-    httpPort: number;
-    httpsPort: number;
-  }>({
-    localIp: 'localhost',
-    httpPort: 3000,
-    httpsPort: 3443,
-  });
+  const [serverConfig, setServerConfig] = useState({ localIp: 'localhost', httpPort: 3000, httpsPort: 3443 });
+  const [recordingState, setRecordingState] = useState<RecordingStatePayload | null>(null);
+  const [mobileDeviceStatus, setMobileDeviceStatus] = useState<MobileDeviceStatusPayload | null>(null);
+  const [remoteMediaStates, setRemoteMediaStates] = useState<Record<string, ParticipantMediaStatePayload>>({});
+  const [speakingPeers, setSpeakingPeers] = useState<Set<string>>(new Set());
+  const [peerConnectionStates, setPeerConnectionStates] = useState<Record<string, PeerConnectionInfo>>({});
+  const [remoteTier, setRemoteTier] = useState<LowBandwidthTier>('optimal');
 
-  // Local media tracks
+  // Local media
   const [webcamStream, setWebcamStream] = useState<MediaStream | null>(null);
   const [intraoralStream, setIntraoralStream] = useState<MediaStream | null>(null);
   const [audioStream, setAudioStream] = useState<MediaStream | null>(null);
+  const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
   const [isAudioMuted, setIsAudioMuted] = useState(false);
-
-  // References to peer connections: peerSocketId -> RTCPeerConnection
-  const peerConnections = useRef<Map<string, RTCPeerConnection>>(new Map());
-  const dataChannels = useRef<Map<string, RTCDataChannel>>(new Map());
-  const peerRolesRef = useRef<Map<string, ParticipantRole>>(new Map());
-  const iceCandidatesQueue = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
-
-  // W3C Perfect Negotiation & Track Identification state
-  interface PeerSenders {
-    audio?: RTCRtpSender | null;
-    intraoral?: RTCRtpSender | null;
-    webcam?: RTCRtpSender | null;
-  }
-  const peerSendersRef = useRef<Map<string, PeerSenders>>(new Map());
-  const trackMetadataRef = useRef<Map<string, VideoFeedType>>(new Map());
-  const streamMetadataRef = useRef<Map<string, VideoFeedType>>(new Map());
-  const makingOfferRef = useRef<Map<string, boolean>>(new Map());
-  const [iceConnectionState, setIceConnectionState] = useState<RTCIceConnectionState>('new');
-  const snapshotChunksRef = useRef<Map<string, { total: number; chunks: string[] }>>(new Map());
-
-  // Specification 3: Next-Gen Codec Forcing (AV1 > H.264 > VP9 > VP8)
-  const applyCodecPreferences = (pc: RTCPeerConnection) => {
-    if (typeof RTCRtpSender.getCapabilities === 'function') {
-      try {
-        const videoCaps = RTCRtpSender.getCapabilities('video');
-        if (videoCaps && videoCaps.codecs) {
-          const sortedCodecs = [...videoCaps.codecs].sort((a, b) => {
-            const score = (mime: string) => {
-              const m = mime.toLowerCase();
-              if (m.includes('av1')) return 1;
-              if (m.includes('h264')) return 2;
-              if (m.includes('vp9')) return 3;
-              if (m.includes('vp8')) return 4;
-              return 5;
-            };
-            return score(a.mimeType) - score(b.mimeType);
-          });
-          pc.getTransceivers().forEach((tc) => {
-            if (tc.sender.track?.kind === 'video' || tc.receiver.track?.kind === 'video') {
-              try {
-                tc.setCodecPreferences(sortedCodecs);
-              } catch {
-                // Ignore if not supported on this transceiver
-              }
-            }
-          });
-        }
-      } catch (e) {
-        console.warn('[WebRTC] setCodecPreferences fallback:', e);
-      }
-    }
-  };
-
-  // Specification 3 & 5: SDP Munging for Next-Gen Codecs & Opus FEC/RED
-  const mungSdpForCodecsAndAudio = (sdp: string): string => {
-    const lines = sdp.split('\r\n');
-    let inAudioSection = false;
-    let inVideoSection = false;
-    let opusPt: string | null = null;
-    const videoPtMap = new Map<string, string>();
-    let videoMLineIdx = -1;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.startsWith('m=audio')) {
-        inAudioSection = true;
-        inVideoSection = false;
-      } else if (line.startsWith('m=video')) {
-        inVideoSection = true;
-        inAudioSection = false;
-        videoMLineIdx = i;
-      } else if (line.startsWith('m=application')) {
-        inAudioSection = false;
-        inVideoSection = false;
-      }
-
-      // Find Opus payload type
-      if (inAudioSection && line.startsWith('a=rtpmap:')) {
-        const match = line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
-        if (match) opusPt = match[1];
-      }
-
-      // Find video codec payload types
-      if (inVideoSection && line.startsWith('a=rtpmap:')) {
-        const match = line.match(/^a=rtpmap:(\d+)\s+([^/]+)/i);
-        if (match) {
-          videoPtMap.set(match[1], match[2].toLowerCase());
-        }
-      }
-
-      // Specification 5: Enforce Opus FEC (useinbandfec=1), DTX (usedtx=1), and max bitrate 32000
-      if (inAudioSection && opusPt && line.startsWith(`a=fmtp:${opusPt}`)) {
-        let fmtp = line;
-        if (!fmtp.includes('useinbandfec=1')) fmtp += ';useinbandfec=1';
-        if (!fmtp.includes('usedtx=1')) fmtp += ';usedtx=1';
-        if (!fmtp.includes('maxaveragebitrate=')) fmtp += ';maxaveragebitrate=32000';
-        lines[i] = fmtp;
-      }
-    }
-
-    // Specification 3: Reorder video m-line payload types so AV1 and H264 come first
-    if (videoMLineIdx >= 0 && videoPtMap.size > 0) {
-      const parts = lines[videoMLineIdx].split(' ');
-      if (parts.length > 3) {
-        const header = parts.slice(0, 3);
-        const pts = parts.slice(3);
-
-        const getCodecPriority = (pt: string) => {
-          const mime = videoPtMap.get(pt) || '';
-          if (mime.includes('av1')) return 1;
-          if (mime.includes('h264')) return 2;
-          if (mime.includes('vp9')) return 3;
-          if (mime.includes('vp8')) return 4;
-          return 10;
-        };
-
-        pts.sort((a, b) => getCodecPriority(a) - getCodecPriority(b));
-        lines[videoMLineIdx] = [...header, ...pts].join(' ');
-      }
-    }
-
-    return lines.join('\r\n');
-  };
-
-  // Specification 4: Chunked transmission of pristine raw hardware snapshot over RTCDataChannel
-  const sendSnapshotOverDataChannel = (payload: FreezeFramePayload) => {
-    try {
-      const jsonStr = JSON.stringify(payload);
-      const CHUNK_SIZE = 16384; // 16KB safe chunk size
-      const totalChunks = Math.ceil(jsonStr.length / CHUNK_SIZE);
-      const transferId = payload.id;
-
-      dataChannels.current.forEach((dc, peerId) => {
-        if (dc.readyState === 'open') {
-          for (let i = 0; i < totalChunks; i++) {
-            const chunkData = jsonStr.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-            dc.send(
-              JSON.stringify({
-                type: 'snapshot-chunk',
-                transferId,
-                index: i,
-                totalChunks,
-                data: chunkData,
-              })
-            );
-          }
-          console.log(`[WebRTC DataChannel] Sent uncompressed snapshot ${transferId} (${totalChunks} chunks) to ${peerId}`);
-        }
-      });
-    } catch (dcErr) {
-      console.warn('[WebRTC DataChannel] Snapshot broadcast error:', dcErr);
-    }
-  };
-
-  // ICE Servers (Xirsys STUN/TURN servers for robust NAT/firewall traversal)
-  const rtcConfigRef = useRef<RTCConfiguration>({
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-    ],
+  const [isVideoEnabled, setIsVideoEnabled] = useState(true);
+  const localRef = useRef<{ webcam: MediaStream | null; intraoral: MediaStream | null; audio: MediaStream | null; screen: MediaStream | null }>({
+    webcam: null,
+    intraoral: null,
+    audio: null,
+    screen: null,
   });
+  /** Remote screen-share announcements (sent over the DataChannel: the server's feedType enum has no 'screen'). */
+  const screenMetaRef = useRef<Map<string, { streamId: string; trackId: string }>>(new Map());
 
-  // Pre-fetch Xirsys STUN/TURN credentials from server API
-  useEffect(() => {
-    fetch('/api/ice-servers')
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-          console.log(`[WebRTC] Loaded ${data.iceServers.length} ICE server(s) from Xirsys`);
-          rtcConfigRef.current = { iceServers: data.iceServers };
-        }
-      })
-      .catch((err) => console.warn('[WebRTC] Failed to prefetch ice-servers:', err));
+  // Internal machinery
+  const peersRef = useRef<Map<string, PeerCtx>>(new Map());
+  const signalQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const trackMetaRef = useRef<Map<string, { feed: VideoFeedType; peer: string }>>(new Map());
+  const streamMetaRef = useRef<Map<string, { feed: VideoFeedType; peer: string }>>(new Map());
+  const remoteTiersRef = useRef<Map<string, LowBandwidthTier>>(new Map());
+  const rtcConfigRef = useRef<RTCConfiguration>({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const iceRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const iceTtlRef = useRef(3600);
+  const currentTierRef = useRef<LowBandwidthTier>('optimal');
+  const needsResetRef = useRef(false);
+  const seenSnapshotsRef = useRef<string[]>([]);
+  const ackTrackerRef = useRef(new SnapshotAckTracker());
+  const lastMediaStateRef = useRef<{ audioMuted: boolean; videoEnabled: boolean }>({ audioMuted: false, videoEnabled: true });
+
+  // ---- state mirrors -------------------------------------------------------
+  const setParticipants = useCallback((next: Participant[]) => {
+    participantsRef.current = next;
+    setParticipantsState(next);
   }, []);
 
-  // 1. Initialize Socket.io connection
-  useEffect(() => {
-    const s = io({
-      transports: ['websocket', 'polling'],
-      reconnectionAttempts: 10,
-      reconnectionDelay: 1000,
+  const setFeeds = useCallback((mutate: (m: Map<string, RemoteFeed>) => boolean) => {
+    const next = new Map(remoteFeedsRef.current);
+    if (!mutate(next)) return;
+    remoteFeedsRef.current = next;
+    setRemoteFeedsState(next);
+  }, []);
+
+  const publishPeerStates = useCallback(() => {
+    const out: Record<string, PeerConnectionInfo> = {};
+    peersRef.current.forEach((ctx) => {
+      out[ctx.participantId] = {
+        participantId: ctx.participantId,
+        socketId: ctx.socketId,
+        role: ctx.role,
+        iceState: ctx.pc.iceConnectionState,
+        connectionState: ctx.pc.connectionState,
+        link: deriveLink(ctx.pc.iceConnectionState, ctx.pc.connectionState),
+      };
     });
+    setPeerConnectionStates(out);
+  }, []);
 
-    s.on('connect', () => {
-      setIsConnected(true);
-      s.emit('join-room', {
-        roomId,
-        role,
-        participantId: `p-${Math.random().toString(36).substr(2, 7)}`,
-        name: participantName,
-      });
-    });
+  const resolvePeerKey = useCallback((id: string): string => {
+    const list = participantsRef.current;
+    return (list.find((p) => p.socketId === id) ?? list.find((p) => p.id === id))?.socketId ?? id;
+  }, []);
 
-    s.on('disconnect', () => {
-      setIsConnected(false);
-    });
+  const emit = useCallback((event: string, payload: unknown) => {
+    socketRef.current?.emit(event, payload);
+  }, []);
 
-    s.on('room-state', (data) => {
-      setParticipants(data.participants);
-      if (Array.isArray(data.participants)) {
-        data.participants.forEach((p: Participant) => peerRolesRef.current.set(p.socketId, p.role));
-      }
-      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-        console.log(`[WebRTC] Received ${data.iceServers.length} Xirsys STUN/TURN servers via signaling`);
-        rtcConfigRef.current = { iceServers: data.iceServers };
-      }
-      if (data.localIp) {
-        setServerConfig({
-          localIp: data.localIp,
-          httpPort: data.httpPort || 3000,
-          httpsPort: data.httpsPort || 3443,
-        });
-      }
-    });
-
-    s.on('room-warning', (data) => {
-      setConnectionWarning(data.message);
-    });
-
-    s.on('peer-joined', (peer: Participant) => {
-      peerRolesRef.current.set(peer.socketId, peer.role);
-      setParticipants((prev) => [...prev.filter((p) => p.socketId !== peer.socketId), peer]);
-    });
-
-    s.on('peer-left', ({ socketId }) => {
-      setParticipants((prev) => prev.filter((p) => p.socketId !== socketId));
-      if (peerConnections.current.has(socketId)) {
-        peerConnections.current.get(socketId)?.close();
-        peerConnections.current.delete(socketId);
-      }
-      iceCandidatesQueue.current.delete(socketId);
-      peerRolesRef.current.delete(socketId);
-      peerSendersRef.current.delete(socketId);
-      makingOfferRef.current.delete(socketId);
-      dataChannels.current.delete(socketId);
-      const existingAudioEl = document.getElementById(`audio-peer-${socketId}`);
-      if (existingAudioEl) existingAudioEl.remove();
-      setRemoteFeeds((prev) => {
-        const next = new Map(prev);
-        for (const [key, val] of next.entries()) {
-          if (val.peerId === socketId) next.delete(key);
-        }
-        return next;
-      });
-    });
-
-    // Deterministic WebRTC track-to-feed mapping
-    s.on('track-metadata', ({ senderPeerId, tracks }: { senderPeerId: string; tracks: Array<{ trackId: string; streamId?: string; feedType: VideoFeedType }> }) => {
-      if (Array.isArray(tracks)) {
-        tracks.forEach(({ trackId, streamId, feedType }) => {
-          if (trackId) trackMetadataRef.current.set(trackId, feedType);
-          if (streamId) streamMetadataRef.current.set(streamId, feedType);
-          console.log(`[WebRTC TrackMeta] Mapped track ${trackId} (stream: ${streamId}) -> ${feedType} from ${senderPeerId}`);
-
-          // Update any already-attached remote feeds
-          setRemoteFeeds((prev) => {
-            const next = new Map(prev);
-            let updated = false;
-            for (const [key, val] of next.entries()) {
-              if (val.peerId === senderPeerId) {
-                const matchesTrack = trackId && val.stream.getVideoTracks().some((t) => t.id === trackId);
-                const matchesStream = streamId && val.stream.id === streamId;
-                if ((matchesTrack || matchesStream) && val.feedType !== feedType) {
-                  next.delete(key);
-                  next.set(`${senderPeerId}-${feedType}`, { stream: val.stream, feedType, peerId: senderPeerId });
-                  updated = true;
-                }
-              }
-            }
-            return updated ? next : prev;
-          });
-        });
-      }
-    });
-
-    s.on('telestration-stroke', (data) => onStrokeReceived?.(data));
-    s.on('telestration-clear', () => onClearStrokes?.());
-    s.on('snapshot-captured', (payload) => onSnapshotReceived?.(payload));
-    s.on('chat-message', (msg) => onChatMessageReceived?.(msg));
-    s.on('low-bandwidth-state', (data) => onTierChanged?.(data.tier));
-    s.on('mobile-visibility-change', (data: { isBackgrounded: boolean }) => {
-      setIsMobileBackgrounded(Boolean(data?.isBackgrounded));
-    });
-
-    setSocket(s);
-
-    return () => {
-      s.disconnect();
-    };
-  }, [roomId, role, participantName]);
-
-  // Critical Trap #4 Fix: Junior PC listens for remote snapshot requests and grabs local hardware frame
-  useEffect(() => {
-    if (!socket || role !== 'junior-dentist') return;
-
-    const handleHardwareSnapshotRequest = async (data: { feedType: VideoFeedType }) => {
-      console.log('[Snapshot] Received remote hardware snapshot request for:', data.feedType);
-      const targetStream = data.feedType === 'webcam' ? webcamStream : intraoralStream;
-
-      if (!targetStream) {
-        console.warn('Target stream not active for hardware snapshot');
-        return;
-      }
-
-      try {
-        const videoTrack = targetStream.getVideoTracks()[0];
-        if (!videoTrack) return;
-
-        // Extract native hardware frame locked to sensor resolution (Item 4)
-        const settings = videoTrack.getSettings();
-        const targetWidth = settings.width || 1920;
-        const targetHeight = settings.height || 1080;
-
-        let rawDataUrl: string | null = null;
-        let finalWidth = targetWidth;
-        let finalHeight = targetHeight;
-
-        if (typeof window !== 'undefined' && 'ImageCapture' in window) {
-          try {
-            const imageCapture = new (window as any).ImageCapture(videoTrack);
-            const bitmap = await imageCapture.grabFrame();
-            const canvas = document.createElement('canvas');
-            canvas.width = bitmap.width || targetWidth;
-            canvas.height = bitmap.height || targetHeight;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-              rawDataUrl = canvas.toDataURL('image/jpeg', 0.98);
-              finalWidth = canvas.width;
-              finalHeight = canvas.height;
-            }
-          } catch (e) {
-            console.warn('ImageCapture fallback', e);
-          }
-        }
-
-        if (!rawDataUrl) {
-          const offscreenVideo = document.createElement('video');
-          offscreenVideo.muted = true;
-          offscreenVideo.playsInline = true;
-          offscreenVideo.srcObject = new MediaStream([videoTrack]);
-          await offscreenVideo.play();
-
-          const canvas = document.createElement('canvas');
-          canvas.width = offscreenVideo.videoWidth || targetWidth;
-          canvas.height = offscreenVideo.videoHeight || targetHeight;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(offscreenVideo, 0, 0, canvas.width, canvas.height);
-            rawDataUrl = canvas.toDataURL('image/jpeg', 0.98);
-            finalWidth = canvas.width;
-            finalHeight = canvas.height;
-          }
-        }
-
-        if (rawDataUrl) {
-          const payload: FreezeFramePayload = {
-            id: `snap-${Date.now()}`,
-            feedType: data.feedType,
-            dataUrl: rawDataUrl,
-            originalWidth: finalWidth,
-            originalHeight: finalHeight,
-            capturedBy: {
-              id: socket.id || 'clinic-pc',
-              name: participantName,
-              role: 'junior-dentist',
-            },
-            timestamp: Date.now(),
-          };
-
-          // Dual transmission: WebRTC DataChannel (Specification 4) + Socket.io fallback
-          sendSnapshotOverDataChannel(payload);
-          socket.emit('snapshot-captured', payload);
-        }
-      } catch (err) {
-        console.error('Failed to capture local hardware snapshot:', err);
-      }
-    };
-
-    socket.on('request-hardware-snapshot', handleHardwareSnapshotRequest);
-    return () => {
-      socket.off('request-hardware-snapshot', handleHardwareSnapshotRequest);
-    };
-  }, [socket, role, webcamStream, intraoralStream, participantName]);
-
-  // Determine if this client acts as the polite peer during offer collisions (W3C Perfect Negotiation)
-  const isPolite = useCallback(
-    (targetPeerId: string) => {
-      const peerRole = peerRolesRef.current.get(targetPeerId);
-      // Senior specialist is polite mentor; junior dentist is authoritative clinic host
-      if (role === 'senior-doctor') return true;
-      if (peerRole === 'senior-doctor') return false;
-      return socket?.id ? socket.id < targetPeerId : true;
-    },
-    [role, socket]
-  );
-
-  // Helper to extract deterministic metadata for all active local video tracks
+  // ---- local track meta ----------------------------------------------------
   const getLocalTrackMeta = useCallback(() => {
     const meta: Array<{ trackId: string; streamId?: string; feedType: VideoFeedType }> = [];
-    if (role === 'junior-dentist') {
-      if (intraoralStream) {
-        const intraTrack = intraoralStream.getVideoTracks()[0];
-        if (intraTrack) {
-          meta.push({
-            trackId: intraTrack.id,
-            streamId: intraoralStream.id,
-            feedType: 'intraoral',
-          });
-        }
-      }
-      if (webcamStream) {
-        const webTrack = webcamStream.getVideoTracks()[0];
-        if (webTrack) {
-          meta.push({
-            trackId: webTrack.id,
-            streamId: webcamStream.id,
-            feedType: 'webcam',
-          });
-        }
-      }
-    } else if (role === 'senior-doctor') {
-      if (webcamStream) {
-        const webTrack = webcamStream.getVideoTracks()[0];
-        if (webTrack) {
-          meta.push({
-            trackId: webTrack.id,
-            streamId: webcamStream.id,
-            feedType: 'senior-cam',
-          });
-        }
-      }
+    if (optsRef.current.disableP2PMedia) return meta;
+    const role = selfRef.current?.role;
+    const { intraoral, webcam } = localRef.current;
+    if (role === 'junior-dentist' && intraoral) {
+      const t = intraoral.getVideoTracks()[0];
+      if (t) meta.push({ trackId: t.id, streamId: intraoral.id, feedType: 'intraoral' });
+    }
+    if (webcam) {
+      const t = webcam.getVideoTracks()[0];
+      if (t) meta.push({ trackId: t.id, streamId: webcam.id, feedType: role === 'senior-doctor' ? 'senior-cam' : 'webcam' });
     }
     return meta;
-  }, [role, intraoralStream, webcamStream]);
+  }, []);
 
-  // Synchronize local audio and video tracks onto a peer connection
-  const syncLocalTracksToPc = useCallback(
-    (targetPeerId: string, pc: RTCPeerConnection) => {
-      const targetRole = peerRolesRef.current.get(targetPeerId);
-      if (targetRole === 'mobile-cam' || targetPeerId.startsWith('mobile')) return; // Mobile is receive-only
+  // ---- sender tier ---------------------------------------------------------
+  const applyTierToCtx = useCallback((ctx: PeerCtx, tier: LowBandwidthTier, force = false) => {
+    const webFeed: VideoFeedType = selfRef.current?.role === 'senior-doctor' ? 'senior-cam' : 'webcam';
+    void applyTierToSender(ctx.senders.intraoral, 'intraoral', tier, { force });
+    void applyTierToSender(ctx.senders.webcam, webFeed, tier, { force });
+  }, []);
 
-      if (!peerSendersRef.current.has(targetPeerId)) {
-        peerSendersRef.current.set(targetPeerId, {});
-      }
-      const senders = peerSendersRef.current.get(targetPeerId)!;
-      const pcSenders = pc.getSenders();
-
-      // 1. Audio track synchronization
-      if (audioStream) {
-        const audioTrack = audioStream.getAudioTracks()[0];
-        if (audioTrack) {
-          if (senders.audio && pcSenders.includes(senders.audio)) {
-            senders.audio.replaceTrack(audioTrack).catch(console.warn);
-          } else {
-            try {
-              senders.audio = pc.addTrack(audioTrack, audioStream);
-            } catch (e) {
-              console.warn('[WebRTC] Error adding audio track:', e);
-            }
-          }
-        }
-      }
-
-      // 2. Intraoral camera track synchronization (Junior Dentist only)
-      if (role === 'junior-dentist') {
-        if (intraoralStream) {
-          const intraTrack = intraoralStream.getVideoTracks()[0];
-          if (intraTrack) {
-            if (senders.intraoral && pcSenders.includes(senders.intraoral)) {
-              senders.intraoral.replaceTrack(intraTrack).catch(console.warn);
-            } else {
-              try {
-                senders.intraoral = pc.addTrack(intraTrack, intraoralStream);
-              } catch (e) {
-                console.warn('[WebRTC] Error adding intraoral track:', e);
-              }
-            }
-
-            // Specification 1: Force maintain-resolution (The "Slideshow" Method)
-            // Preserves crisp diagnostic resolution by letting framerate drop during network degradation
-            if (senders.intraoral) {
-              try {
-                const params = senders.intraoral.getParameters();
-                if (params) {
-                  params.degradationPreference = 'maintain-resolution';
-                  senders.intraoral.setParameters(params).catch((paramErr) => {
-                    console.warn('[WebRTC] Error setting maintain-resolution on intraoral sender:', paramErr);
-                  });
-                  console.log('[WebRTC] Applied degradationPreference = maintain-resolution on intraoral sender');
-                }
-              } catch (e) {
-                console.warn('[WebRTC] Could not set degradationPreference on intraoral sender:', e);
-              }
-            }
-          }
-        } else if (senders.intraoral && pcSenders.includes(senders.intraoral)) {
-          // Camera disconnected/ended - replace with null to deactivate on remote peer
-          senders.intraoral.replaceTrack(null).catch(console.warn);
-        }
-      }
-
-      // 3. Webcam track synchronization (Junior Dentist face webcam or Senior Doctor camera)
-      if (webcamStream) {
-        const webTrack = webcamStream.getVideoTracks()[0];
-        if (webTrack) {
-          if (senders.webcam && pcSenders.includes(senders.webcam)) {
-            senders.webcam.replaceTrack(webTrack).catch(console.warn);
-          } else {
-            try {
-              senders.webcam = pc.addTrack(webTrack, webcamStream);
-            } catch (e) {
-              console.warn('[WebRTC] Error adding webcam track:', e);
-            }
-          }
-        }
-      } else if (senders.webcam && pcSenders.includes(senders.webcam)) {
-        senders.webcam.replaceTrack(null).catch(console.warn);
-      }
-
-      // 4. Broadcast track metadata to target peer so receiver maps tracks deterministically
-      const trackMeta = getLocalTrackMeta();
-      if (trackMeta.length > 0 && socket) {
-        socket.emit('track-metadata', { targetPeerId, tracks: trackMeta, senderRole: role });
-      }
+  /** Applies encoder parameters (maxBitrate/maxFramerate/scaleResolutionDownBy/active) for a tier to every outgoing video sender. */
+  const applySenderTier = useCallback(
+    (tier: LowBandwidthTier) => {
+      currentTierRef.current = tier;
+      peersRef.current.forEach((ctx) => applyTierToCtx(ctx, tier));
     },
-    [role, audioStream, intraoralStream, webcamStream, socket, getLocalTrackMeta]
+    [applyTierToCtx]
   );
 
-  // Whenever local media streams become available or change, sync to all existing peer connections!
-  useEffect(() => {
-    peerConnections.current.forEach((pc, targetPeerId) => {
-      syncLocalTracksToPc(targetPeerId, pc);
-    });
-  }, [audioStream, intraoralStream, webcamStream, syncLocalTracksToPc]);
+  // ---- codec preferences ---------------------------------------------------
+  const applyCodecPreferences = useCallback((pc: RTCPeerConnection) => {
+    if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') return;
+    try {
+      const caps = RTCRtpSender.getCapabilities('video');
+      if (!caps?.codecs) return;
+      const sorted = sortCodecsByPreference(caps.codecs);
+      pc.getTransceivers().forEach((tc) => {
+        if (tc.receiver.track?.kind === 'video' && typeof tc.setCodecPreferences === 'function') {
+          try {
+            tc.setCodecPreferences(sorted);
+          } catch {
+            /* transceiver does not support it */
+          }
+        }
+      });
+    } catch (e) {
+      console.warn('[WebRTC] setCodecPreferences fallback:', e);
+    }
+  }, []);
 
-  // Create WebRTC Peer Connection
-  const createPeerConnection = useCallback(
-    (targetPeerId: string, isInitiator: boolean) => {
-      if (peerConnections.current.has(targetPeerId)) {
-        return peerConnections.current.get(targetPeerId)!;
+  // ---- sync local tracks onto a PC -----------------------------------------
+  const syncLocalTracks = useCallback(
+    (ctx: PeerCtx) => {
+      if (ctx.isMobile || ctx.closed) return; // mobile cam is receive-only from the clinic side
+      const selfRole = selfRef.current?.role;
+      if (!ctx.initiator && !ctx.pc.remoteDescription) return; // wait for the host's offer, then answer with our tracks
+      const { audio, intraoral, webcam } = localRef.current;
+      const pc = ctx.pc;
+      const pcSenders = pc.getSenders();
+
+      const attach = (key: 'audio' | 'intraoral' | 'webcam', stream: MediaStream | null, kind: 'audio' | 'video', feed?: VideoFeedType) => {
+        const track = kind === 'audio' ? stream?.getAudioTracks()[0] : stream?.getVideoTracks()[0];
+        const existing = ctx.senders[key];
+        const alive = existing && pcSenders.includes(existing);
+        if (track && stream) {
+          if (feed) setContentHintForFeed(track, feed);
+          if (alive) {
+            if (existing!.track !== track) existing!.replaceTrack(track).catch((e) => console.warn(`[WebRTC] replaceTrack(${key}):`, e));
+          } else {
+            try {
+              ctx.senders[key] = pc.addTrack(track, stream);
+            } catch (e) {
+              console.warn(`[WebRTC] addTrack(${key}):`, e);
+            }
+          }
+        } else if (alive && existing!.track) {
+          existing!.replaceTrack(null).catch((e) => console.warn(`[WebRTC] replaceTrack(${key}, null):`, e));
+        }
+      };
+
+      if (!optsRef.current.disableP2PMedia) {
+        attach('audio', audio, 'audio');
+        if (selfRole === 'junior-dentist') attach('intraoral', intraoral, 'video', 'intraoral');
+        attach('webcam', webcam, 'video', selfRole === 'senior-doctor' ? 'senior-cam' : 'webcam');
+        applyTierToCtx(ctx, currentTierRef.current);
+      } else {
+        // SFU took over media: silence anything the P2P connection was already sending
+        (['audio', 'intraoral', 'webcam'] as const).forEach((k) => {
+          const snd = ctx.senders[k];
+          if (snd && pcSenders.includes(snd) && snd.track) snd.replaceTrack(null).catch(() => undefined);
+        });
       }
 
-      const pc = new RTCPeerConnection(rtcConfigRef.current);
-      peerConnections.current.set(targetPeerId, pc);
-
-      const targetRole = peerRolesRef.current.get(targetPeerId);
-      const isMobile = targetRole === 'mobile-cam' || targetPeerId.startsWith('mobile');
-
-      if (!isMobile) {
-        // Sync any currently available local tracks immediately
-        syncLocalTracksToPc(targetPeerId, pc);
-
-        // Setup DataChannel for ultra low latency strokes ONLY between doctors/clinicians (never mobile camera)
-        if (isInitiator) {
-          try {
-            const dc = pc.createDataChannel('telestration', { ordered: false });
-            setupDataChannel(dc);
-            dataChannels.current.set(targetPeerId, dc);
-          } catch (dcErr) {
-            console.warn('[WebRTC DataChannel] Failed to create data channel:', dcErr);
-          }
-        } else {
-          pc.ondatachannel = (e) => {
-            setupDataChannel(e.channel);
-            dataChannels.current.set(targetPeerId, e.channel);
-          };
+      // Screen share: extra video sender (tagged to the peer over the DataChannel, see announceScreen)
+      const screenTrack = localRef.current.screen?.getVideoTracks()[0];
+      const screenSender = ctx.senders.screen;
+      const screenAlive = screenSender && pcSenders.includes(screenSender);
+      if (screenTrack && localRef.current.screen) {
+        try {
+          (screenTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'detail';
+        } catch {
+          /* unsupported */
         }
+        if (screenAlive) {
+          if (screenSender!.track !== screenTrack) screenSender!.replaceTrack(screenTrack).catch((e) => console.warn('[WebRTC] replaceTrack(screen):', e));
+        } else {
+          try {
+            ctx.senders.screen = pc.addTrack(screenTrack, localRef.current.screen);
+          } catch (e) {
+            console.warn('[WebRTC] addTrack(screen):', e);
+          }
+        }
+      } else if (screenAlive) {
+        try {
+          pc.removeTrack(screenSender!);
+        } catch (e) {
+          console.warn('[WebRTC] removeTrack(screen):', e);
+        }
+        ctx.senders.screen = undefined;
+      }
+      announceScreenRef.current(ctx);
 
-      } else {
-        // For mobile companion camera: receive-only, zero unnecessary PC uplink encoding, zero SCTP data channel!
+      const meta = getLocalTrackMeta();
+      const sig = JSON.stringify(meta);
+      if (meta.length > 0 && sig !== ctx.metaSig) {
+        ctx.metaSig = sig;
+        emit('track-metadata', { targetPeerId: ctx.socketId, tracks: meta });
+      }
+    },
+    [applyTierToCtx, emit, getLocalTrackMeta]
+  );
+
+  /** Tells the peer which incoming video track is our screen share (or that it stopped). */
+  const announceScreen = useCallback((ctx: PeerCtx) => {
+    const dc = ctx.channels.telestration;
+    if (!dc || dc.readyState !== 'open') return;
+    const track = localRef.current.screen?.getVideoTracks()[0];
+    const sig = track ? `on:${track.id}` : 'off';
+    if (sig === ctx.screenSig) return;
+    ctx.screenSig = sig;
+    try {
+      dc.send(JSON.stringify(track ? { type: 'screen', active: true, trackId: track.id, streamId: localRef.current.screen?.id ?? '' } : { type: 'screen', active: false }));
+    } catch (e) {
+      console.warn('[WebRTC] screen announce failed:', e);
+      ctx.screenSig = '';
+    }
+  }, []);
+  const announceScreenRef = useRef(announceScreen);
+  announceScreenRef.current = announceScreen;
+
+  // ---- feed helpers --------------------------------------------------------
+  const removePeerFeeds = useCallback(
+    (socketId: string) => {
+      setFeeds((m) => {
+        let changed = false;
+        Array.from(m.entries()).forEach(([k, v]) => {
+          if (v.peerId === socketId) {
+            m.delete(k);
+            changed = true;
+          }
+        });
+        return changed;
+      });
+    },
+    [setFeeds]
+  );
+
+  const setRemoteAudio = useCallback((participantId: string, stream: MediaStream | null) => {
+    setRemoteAudioStreams((prev) => {
+      const next = new Map(prev);
+      if (stream) next.set(participantId, stream);
+      else if (!next.delete(participantId)) return prev;
+      return next;
+    });
+  }, []);
+
+  // ---- peer lifecycle ------------------------------------------------------
+  const purgePeer = useCallback(
+    (socketId: string) => {
+      const ctx = peersRef.current.get(socketId);
+      if (ctx) {
+        ctx.closed = true;
+        if (ctx.disconnectTimer) clearTimeout(ctx.disconnectTimer);
+        ctx.receiver.dispose();
+        ctx.pc.onnegotiationneeded = null;
+        ctx.pc.ontrack = null;
+        ctx.pc.onicecandidate = null;
+        ctx.pc.oniceconnectionstatechange = null;
+        ctx.pc.onconnectionstatechange = null;
+        Object.values(ctx.channels).forEach((dc) => {
+          try {
+            dc?.close();
+          } catch {
+            /* noop */
+          }
+        });
+        try {
+          ctx.pc.close();
+        } catch {
+          /* noop */
+        }
+        peersRef.current.delete(socketId);
+        setRemoteAudio(ctx.participantId, null);
+      }
+      signalQueuesRef.current.delete(socketId);
+      if (typeof document !== 'undefined') {
+        const audioEl = document.getElementById(`audio-peer-${socketId}`) as HTMLAudioElement | null;
+        if (audioEl) {
+          optsRef.current.unregisterAudioElement?.(audioEl);
+          audioEl.srcObject = null;
+          audioEl.remove();
+        }
+      }
+      screenMetaRef.current.delete(socketId);
+      removePeerFeeds(socketId);
+      trackMetaRef.current.forEach((v, k) => {
+        if (v.peer === socketId) trackMetaRef.current.delete(k);
+      });
+      streamMetaRef.current.forEach((v, k) => {
+        if (v.peer === socketId) streamMetaRef.current.delete(k);
+      });
+      if (remoteTiersRef.current.delete(socketId)) {
+        let worst: LowBandwidthTier = 'optimal';
+        remoteTiersRef.current.forEach((t) => (worst = worseTier(worst, t)));
+        setRemoteTier(worst);
+      }
+      publishPeerStates();
+    },
+    [publishPeerStates, removePeerFeeds, setRemoteAudio]
+  );
+
+  const purgeAllPeers = useCallback(() => {
+    Array.from(peersRef.current.keys()).forEach((k) => purgePeer(k));
+  }, [purgePeer]);
+
+  const isPolite = useCallback((peerSocketId: string, peerRole: ParticipantRole) => {
+    const selfRole = selfRef.current?.role;
+    if (selfRole === 'senior-doctor') return true; // senior mentor is polite
+    if (peerRole === 'senior-doctor') return false; // junior host is authoritative
+    return (socketRef.current?.id ?? '') < peerSocketId;
+  }, []);
+
+  const restartIceFor = useCallback(
+    (ctx: PeerCtx) => {
+      if (ctx.closed) return;
+      ctx.restartAttempts += 1;
+      console.warn(`[WebRTC] ICE restart #${ctx.restartAttempts} with ${ctx.socketId}`);
+      try {
+        ctx.pc.restartIce();
+      } catch (e) {
+        console.warn('[WebRTC] restartIce failed:', e);
+      }
+    },
+    []
+  );
+
+  const negotiate = useCallback(
+    async (ctx: PeerCtx, iceRestart = false) => {
+      const pc = ctx.pc;
+      if (ctx.closed) return;
+      try {
+        ctx.makingOffer = true;
+        syncLocalTracks(ctx);
+        applyCodecPreferences(pc);
+        const raw = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+        if (pc.signalingState !== 'stable' || ctx.closed) return;
+        await pc.setLocalDescription({ type: raw.type, sdp: mungeSdpForCodecsAndAudio(raw.sdp || '') });
+        const trackMeta = ctx.isMobile ? [] : getLocalTrackMeta();
+        emit('signal', { targetPeerId: ctx.socketId, signal: pc.localDescription, ...(trackMeta.length ? { trackMeta } : {}) });
+      } catch (err) {
+        console.warn(`[WebRTC] Negotiation error with ${ctx.socketId}:`, err);
+      } finally {
+        ctx.makingOffer = false;
+      }
+    },
+    [applyCodecPreferences, emit, getLocalTrackMeta, syncLocalTracks]
+  );
+
+  const attachChannel = useCallback(
+    (ctx: PeerCtx, dc: RTCDataChannel) => {
+      if (dc.label === 'snapshot') ctx.channels.snapshot = dc;
+      else ctx.channels.telestration = dc;
+      if (dc.label !== 'snapshot') {
+        dc.onopen = () => announceScreenRef.current(ctx);
+        if (dc.readyState === 'open') announceScreenRef.current(ctx);
+      }
+      dc.onmessage = (e) => {
+        if (typeof e.data !== 'string') return;
+        let msg: unknown;
+        try {
+          msg = JSON.parse(e.data);
+        } catch {
+          return;
+        }
+        if (isSnapshotWireMessage(msg)) {
+          if (msg.t === 'snap-ack') {
+            ackTrackerRef.current.resolve(`${ctx.socketId}:${msg.id}`, { ok: msg.ok, reason: msg.reason });
+            return;
+          }
+          void ctx.receiver.handle(
+            msg,
+            (reply) => {
+              if (dc.readyState === 'open') dc.send(JSON.stringify(reply));
+            },
+            (serialized) => {
+              try {
+                deliverSnapshotRef.current(JSON.parse(serialized) as FreezeFramePayload);
+              } catch (err) {
+                console.warn('[Snapshot] Bad payload from DataChannel:', err);
+              }
+            }
+          );
+          return;
+        }
+        const m = msg as { type?: string; stroke?: TelestrationStroke; active?: boolean; trackId?: string; streamId?: string };
+        if (m.type === 'stroke' && m.stroke) optsRef.current.onStrokeReceived?.(m.stroke);
+        else if (m.type === 'clear') optsRef.current.onClearStrokes?.();
+        else if (m.type === 'screen') handleScreenMessageRef.current(ctx, m);
+      };
+    },
+    []
+  );
+
+  const handleScreenMessage = useCallback(
+    (ctx: PeerCtx, m: { active?: boolean; trackId?: string; streamId?: string }) => {
+      const key = `${ctx.socketId}-screen`;
+      if (!m.active || !m.trackId) {
+        screenMetaRef.current.delete(ctx.socketId);
+        setFeeds((feeds) => feeds.delete(key));
+        return;
+      }
+      screenMetaRef.current.set(ctx.socketId, { streamId: m.streamId ?? '', trackId: m.trackId });
+      // The track may already have arrived classified as a camera: move it to the screen slot
+      setFeeds((feeds) => {
+        let changed = false;
+        Array.from(feeds.entries()).forEach(([k, v]) => {
+          if (v.peerId !== ctx.socketId || v.feedType === 'screen') return;
+          if (v.stream.getVideoTracks().some((t) => t.id === m.trackId)) {
+            feeds.delete(k);
+            feeds.set(key, { ...v, feedType: 'screen' });
+            changed = true;
+          }
+        });
+        return changed;
+      });
+    },
+    [setFeeds]
+  );
+  const handleScreenMessageRef = useRef(handleScreenMessage);
+  handleScreenMessageRef.current = handleScreenMessage;
+
+  const deliverSnapshotRef = useRef<(p: FreezeFramePayload) => boolean>(() => false);
+
+  const createPeer = useCallback(
+    (peer: Pick<Participant, 'id' | 'socketId' | 'role' | 'streamEpoch'>, initiator: boolean): PeerCtx => {
+      const existing = peersRef.current.get(peer.socketId);
+      if (existing) return existing;
+
+      const pc = new RTCPeerConnection(rtcConfigRef.current);
+      const ctx: PeerCtx = {
+        socketId: peer.socketId,
+        participantId: peer.id,
+        role: peer.role,
+        epoch: peer.streamEpoch ?? 0,
+        pc,
+        initiator,
+        isMobile: peer.role === 'mobile-cam',
+        makingOffer: false,
+        ignoreOffer: false,
+        senders: {},
+        channels: {},
+        iceQueue: [],
+        disconnectTimer: null,
+        restartAttempts: 0,
+        metaSig: '',
+        screenSig: '',
+        receiver: new SnapshotReceiver(),
+        closed: false,
+      };
+      peersRef.current.set(peer.socketId, ctx);
+
+      if (ctx.isMobile) {
         try {
           pc.addTransceiver('video', { direction: 'recvonly' });
           pc.addTransceiver('audio', { direction: 'recvonly' });
-        } catch (tErr) {
-          console.warn('[WebRTC] addTransceiver fallback:', tErr);
+        } catch (e) {
+          console.warn('[WebRTC] addTransceiver fallback:', e);
         }
+      } else if (initiator) {
+        try {
+          attachChannel(ctx, pc.createDataChannel('telestration', { ordered: false }));
+          attachChannel(ctx, pc.createDataChannel('snapshot', { ordered: true }));
+        } catch (e) {
+          console.warn('[WebRTC DataChannel] create failed:', e);
+        }
+        syncLocalTracks(ctx);
+      } else {
+        pc.ondatachannel = (ev) => attachChannel(ctx, ev.channel);
       }
-
-      // Apply AV1/H.264 video codec preferences (Specification 3)
       applyCodecPreferences(pc);
 
-      // Setup W3C onnegotiationneeded handler
-      pc.onnegotiationneeded = async () => {
-        try {
-          makingOfferRef.current.set(targetPeerId, true);
-          if (!isMobile) syncLocalTracksToPc(targetPeerId, pc);
-          applyCodecPreferences(pc);
-          const rawOffer = await pc.createOffer();
-          if (pc.signalingState !== 'stable') return;
-          const offer = new RTCSessionDescription({
-            type: rawOffer.type,
-            sdp: mungSdpForCodecsAndAudio(rawOffer.sdp || ''),
-          });
-          await pc.setLocalDescription(offer);
-          const trackMeta = isMobile ? [] : getLocalTrackMeta();
-          socket?.emit('signal', {
-            targetPeerId,
-            signal: offer,
-            senderRole: role,
-            trackMeta,
-          });
-          console.log(`[WebRTC] Sent renegotiation offer with ${trackMeta.length} track metadata to ${targetPeerId} (isMobile: ${isMobile})`);
-        } catch (err) {
-          console.warn(`[WebRTC] Negotiation error with ${targetPeerId}:`, err);
-        } finally {
-          makingOfferRef.current.set(targetPeerId, false);
-        }
-      };
+      pc.onnegotiationneeded = () => void negotiate(ctx);
 
-      // Connection health & ICE state listeners
-      pc.oniceconnectionstatechange = () => {
-        console.log(`[WebRTC] ICE state with ${targetPeerId}: ${pc.iceConnectionState}`);
-        setIceConnectionState(pc.iceConnectionState);
-        if (pc.iceConnectionState === 'failed') {
-          console.warn(`[WebRTC] ICE failed with ${targetPeerId}. Attempting ICE restart...`);
-          try {
-            pc.restartIce();
-          } catch (iceErr) {
-            console.warn('[WebRTC] Error restarting ICE:', iceErr);
+      const onStateChange = () => {
+        if (ctx.closed) return;
+        const ice = pc.iceConnectionState;
+        publishPeerStates();
+        if (ice === 'connected' || ice === 'completed') {
+          if (ctx.disconnectTimer) clearTimeout(ctx.disconnectTimer);
+          ctx.disconnectTimer = null;
+          ctx.restartAttempts = 0;
+          applyTierToCtx(ctx, currentTierRef.current, true);
+        } else if (ice === 'disconnected') {
+          if (!ctx.disconnectTimer) {
+            ctx.disconnectTimer = setTimeout(() => {
+              ctx.disconnectTimer = null;
+              if (!ctx.closed && pc.iceConnectionState === 'disconnected') restartIceFor(ctx);
+            }, DISCONNECT_RESTART_MS);
+          }
+        } else if (ice === 'failed') {
+          if (ctx.disconnectTimer) clearTimeout(ctx.disconnectTimer);
+          ctx.disconnectTimer = null;
+          if (ctx.restartAttempts >= MAX_ICE_RESTARTS_BEFORE_REBUILD) {
+            forceReconnectRef.current(ctx.socketId, true);
+          } else {
+            restartIceFor(ctx);
           }
         }
       };
+      pc.oniceconnectionstatechange = onStateChange;
+      pc.onconnectionstatechange = onStateChange;
 
-      pc.onconnectionstatechange = () => {
-        console.log(`[WebRTC] Connection state with ${targetPeerId}: ${pc.connectionState}`);
-      };
-
-      // Send ICE candidates to peer via socket
       pc.onicecandidate = (e) => {
-        if (e.candidate && socket) {
-          socket.emit('signal', {
-            targetPeerId,
-            signal: e.candidate,
-            senderRole: role,
-          });
-        }
+        if (e.candidate) emit('signal', { targetPeerId: ctx.socketId, signal: e.candidate });
       };
 
-      // Handle incoming remote media tracks
       pc.ontrack = (e) => {
-        const [incomingStream] = e.streams;
+        if (ctx.closed || peersRef.current.get(ctx.socketId) !== ctx) return;
         const track = e.track;
+        const incoming = e.streams[0];
 
         if (track.kind === 'audio') {
-          console.log(`[WebRTC ontrack] Incoming audio track from peer: ${targetPeerId}`);
-          let audioEl = document.getElementById(`audio-peer-${targetPeerId}`) as HTMLAudioElement;
-          if (!audioEl) {
-            audioEl = document.createElement('audio');
-            audioEl.id = `audio-peer-${targetPeerId}`;
-            audioEl.autoplay = true;
-            (audioEl as any).playsInline = true;
-            document.body.appendChild(audioEl);
+          const stream = incoming || new MediaStream([track]);
+          if (typeof document !== 'undefined') {
+            let el = document.getElementById(`audio-peer-${ctx.socketId}`) as HTMLAudioElement | null;
+            if (!el) {
+              el = document.createElement('audio');
+              el.id = `audio-peer-${ctx.socketId}`;
+              el.autoplay = true;
+              (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+              document.body.appendChild(el);
+              optsRef.current.registerAudioElement?.(el);
+            }
+            el.srcObject = stream;
+            el.play().catch((err) => console.warn('[WebRTC Audio] autoplay blocked:', err));
           }
-          audioEl.srcObject = incomingStream || new MediaStream([track]);
-          audioEl.play().catch((err) => {
-            console.warn('[WebRTC Audio] Remote audio autoplay blocked by browser policy:', err);
-          });
+          setRemoteAudio(ctx.participantId, stream);
           return;
         }
+        if (track.kind !== 'video') return;
 
-        if (track.kind === 'video') {
-          const currentPeerRole = peerRolesRef.current.get(targetPeerId);
-          const isPeerMobile = isMobile || currentPeerRole === 'mobile-cam' || targetPeerId.startsWith('mobile');
-
-          // Identify feedType deterministically via trackMetadataRef, streamMetadataRef, or isMobile
-          let feedType: VideoFeedType | undefined =
-            isPeerMobile
-              ? 'mobile'
-              : trackMetadataRef.current.get(track.id) ||
-                (incomingStream && streamMetadataRef.current.get(incomingStream.id));
-
-          if (!feedType) {
-            if (currentPeerRole === 'senior-doctor') {
-              feedType = 'senior-cam';
-            } else if (currentPeerRole === 'mobile-cam') {
-              feedType = 'mobile';
-            } else {
-              // Junior dentist sends up to 2 video feeds: intraoral & webcam.
-              // Check what feeds we already have from this peer so we never overwrite!
-              const existing = Array.from(remoteFeeds.values()).filter((f) => f.peerId === targetPeerId);
-              const hasIntra = existing.some((f) => f.feedType === 'intraoral');
-              const hasWeb = existing.some((f) => f.feedType === 'webcam');
-
-              if (!hasIntra && !hasWeb) {
-                // First video track from junior dentist:
-                // If junior dentist only has 1 camera, it's typically their face webcam
-                feedType = 'webcam';
-              } else if (hasIntra && !hasWeb) {
-                feedType = 'webcam';
-              } else {
-                feedType = 'intraoral';
-              }
-            }
-          }
-
-          console.log(`[WebRTC ontrack] Incoming video track ${track.id} from ${targetPeerId} mapped to feedType: ${feedType}`);
-          const feedKey = `${targetPeerId}-${feedType}`;
-          const finalStream = incomingStream || new MediaStream([track]);
-
-          setRemoteFeeds((prev) => {
-            const next = new Map(prev);
-            next.set(feedKey, { stream: finalStream, feedType: feedType!, peerId: targetPeerId });
-            return next;
-          });
-
-          // Handle track ending / deactivation cleanly
-          track.onended = () => {
-            console.log(`[WebRTC ontrack] Remote track ${track.id} (${feedType}) ended`);
-            setRemoteFeeds((prev) => {
-              const next = new Map(prev);
-              next.delete(feedKey);
-              return next;
-            });
-          };
+        let feed: RemoteFeed['feedType'] | undefined;
+        const announcedScreen = screenMetaRef.current.get(ctx.socketId);
+        if (ctx.isMobile) feed = 'mobile';
+        else if (announcedScreen && (announcedScreen.trackId === track.id || (incoming && announcedScreen.streamId === incoming.id))) feed = 'screen';
+        else feed = trackMetaRef.current.get(track.id)?.feed ?? (incoming ? streamMetaRef.current.get(incoming.id)?.feed : undefined);
+        if (!feed) {
+          const peerAnnouncedCameras = Array.from(trackMetaRef.current.values()).some((v) => v.peer === ctx.socketId);
+          // The sender announced its camera tracks already: any other video track is the screen share (its announcement may still be in flight)
+          if (peerAnnouncedCameras && !ctx.isMobile) feed = 'screen';
         }
+        if (!feed) {
+          if (ctx.role === 'senior-doctor') feed = 'senior-cam';
+          else {
+            const have = Array.from(remoteFeedsRef.current.values()).filter((f) => f.peerId === ctx.socketId);
+            const hasIntra = have.some((f) => f.feedType === 'intraoral');
+            const hasWeb = have.some((f) => f.feedType === 'webcam');
+            feed = !hasWeb ? 'webcam' : !hasIntra ? 'intraoral' : 'intraoral';
+          }
+        }
+        const feedType = feed;
+        const key = `${ctx.socketId}-${feedType}`;
+        const stream = incoming || new MediaStream([track]);
+        setFeeds((m) => {
+          m.set(key, { stream, feedType, peerId: ctx.socketId, participantId: ctx.participantId, streamEpoch: ctx.epoch });
+          return true;
+        });
+        track.onended = () => {
+          setFeeds((m) => (m.get(key)?.stream === stream ? m.delete(key) : false));
+        };
       };
 
-      return pc;
+      publishPeerStates();
+      return ctx;
     },
-    [socket, syncLocalTracksToPc, getLocalTrackMeta, remoteFeeds, role]
+    [applyCodecPreferences, applyTierToCtx, attachChannel, emit, negotiate, publishPeerStates, restartIceFor, setFeeds, setRemoteAudio, syncLocalTracks]
   );
 
-  const setupDataChannel = (dc: RTCDataChannel) => {
-    dc.onmessage = (e) => {
-      try {
-        const msg = JSON.parse(e.data);
-        if (msg.type === 'stroke') {
-          onStrokeReceived?.(msg.stroke);
-        } else if (msg.type === 'clear') {
-          onClearStrokes?.();
-        } else if (msg.type === 'snapshot-chunk') {
-          // Reassemble chunked uncompressed hardware snapshot (Specification 4)
-          const { transferId, index, totalChunks, data } = msg;
-          if (!snapshotChunksRef.current.has(transferId)) {
-            snapshotChunksRef.current.set(transferId, { total: totalChunks, chunks: new Array(totalChunks) });
-          }
-          const item = snapshotChunksRef.current.get(transferId)!;
-          item.chunks[index] = data;
+  const ensurePeer = useCallback(
+    (p: Participant) => {
+      if (peersRef.current.has(p.socketId)) return;
+      const selfRole = selfRef.current?.role;
+      const initiator = selfRole === 'junior-dentist' || p.role === 'mobile-cam';
+      createPeer(p, initiator);
+    },
+    [createPeer]
+  );
 
-          const receivedCount = item.chunks.filter(Boolean).length;
-          if (receivedCount === item.total) {
-            const fullJson = item.chunks.join('');
-            snapshotChunksRef.current.delete(transferId);
-            const payload: FreezeFramePayload = JSON.parse(fullJson);
-            console.log(`[WebRTC DataChannel] Reassembled complete raw hardware snapshot ${payload.id} (${item.total} chunks)`);
-            onSnapshotReceived?.(payload);
-          }
+  /** Soft = ICE restart. Hard (or PC already failed/closed) = rebuild the RTCPeerConnection. peerId may be a participant id or socket id. */
+  const forceReconnect = useCallback(
+    (peerId?: string, hard?: boolean) => {
+      const targets = peerId
+        ? [resolvePeerKey(peerId)]
+        : Array.from(peersRef.current.keys());
+      targets.forEach((key) => {
+        const ctx = peersRef.current.get(key);
+        if (!ctx) {
+          const p = participantsRef.current.find((x) => x.socketId === key);
+          if (p) ensurePeer(p);
+          return;
         }
-      } catch (err) {
-        console.error('DataChannel parse error:', err);
-      }
-    };
-  };
+        const broken = ctx.pc.connectionState === 'failed' || ctx.pc.connectionState === 'closed' || ctx.pc.iceConnectionState === 'closed';
+        if (hard || broken) {
+          const p = participantsRef.current.find((x) => x.socketId === key);
+          purgePeer(key);
+          if (p) ensurePeer(p);
+        } else {
+          restartIceFor(ctx);
+        }
+      });
+    },
+    [ensurePeer, purgePeer, resolvePeerKey, restartIceFor]
+  );
+  const forceReconnectRef = useRef(forceReconnect);
+  forceReconnectRef.current = forceReconnect;
 
-  // Handle incoming WebRTC signals with W3C Perfect Negotiation & in-band track metadata
-  useEffect(() => {
-    if (!socket) return;
+  // ---- signaling -----------------------------------------------------------
+  const handleSignal = useCallback(
+    async (data: {
+      senderPeerId: string;
+      senderRole?: ParticipantRole;
+      senderId?: string;
+      signal: RTCSessionDescriptionInit & RTCIceCandidateInit;
+      trackMeta?: Array<{ trackId: string; streamId?: string; feedType: VideoFeedType }>;
+    }) => {
+      const key = resolvePeerKey(data.senderPeerId);
+      const known = participantsRef.current.find((p) => p.socketId === key);
+      const role: ParticipantRole = data.senderRole ?? known?.role ?? 'junior-dentist';
 
-    socket.on('signal', async ({ senderPeerId, senderRole, signal, trackMeta }) => {
-      if (senderRole) {
-        peerRolesRef.current.set(senderPeerId, senderRole);
-      }
-
-      // 1. Immediately store track & stream metadata BEFORE setting remote description!
-      if (Array.isArray(trackMeta)) {
-        trackMeta.forEach(({ trackId, streamId, feedType }: { trackId: string; streamId?: string; feedType: VideoFeedType }) => {
-          if (trackId) trackMetadataRef.current.set(trackId, feedType);
-          if (streamId) streamMetadataRef.current.set(streamId, feedType);
-          console.log(`[WebRTC Signal Meta] In-band mapped track ${trackId} (stream: ${streamId}) -> ${feedType} from ${senderPeerId}`);
+      if (Array.isArray(data.trackMeta)) {
+        data.trackMeta.forEach(({ trackId, streamId, feedType }) => {
+          if (trackId) trackMetaRef.current.set(trackId, { feed: feedType, peer: key });
+          if (streamId) streamMetaRef.current.set(streamId, { feed: feedType, peer: key });
         });
       }
 
-      let pc = peerConnections.current.get(senderPeerId);
+      let ctx = peersRef.current.get(key);
+      const signal = data.signal;
+      if (!signal) return;
 
-      if (!pc) {
-        pc = createPeerConnection(senderPeerId, false);
+      if ('sdp' in signal && signal.type === 'offer') {
+        // The remote rebuilt its RTCPeerConnection (new DTLS fingerprint): replace ours
+        const oldFp = extractDtlsFingerprint(ctx?.pc.remoteDescription?.sdp);
+        const newFp = extractDtlsFingerprint(signal.sdp);
+        if (ctx && oldFp && newFp && oldFp !== newFp) {
+          console.log(`[WebRTC] Peer ${key} rebuilt its connection; replacing ours`);
+          purgePeer(key);
+          ctx = undefined;
+        }
       }
+      if (!ctx) {
+        ctx = createPeer(
+          known ?? { id: data.senderId ?? key, socketId: key, role, streamEpoch: 0 },
+          false
+        );
+      } else if (data.senderRole && ctx.role !== data.senderRole) {
+        ctx.role = data.senderRole;
+      }
+      const c = ctx;
+      const pc = c.pc;
 
       try {
-        if ('sdp' in signal) {
-          const desc = new RTCSessionDescription(signal as RTCSessionDescriptionInit);
-
+        if ('sdp' in signal && signal.sdp) {
+          const desc = new RTCSessionDescription({ type: signal.type as RTCSdpType, sdp: signal.sdp });
           if (desc.type === 'offer') {
-            const isMakingOffer = Boolean(makingOfferRef.current.get(senderPeerId));
-            const offerCollision = isMakingOffer || pc.signalingState !== 'stable';
-            const polite = isPolite(senderPeerId);
-
-            if (offerCollision) {
-              if (!polite) {
-                console.warn(`[WebRTC] Ignoring colliding offer from ${senderPeerId} (impolite host)`);
-                return;
-              }
-              console.log(`[WebRTC] Rolling back local offer for ${senderPeerId} (polite mentor)`);
+            const collision = c.makingOffer || pc.signalingState !== 'stable';
+            const polite = isPolite(key, c.role);
+            c.ignoreOffer = collision && !polite;
+            if (c.ignoreOffer) {
+              console.warn(`[WebRTC] Ignoring colliding offer from ${key} (impolite)`);
+              return;
+            }
+            if (collision) {
               try {
                 await pc.setLocalDescription({ type: 'rollback' });
               } catch (rbErr) {
                 console.warn('[WebRTC] Rollback error:', rbErr);
               }
             }
-
             await pc.setRemoteDescription(desc);
-
-            // Drain queued ICE candidates
-            const queued = iceCandidatesQueue.current.get(senderPeerId) || [];
-            for (const cand of queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(console.warn);
-            }
-            iceCandidatesQueue.current.delete(senderPeerId);
-
-            // Make sure our local tracks are attached before answering (never for mobile)
-            const isPeerMobile = senderRole === 'mobile-cam' || peerRolesRef.current.get(senderPeerId) === 'mobile-cam' || senderPeerId.startsWith('mobile');
-            if (!isPeerMobile) syncLocalTracksToPc(senderPeerId, pc);
+            await drainIceQueue(c);
+            syncLocalTracks(c);
             applyCodecPreferences(pc);
-
             const rawAnswer = await pc.createAnswer();
-            const answer = new RTCSessionDescription({
-              type: rawAnswer.type,
-              sdp: mungSdpForCodecsAndAudio(rawAnswer.sdp || ''),
-            });
-            await pc.setLocalDescription(answer);
-            const myTrackMeta = isPeerMobile ? [] : getLocalTrackMeta();
-            socket.emit('signal', {
-              targetPeerId: senderPeerId,
-              signal: answer,
-              senderRole: role,
-              trackMeta: myTrackMeta,
-            });
-            console.log(`[WebRTC] Answered offer from ${senderPeerId} with ${myTrackMeta.length} track metadata`);
-          } else if (desc.type === 'answer') {
-            if (pc.signalingState === 'have-local-offer') {
-              await pc.setRemoteDescription(desc);
-
-              // Drain queued ICE candidates
-              const queued = iceCandidatesQueue.current.get(senderPeerId) || [];
-              for (const cand of queued) {
-                await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(console.warn);
-              }
-              iceCandidatesQueue.current.delete(senderPeerId);
-              console.log(`[WebRTC] Remote answer accepted from ${senderPeerId}`);
-
-              // Direct Mobile Stream Extraction:
-              // For transceivers added with addTransceiver('video', { direction: 'recvonly' }),
-              // ontrack does not fire in Chrome/Edge upon setRemoteDescription(answer).
-              // We directly extract the negotiated video receiver track!
-              const targetRole = peerRolesRef.current.get(senderPeerId) || senderRole;
-              if (targetRole === 'mobile-cam' || senderPeerId.startsWith('mobile')) {
-                const transceivers = pc.getTransceivers();
-                const videoTc = transceivers.find((t) => t.receiver.track?.kind === 'video');
-                const mobileTrack = videoTc?.receiver?.track;
-                if (mobileTrack) {
-                  const feedKey = `${senderPeerId}-mobile`;
-                  const finalStream = new MediaStream([mobileTrack]);
-                  setRemoteFeeds((prev) => {
-                    const next = new Map(prev);
-                    next.set(feedKey, { stream: finalStream, feedType: 'mobile', peerId: senderPeerId });
-                    return next;
+            await pc.setLocalDescription({ type: rawAnswer.type, sdp: mungeSdpForCodecsAndAudio(rawAnswer.sdp || '') });
+            const myMeta = c.isMobile ? [] : getLocalTrackMeta();
+            emit('signal', { targetPeerId: key, signal: pc.localDescription, ...(myMeta.length ? { trackMeta: myMeta } : {}) });
+          } else if (desc.type === 'answer' && pc.signalingState === 'have-local-offer') {
+            await pc.setRemoteDescription(desc);
+            await drainIceQueue(c);
+            // recvonly transceivers do not always fire ontrack for the remote answer: extract the mobile video receiver directly
+            if (c.isMobile) {
+              const rx = pc.getTransceivers().find((t) => t.receiver.track?.kind === 'video')?.receiver.track;
+              if (rx) {
+                const fk = `${key}-mobile`;
+                if (remoteFeedsRef.current.get(fk)?.stream.getVideoTracks()[0] !== rx) {
+                  const stream = new MediaStream([rx]);
+                  setFeeds((m) => {
+                    m.set(fk, { stream, feedType: 'mobile', peerId: key, participantId: c.participantId, streamEpoch: c.epoch });
+                    return true;
                   });
-                  console.log(`[WebRTC] Directly extracted mobile camera track for ${feedKey} (state: ${mobileTrack.readyState})`);
-                  mobileTrack.onended = () => {
-                    setRemoteFeeds((prev) => {
-                      const next = new Map(prev);
-                      next.delete(feedKey);
-                      return next;
-                    });
-                  };
+                  rx.onended = () => setFeeds((m) => (m.get(fk)?.stream === stream ? m.delete(fk) : false));
                 }
               }
             }
           }
-        } else if ('candidate' in signal && signal.candidate) {
+        } else if ('candidate' in signal && signal.candidate !== undefined) {
           if (pc.remoteDescription && pc.remoteDescription.type) {
             try {
-              await pc.addIceCandidate(new RTCIceCandidate(signal as RTCIceCandidateInit));
+              await pc.addIceCandidate(new RTCIceCandidate(signal));
             } catch (iceErr) {
-              console.warn('[WebRTC] ICE candidate error:', iceErr);
+              if (!c.ignoreOffer) console.warn('[WebRTC] ICE candidate error:', iceErr);
             }
           } else {
-            const queue = iceCandidatesQueue.current.get(senderPeerId) || [];
-            queue.push(signal as RTCIceCandidateInit);
-            iceCandidatesQueue.current.set(senderPeerId, queue);
+            c.iceQueue.push(signal);
           }
         }
       } catch (err) {
         console.error('[WebRTC] Signal handling error:', err);
       }
-    });
+    },
+    [applyCodecPreferences, createPeer, emit, getLocalTrackMeta, isPolite, purgePeer, resolvePeerKey, setFeeds, syncLocalTracks]
+  );
 
-    return () => {
-      socket.off('signal');
-    };
-  }, [socket, createPeerConnection, isPolite, syncLocalTracksToPc, getLocalTrackMeta]);
-
-  // Connect to newly joined peers
-  useEffect(() => {
-    if (!socket || !isConnected) return;
-
-    participants.forEach(async (peer) => {
-      // Record peer role immediately before creating connection!
-      peerRolesRef.current.set(peer.socketId, peer.role);
-
-      if (!peerConnections.current.has(peer.socketId)) {
-        // Designate initial offer initiator: junior clinic is primary host; senior doctor answers
-        const isMobile = peer.role === 'mobile-cam' || peer.socketId.startsWith('mobile');
-        const shouldInitiate = role === 'junior-dentist' || isMobile || ((socket.id || '') < peer.socketId);
-        const pc = createPeerConnection(peer.socketId, shouldInitiate);
-
-        if (shouldInitiate) {
-          try {
-            makingOfferRef.current.set(peer.socketId, true);
-            if (!isMobile) syncLocalTracksToPc(peer.socketId, pc);
-            applyCodecPreferences(pc);
-            const rawOffer = await pc.createOffer();
-            const offer = new RTCSessionDescription({
-              type: rawOffer.type,
-              sdp: mungSdpForCodecsAndAudio(rawOffer.sdp || ''),
-            });
-            await pc.setLocalDescription(offer);
-            const myTrackMeta = isMobile ? [] : getLocalTrackMeta();
-            socket.emit('signal', {
-              targetPeerId: peer.socketId,
-              signal: offer,
-              senderRole: role,
-              trackMeta: myTrackMeta,
-            });
-            console.log(`[WebRTC] Sent initial offer with ${myTrackMeta.length} track metadata to peer ${peer.socketId} (${peer.role})`);
-          } catch (offerErr) {
-            console.error('[WebRTC] Error creating/setting initial offer:', offerErr);
-          } finally {
-            makingOfferRef.current.set(peer.socketId, false);
-          }
-        }
-      }
-    });
-  }, [participants, socket, isConnected, role, createPeerConnection, syncLocalTracksToPc, getLocalTrackMeta]);
-
-  // Audio mute/unmute
-  const toggleAudio = useCallback(() => {
-    if (audioStream) {
-      const audioTrack = audioStream.getAudioTracks()[0];
-      if (audioTrack) {
-        audioTrack.enabled = !audioTrack.enabled;
-        setIsAudioMuted(!audioTrack.enabled);
+  async function drainIceQueue(ctx: PeerCtx) {
+    const queued = ctx.iceQueue.splice(0);
+    for (const cand of queued) {
+      try {
+        await ctx.pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch (e) {
+        console.warn('[WebRTC] queued candidate rejected:', e);
       }
     }
-  }, [audioStream]);
+  }
 
-  // Trigger high-res snapshot (Senior Doctor requesting from Junior PC or local fallback)
-  const triggerSnapshot = useCallback(
-    (feedType: VideoFeedType = 'intraoral') => {
-      if (!socket) return;
-
-      if (role === 'senior-doctor') {
-        // Dispatch hardware request to Junior PC to extract from pristine local buffer
-        socket.emit('request-hardware-snapshot', { feedType });
-      } else {
-        // Junior clinic taking snapshot locally
-        const targetStream = feedType === 'webcam' ? webcamStream : intraoralStream;
-        if (!targetStream) return;
-        const videoTrack = targetStream.getVideoTracks()[0];
-        if (!videoTrack) return;
-
-        // Native hardware resolution capture (Item 4)
-        const settings = videoTrack.getSettings();
-        const targetWidth = settings.width || 1920;
-        const targetHeight = settings.height || 1080;
-
-        const offscreenVideo = document.createElement('video');
-        offscreenVideo.muted = true;
-        offscreenVideo.playsInline = true;
-        offscreenVideo.srcObject = new MediaStream([videoTrack]);
-        offscreenVideo.play().then(() => {
-          const canvas = document.createElement('canvas');
-          const nativeW = offscreenVideo.videoWidth || targetWidth;
-          const nativeH = offscreenVideo.videoHeight || targetHeight;
-          canvas.width = nativeW;
-          canvas.height = nativeH;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(offscreenVideo, 0, 0, nativeW, nativeH);
-            const rawDataUrl = canvas.toDataURL('image/jpeg', 0.98);
-            const payload: FreezeFramePayload = {
-              id: `snap-${Date.now()}`,
-              feedType,
-              dataUrl: rawDataUrl,
-              originalWidth: nativeW,
-              originalHeight: nativeH,
-              capturedBy: {
-                id: socket.id || 'clinic-pc',
-                name: participantName,
-                role,
-              },
-              timestamp: Date.now(),
-            };
-            // Dual transmission: WebRTC DataChannel (Specification 4) + Socket.io fallback
-          sendSnapshotOverDataChannel(payload);
-          socket.emit('snapshot-captured', payload);
-          }
-        });
-      }
-    },
-    [socket, role, participantName, webcamStream, intraoralStream]
-  );
-
-  // Send stroke to peers (DataChannel + Socket.io fallback)
-  const broadcastStroke = useCallback(
-    (stroke: TelestrationStroke) => {
-      if (socket) socket.emit('telestration-stroke', stroke);
-      dataChannels.current.forEach((dc) => {
-        if (dc.readyState === 'open') {
-          dc.send(JSON.stringify({ type: 'stroke', stroke }));
-        }
-      });
-    },
-    [socket]
-  );
-
-  const broadcastClear = useCallback(() => {
-    if (socket) socket.emit('telestration-clear', {});
-    dataChannels.current.forEach((dc) => {
-      if (dc.readyState === 'open') {
-        dc.send(JSON.stringify({ type: 'clear' }));
+  // ---- ICE servers ---------------------------------------------------------
+  const applyIceServers = useCallback((servers: RTCIceServer[], restart: boolean) => {
+    if (!Array.isArray(servers) || servers.length === 0) return;
+    rtcConfigRef.current = { ...rtcConfigRef.current, iceServers: servers };
+    if (!restart) return;
+    peersRef.current.forEach((ctx) => {
+      try {
+        ctx.pc.setConfiguration({ ...ctx.pc.getConfiguration(), iceServers: servers });
+        ctx.pc.restartIce();
+      } catch (e) {
+        console.warn('[WebRTC] setConfiguration/restartIce failed:', e);
       }
     });
-  }, [socket]);
+  }, []);
 
-  // Send chat message
-  const sendChatMessage = useCallback(
-    (text: string) => {
-      if (socket && text.trim()) {
-        socket.emit('chat-message', { text: text.trim() });
+  const scheduleIceRefresh = useCallback(
+    (ttlSeconds: number, delayOverrideMs?: number) => {
+      if (iceRefreshTimerRef.current) clearTimeout(iceRefreshTimerRef.current);
+      iceTtlRef.current = ttlSeconds;
+      const delay = delayOverrideMs ?? Math.max(60, Math.floor(ttlSeconds * 0.8)) * 1000;
+      iceRefreshTimerRef.current = setTimeout(async () => {
+        try {
+          const res = await getIceServers(roomId);
+          applyIceServers(res.iceServers, true);
+          scheduleIceRefresh(res.ttlSeconds || ttlSeconds);
+        } catch (e) {
+          console.warn('[WebRTC] ICE refresh failed, retrying in 30s:', e);
+          scheduleIceRefresh(ttlSeconds, 30_000);
+        }
+      }, delay);
+    },
+    [applyIceServers, roomId]
+  );
+
+  // ---- snapshot pipeline ---------------------------------------------------
+  const deliverSnapshot = useCallback((payload: FreezeFramePayload): boolean => {
+    if (!payload || typeof payload.id !== 'string' || typeof payload.dataUrl !== 'string' || !payload.dataUrl.startsWith('data:image/')) return false;
+    const seen = seenSnapshotsRef.current;
+    if (seen.includes(payload.id)) return false;
+    seen.push(payload.id);
+    if (seen.length > 200) seen.shift();
+    optsRef.current.onSnapshotReceived?.(payload);
+    return true;
+  }, []);
+  deliverSnapshotRef.current = deliverSnapshot;
+
+  /** DataChannel primary (ACK + checksum). Socket.IO only when the channel is not open within 1.5 s or the ACK fails. Max 10 MB over the socket. */
+  const sendSnapshot = useCallback(async (payload: FreezeFramePayload): Promise<SnapshotSendResult> => {
+    const expected = participantsRef.current.filter((p) => p.role !== 'mobile-cam');
+    if (expected.length === 0) return { id: payload.id, via: 'none' };
+    const serialized = JSON.stringify(payload);
+    const bytes = utf8ByteLength(serialized);
+
+    const results = await Promise.all(
+      expected.map(async (p) => {
+        const ctx = peersRef.current.get(p.socketId);
+        if (!ctx || bytes > SNAPSHOT_MAX_DC_BYTES) return false;
+        const dc = await waitForChannelOpen(() => {
+          const c = peersRef.current.get(p.socketId);
+          return c?.channels.snapshot?.readyState === 'open' ? c.channels.snapshot : c?.channels.telestration;
+        }, SNAPSHOT_DC_OPEN_WAIT_MS);
+        if (!dc) return false;
+        const r = await sendSnapshotOverChannel(dc, payload.id, serialized, () =>
+          ackTrackerRef.current.wait(`${p.socketId}:${payload.id}`, ackTimeoutFor(bytes))
+        );
+        if (!r.ok) console.warn(`[Snapshot] DataChannel transfer to ${p.socketId} failed: ${r.reason}`);
+        return r.ok;
+      })
+    );
+    if (results.every(Boolean)) return { id: payload.id, via: 'datachannel' };
+
+    if (bytes > SNAPSHOT_SOCKET_MAX_BYTES) {
+      const err = `Snapshot is ${(bytes / 1048576).toFixed(1)} MB; Socket.IO fallback allows at most ${SNAPSHOT_SOCKET_MAX_BYTES / 1048576} MB`;
+      optsRef.current.onSnapshotSendFailed?.(payload.id, err);
+      return { id: payload.id, via: 'failed', error: err };
+    }
+    if (!socketRef.current?.connected) {
+      optsRef.current.onSnapshotSendFailed?.(payload.id, 'offline');
+      return { id: payload.id, via: 'failed', error: 'offline' };
+    }
+    socketRef.current.emit('snapshot-captured', payload);
+    return { id: payload.id, via: 'socket' };
+  }, []);
+
+  const getTrackForFeed = useCallback((feed: VideoFeedType): MediaStreamTrack | undefined => {
+    if (feed === 'intraoral' && localRef.current.intraoral) return localRef.current.intraoral.getVideoTracks()[0];
+    if (feed === 'webcam' && localRef.current.webcam) return localRef.current.webcam.getVideoTracks()[0];
+    // mobile / senior-cam (and intraoral/webcam as seen remotely) come from remote feeds
+    const f = Array.from(remoteFeedsRef.current.values()).find((x) => x.feedType === feed);
+    return f?.stream.getVideoTracks()[0];
+  }, []);
+
+  const captureAndShare = useCallback(
+    async (requested: VideoFeedType): Promise<SnapshotSendResult | null> => {
+      const me = selfRef.current;
+      // Single-camera clinics have no USB intraoral feed: fall back to the webcam so Space / specialist requests still work.
+      let feed = requested;
+      let track = getTrackForFeed(feed);
+      if (!track && requested === 'intraoral') {
+        track = getTrackForFeed('webcam');
+        if (track) feed = 'webcam';
+      }
+      if (!me || !track) {
+        console.warn('[Snapshot] Target stream not active for', feed);
+        return null;
+      }
+      try {
+        const frame = await captureTrackFrame(track);
+        if (!frame) return null;
+        const payload: FreezeFramePayload = {
+          id: `snap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          feedType: feed,
+          dataUrl: frame.dataUrl,
+          originalWidth: frame.width,
+          originalHeight: frame.height,
+          capturedBy: { id: me.id, name: me.name, role: me.role },
+          timestamp: Date.now(),
+        };
+        deliverSnapshot(payload); // the server relays to OTHERS only: surface locally too
+        return await sendSnapshot(payload);
+      } catch (err) {
+        console.error('[Snapshot] capture failed:', err);
+        return null;
       }
     },
-    [socket]
+    [deliverSnapshot, getTrackForFeed, sendSnapshot]
   );
 
-  // Send low-bandwidth tier change
-  const broadcastTier = useCallback(
-    (tier: LowBandwidthTier) => {
-      if (socket) socket.emit('low-bandwidth-state', { tier });
+  const triggerSnapshot = useCallback(
+    (feedType: VideoFeedType = 'intraoral') => {
+      const me = selfRef.current;
+      if (!me) return;
+      if (me.role === 'senior-doctor') emit('request-hardware-snapshot', { feedType });
+      else void captureAndShare(feedType);
     },
-    [socket]
+    [captureAndShare, emit]
   );
+
+  // ---- main socket effect --------------------------------------------------
+  useEffect(() => {
+    if (!token) {
+      setJoinError({ code: 'UNAUTHORIZED', message: 'Missing room token' });
+      return;
+    }
+    setJoinError(null);
+
+    const ackTracker = ackTrackerRef.current;
+    const s = io({ transports: ['websocket', 'polling'], reconnectionAttempts: Infinity, reconnectionDelay: 1000, reconnectionDelayMax: 8000 });
+    socketRef.current = s;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const join = () => s.emit('join-room', { roomId, token });
+
+    s.on('connect', () => {
+      setIsConnected(true);
+      join(); // re-emitted on EVERY (re)connect
+    });
+    s.on('disconnect', () => {
+      setIsConnected(false);
+      needsResetRef.current = true;
+    });
+
+    s.on('join-error', (err: JoinErrorPayload) => {
+      setJoinError(err);
+      if (err.code === 'UNAUTHORIZED' || err.code === 'REVOKED' || err.code === 'INVALID') {
+        s.disconnect();
+      } else if (!retryTimer) {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (s.connected) join();
+        }, 3000);
+      }
+    });
+
+    s.on('room-state', (data: RoomStatePayload) => {
+      setJoinError(null);
+      selfRef.current = data.self;
+      setSelf(data.self);
+      setIsLiveKitAvailable(Boolean(data.isLiveKitAvailable));
+      setRecordingState(data.recording ?? null);
+      optsRef.current.onRecordingStateChanged?.(data.recording ?? null);
+      if (data.localIp) setServerConfig({ localIp: data.localIp, httpPort: data.httpPort || 3000, httpsPort: data.httpsPort || 3443 });
+      if (Array.isArray(data.iceServers) && data.iceServers.length) applyIceServers(data.iceServers, false);
+      if (data.iceTtlSeconds) scheduleIceRefresh(data.iceTtlSeconds);
+
+      const others = (data.participants || []).filter((p) => p.id !== data.self.id && p.socketId !== s.id);
+      if (needsResetRef.current) {
+        needsResetRef.current = false;
+        purgeAllPeers(); // our socket id changed: peers purge us by streamEpoch, we rebuild everything
+      } else {
+        const bySocket = new Map(others.map((p) => [p.socketId, p]));
+        Array.from(peersRef.current.keys()).forEach((sid) => {
+          const next = bySocket.get(sid);
+          const ctx = peersRef.current.get(sid)!;
+          if (!next || (next.streamEpoch ?? 0) > ctx.epoch) purgePeer(sid);
+        });
+      }
+      setParticipants(others);
+      others.forEach(ensurePeer);
+      s.emit('participant-media-state', { participantId: data.self.id, ...lastMediaStateRef.current });
+    });
+
+    s.on('room-warning', (d: { message: string }) => setConnectionWarning(d?.message ?? null));
+    s.on('pairing-revoked', () => optsRef.current.onPairingRevoked?.());
+    s.on('ice-servers-refreshed', (d: { iceServers?: RTCIceServer[]; ttlSeconds?: number; iceTtlSeconds?: number }) => {
+      if (d?.iceServers?.length) applyIceServers(d.iceServers, true);
+      const ttl = d?.ttlSeconds ?? d?.iceTtlSeconds;
+      if (ttl) scheduleIceRefresh(ttl);
+    });
+
+    s.on('peer-joined', (peer: Participant) => {
+      if (!peer || peer.id === selfRef.current?.id || peer.socketId === s.id) return;
+      const prev = participantsRef.current;
+      prev.filter((x) => x.id === peer.id && x.socketId !== peer.socketId).forEach((x) => purgePeer(x.socketId)); // older incarnation
+      const same = prev.find((x) => x.socketId === peer.socketId);
+      if (same && (peer.streamEpoch ?? 0) > (same.streamEpoch ?? 0)) purgePeer(peer.socketId);
+      setParticipants([...prev.filter((x) => x.id !== peer.id && x.socketId !== peer.socketId), peer]);
+      ensurePeer(peer);
+    });
+
+    s.on('peer-left', (d: { socketId?: string; participantId?: string; id?: string }) => {
+      const sid = d.socketId ?? participantsRef.current.find((p) => p.id === (d.participantId ?? d.id))?.socketId;
+      if (!sid) return;
+      purgePeer(sid);
+      setParticipants(participantsRef.current.filter((p) => p.socketId !== sid));
+      setRemoteMediaStates((prev) => {
+        const gone = participantsRef.current.find((p) => p.socketId === sid);
+        if (!gone || !(gone.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[gone.id];
+        return next;
+      });
+    });
+
+    // signals are processed strictly in order per peer
+    s.on('signal', (data) => {
+      const key = resolvePeerKey(data?.senderPeerId ?? '');
+      const prev = signalQueuesRef.current.get(key) ?? Promise.resolve();
+      signalQueuesRef.current.set(
+        key,
+        prev.then(() => handleSignal(data)).catch((e) => console.warn('[WebRTC] signal queue error:', e))
+      );
+    });
+
+    s.on('track-metadata', ({ senderPeerId, tracks }: { senderPeerId: string; tracks: Array<{ trackId: string; streamId?: string; feedType: VideoFeedType }> }) => {
+      if (!Array.isArray(tracks)) return;
+      const key = resolvePeerKey(senderPeerId);
+      tracks.forEach(({ trackId, streamId, feedType }) => {
+        if (trackId) trackMetaRef.current.set(trackId, { feed: feedType, peer: key });
+        if (streamId) streamMetaRef.current.set(streamId, { feed: feedType, peer: key });
+        setFeeds((m) => {
+          let changed = false;
+          Array.from(m.entries()).forEach(([k, v]) => {
+            if (v.peerId !== key || v.feedType === feedType || v.feedType === 'mobile') return;
+            const hit = (trackId && v.stream.getVideoTracks().some((t) => t.id === trackId)) || (streamId && v.stream.id === streamId);
+            if (hit) {
+              m.delete(k);
+              m.set(`${key}-${feedType}`, { ...v, feedType });
+              changed = true;
+            }
+          });
+          return changed;
+        });
+      });
+    });
+
+    s.on('telestration-stroke', (d: TelestrationStroke) => optsRef.current.onStrokeReceived?.(d));
+    s.on('telestration-clear', () => optsRef.current.onClearStrokes?.());
+    s.on('snapshot-captured', (payload: FreezeFramePayload) => deliverSnapshotRef.current(payload));
+    s.on('chat-message', (msg: ChatMessage) => optsRef.current.onChatMessageReceived?.(msg));
+    s.on('low-bandwidth-state', (d: { tier: LowBandwidthTier; senderId?: string; senderPeerId?: string }) => {
+      if (!d?.tier) return;
+      const from = d.senderPeerId ?? d.senderId;
+      remoteTiersRef.current.set(from ? resolvePeerKey(from) : '*', d.tier);
+      let worst: LowBandwidthTier = 'optimal';
+      remoteTiersRef.current.forEach((t) => (worst = worseTier(worst, t)));
+      setRemoteTier(worst);
+      optsRef.current.onTierChanged?.(d.tier);
+    });
+    s.on('mobile-visibility-change', (d: { isBackgrounded: boolean }) => setIsMobileBackgrounded(Boolean(d?.isBackgrounded)));
+    s.on('mobile-device-status', (d: MobileDeviceStatusPayload) => setMobileDeviceStatus(d));
+    s.on('recording-state-changed', (d: RecordingStatePayload | null) => {
+      setRecordingState(d ?? null);
+      optsRef.current.onRecordingStateChanged?.(d ?? null);
+    });
+    s.on('participant-media-state', (d: ParticipantMediaStatePayload) => {
+      if (!d?.participantId || d.participantId === selfRef.current?.id) return;
+      setRemoteMediaStates((prev) => ({ ...prev, [d.participantId]: d }));
+    });
+    s.on('request-hardware-snapshot', (d: { feedType: VideoFeedType }) => {
+      if (selfRef.current?.role !== 'junior-dentist' || !d?.feedType) return;
+      void captureAndShare(d.feedType);
+    });
+
+    setSocket(s);
+
+    return () => {
+      if (retryTimer) clearTimeout(retryTimer);
+      if (iceRefreshTimerRef.current) clearTimeout(iceRefreshTimerRef.current);
+      ackTracker.cancelAll('unmount');
+      s.removeAllListeners();
+      s.disconnect();
+      purgeAllPeers();
+      socketRef.current = null;
+      selfRef.current = null;
+      needsResetRef.current = false;
+      setSocket(null);
+      setSelf(null);
+      setIsConnected(false);
+      setParticipants([]);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomId, token]);
+
+  // ---- local streams -> peers ----------------------------------------------
+  useEffect(() => {
+    localRef.current = { webcam: webcamStream, intraoral: intraoralStream, audio: audioStream, screen: screenStream };
+    peersRef.current.forEach((ctx) => syncLocalTracks(ctx));
+  }, [webcamStream, intraoralStream, audioStream, screenStream, disableP2PMedia, syncLocalTracks]);
+
+  // ---- media state ---------------------------------------------------------
+  const publishMediaState = useCallback((state: { audioMuted: boolean; videoEnabled: boolean }) => {
+    lastMediaStateRef.current = state;
+    const me = selfRef.current;
+    if (me) socketRef.current?.emit('participant-media-state', { participantId: me.id, ...state });
+  }, []);
+
+  const toggleAudio = useCallback(() => {
+    const track = localRef.current.audio?.getAudioTracks()[0];
+    if (!track) return;
+    track.enabled = !track.enabled;
+    setIsAudioMuted(!track.enabled);
+    publishMediaState({ audioMuted: !track.enabled, videoEnabled: lastMediaStateRef.current.videoEnabled });
+  }, [publishMediaState]);
+
+  const toggleVideo = useCallback(() => {
+    const track = localRef.current.webcam?.getVideoTracks()[0];
+    if (!track) return;
+    track.enabled = !track.enabled;
+    setIsVideoEnabled(track.enabled);
+    publishMediaState({ audioMuted: lastMediaStateRef.current.audioMuted, videoEnabled: track.enabled });
+  }, [publishMediaState]);
+
+  // ---- speaking detector ---------------------------------------------------
+  const remoteMediaStatesRef = useRef(remoteMediaStates);
+  remoteMediaStatesRef.current = remoteMediaStates;
+  const isAudioMutedRef = useRef(isAudioMuted);
+  isAudioMutedRef.current = isAudioMuted;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const AC: typeof AudioContext | undefined = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AC) return;
+    const entries = new Map<string, MediaStream>(remoteAudioStreams);
+    if (self && audioStream) entries.set(self.id, audioStream);
+    if (entries.size === 0) {
+      setSpeakingPeers((p) => (p.size ? new Set() : p));
+      return;
+    }
+    let ctx: AudioContext;
+    try {
+      ctx = new AC();
+    } catch {
+      return;
+    }
+    ctx.resume?.().catch(() => undefined);
+    const nodes = new Map<string, { source: MediaStreamAudioSourceNode; analyser: AnalyserNode; buf: Float32Array; lastSpoke: number }>();
+    entries.forEach((stream, id) => {
+      if (stream.getAudioTracks().length === 0) return;
+      try {
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        source.connect(analyser); // not connected to destination: analysis only
+        nodes.set(id, { source, analyser, buf: new Float32Array(analyser.fftSize), lastSpoke: 0 });
+      } catch (e) {
+        console.warn('[Speaking] analyser setup failed:', e);
+      }
+    });
+    let last = '';
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const active: string[] = [];
+      nodes.forEach((n, id) => {
+        n.analyser.getFloatTimeDomainData(n.buf);
+        let sum = 0;
+        for (let i = 0; i < n.buf.length; i++) sum += n.buf[i] * n.buf[i];
+        const rms = Math.sqrt(sum / n.buf.length);
+        if (rms > SPEAKING_RMS_THRESHOLD) n.lastSpoke = now;
+        const muted = id === selfRef.current?.id ? isAudioMutedRef.current : remoteMediaStatesRef.current[id]?.audioMuted;
+        if (!muted && now - n.lastSpoke < SPEAKING_HOLD_MS) active.push(id);
+      });
+      const sig = active.sort().join('|');
+      if (sig !== last) {
+        last = sig;
+        setSpeakingPeers(new Set(active));
+      }
+    }, 200);
+    return () => {
+      clearInterval(timer);
+      nodes.forEach((n) => {
+        try {
+          n.source.disconnect();
+        } catch {
+          /* noop */
+        }
+      });
+      ctx.close().catch(() => undefined);
+    };
+  }, [remoteAudioStreams, audioStream, self]);
+
+  // ---- misc emitters -------------------------------------------------------
+  const broadcastStroke = useCallback((stroke: TelestrationStroke) => {
+    emit('telestration-stroke', stroke);
+    const msg = JSON.stringify({ type: 'stroke', stroke });
+    peersRef.current.forEach((ctx) => {
+      const dc = ctx.channels.telestration;
+      if (dc?.readyState === 'open') dc.send(msg);
+    });
+  }, [emit]);
+
+  const broadcastClear = useCallback(() => {
+    emit('telestration-clear', {});
+    peersRef.current.forEach((ctx) => {
+      const dc = ctx.channels.telestration;
+      if (dc?.readyState === 'open') dc.send(JSON.stringify({ type: 'clear' }));
+    });
+  }, [emit]);
+
+  const sendChatMessage = useCallback((text: string) => {
+    if (text.trim()) emit('chat-message', { text: text.trim() });
+  }, [emit]);
+
+  const broadcastTier = useCallback((tier: LowBandwidthTier) => emit('low-bandwidth-state', { tier }), [emit]);
+
+  /** Announces OUR recording state to the room. `recordingState` only ever reflects what the server reports (others' recordings). */
+  const emitRecordingState = useCallback((payload: RecordingStatePayload) => {
+    emit('recording-state-changed', payload);
+  }, [emit]);
+
+  const emitMobileDeviceStatus = useCallback((payload: MobileDeviceStatusPayload) => emit('mobile-device-status', payload), [emit]);
+
+  const getPeerConnections = useCallback((): PeerStatsSource[] => {
+    return Array.from(peersRef.current.values())
+      .filter((c) => !c.closed)
+      .map((c) => ({ peerId: c.socketId, participantId: c.participantId, role: c.role, pc: c.pc }));
+  }, []);
+
+  const getSocket = useCallback(() => socketRef.current, []);
+
+  // ---- derived -------------------------------------------------------------
+  const infos = useMemo(() => Object.values(peerConnectionStates), [peerConnectionStates]);
+  const iceConnectionState = useMemo(() => aggregateIce(infos), [infos]);
+  const seniorLinkState = useMemo(() => pickLink(infos, 'senior-doctor'), [infos]);
+  const mobileLinkState = useMemo(() => pickLink(infos, 'mobile-cam'), [infos]);
+
+  const feedOf = useCallback((t: RemoteFeed['feedType']) => {
+    for (const f of Array.from(remoteFeeds.values())) if (f.feedType === t) return f.stream;
+    return null;
+  }, [remoteFeeds]);
+  const remoteIntraoral = useMemo(() => feedOf('intraoral'), [feedOf]);
+  const remoteWebcam = useMemo(() => feedOf('webcam'), [feedOf]);
+  const remoteSenior = useMemo(() => feedOf('senior-cam'), [feedOf]);
+  const remoteMobile = useMemo(() => feedOf('mobile'), [feedOf]);
+  const remoteScreen = useMemo(() => feedOf('screen'), [feedOf]);
 
   return {
     socket,
+    getSocket,
     isConnected,
+    self,
+    role: self?.role ?? null,
+    joinError,
+    isLiveKitAvailable,
     participants,
     remoteFeeds,
+    remoteIntraoral,
+    remoteWebcam,
+    remoteSenior,
+    remoteMobile,
+    remoteAudioStreams,
     webcamStream,
     setWebcamStream,
     intraoralStream,
     setIntraoralStream,
     audioStream,
     setAudioStream,
+    screenStream,
+    setScreenStream,
+    remoteScreen,
     isAudioMuted,
     toggleAudio,
+    isVideoEnabled,
+    toggleVideo,
+    publishMediaState,
+    remoteMediaStates,
+    speakingPeers,
     triggerSnapshot,
+    shareSnapshot: sendSnapshot,
     broadcastStroke,
     broadcastClear,
     sendChatMessage,
     broadcastTier,
+    remoteTier,
+    applySenderTier,
+    getPeerConnections,
+    peerConnectionStates,
+    seniorLinkState,
+    mobileLinkState,
+    iceConnectionState,
+    forceReconnect,
+    recordingState,
+    emitRecordingState,
+    mobileDeviceStatus,
+    emitMobileDeviceStatus,
     connectionWarning,
     serverConfig,
     isMobileBackgrounded,
-    iceConnectionState,
   };
 }
+
+export type UseWebRTCReturn = ReturnType<typeof useWebRTC>;

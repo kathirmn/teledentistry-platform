@@ -1,0 +1,15 @@
+{
+  "name": "Teledentistry Clinical Mentorship Platform",
+  "short_name": "Teledentistry",
+  "description": "Real-time remote clinical teledentistry mentorship",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#020617",
+  "theme_color": "#020617",
+  "icons": [
+    { "src": "/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icons/icon-maskable.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

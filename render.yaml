@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: teledentistry
+    runtime: docker
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_URL
+        sync: false
+      - key: ROOM_TOKEN_SECRET
+        generateValue: true
+      - key: REDIS_URL
+        fromService: { type: redis, name: teledentistry-redis, property: connectionString }
+      - key: DATABASE_URL
+        fromDatabase: { name: teledentistry-db, property: connectionString }
+      - key: XIRSYS_IDENT
+        sync: false
+      - key: XIRSYS_SECRET
+        sync: false
+      - key: XIRSYS_CHANNEL
+        sync: false
+  - type: redis
+    name: teledentistry-redis
+    ipAllowList: []
+    plan: starter
+databases:
+  - name: teledentistry-db
+    plan: basic-256mb
