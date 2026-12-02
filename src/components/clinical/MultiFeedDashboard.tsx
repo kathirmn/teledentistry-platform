@@ -11,7 +11,7 @@ import { VideoViewport, FeedPauseReason, ViewportFeedType } from './VideoViewpor
 import { WorkspaceDock } from './WorkspaceDock';
 import type { DockTab } from '@/components/communication/SessionHeader';
 import { useFootPedalHotkey } from '@/hooks/useFootPedalHotkey';
-import { Plus, Smartphone, Video } from 'lucide-react';
+import { Plus, Smartphone, UserPlus, Video } from 'lucide-react';
 
 interface FeedSlot {
   id: string;
@@ -55,6 +55,7 @@ export interface MultiFeedDashboardProps {
   onToggleLaser?: () => void;
   onOpenDeviceModal?: () => void;
   onOpenMobileModal?: () => void;
+  onCopyInvite?: () => void | Promise<void>;
   dockOpen: boolean;
   dockTab: DockTab;
   onSelectDockTab: (tab: DockTab) => void;
@@ -105,6 +106,7 @@ function MultiFeedDashboardImpl({
   onToggleLaser,
   onOpenDeviceModal,
   onOpenMobileModal,
+  onCopyInvite,
   dockOpen,
   dockTab,
   onSelectDockTab,
@@ -141,7 +143,7 @@ function MultiFeedDashboardImpl({
     { id: 'intraoral', type: 'intraoral', label: 'USB Intraoral Camera', stream: intraoralStream, pausedReason: reasonFor('intraoral', false) },
     { id: 'webcam', type: 'webcam', label: 'Clinician / Face Webcam', stream: webcamStream, pausedReason: reasonFor('webcam', true) },
     { id: 'mobile', type: 'mobile', label: 'Mobile Companion', stream: mobileStream, pausedReason: reasonFor('mobile', true, true) },
-    { id: 'senior-cam', type: 'senior-cam', label: 'Senior Specialist', stream: seniorStream, pausedReason: reasonFor('senior-cam', false) },
+    { id: 'senior-cam', type: 'senior-cam', label: 'Senior Specialist', stream: seniorStream, pausedReason: isLiveStream(seniorStream) ? reasonFor('senior-cam', false) : null },
   ];
   if (hasScreen) {
     feeds.push({ id: 'screen', type: 'screen', label: screenLabel, stream: screenStream, pausedReason: null });
@@ -266,6 +268,26 @@ function MultiFeedDashboardImpl({
                 </button>
               ) : (
                 <span className="text-xs text-fg-subtle">Not paired</span>
+              )}
+            </div>
+          );
+        }
+        if (!active && feed.type === 'senior-cam') {
+          return (
+            <div key="chip-senior" data-feed="senior-cam" className="rounded-xl border border-dashed border-line bg-elevated/60 p-3 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-warning motion-safe:animate-pulse shrink-0" aria-hidden />
+                <span className="text-xs font-medium text-fg-muted truncate">Waiting for specialist</span>
+              </div>
+              {currentUserRole === 'junior-dentist' && onCopyInvite && (
+                <button
+                  type="button"
+                  onClick={() => void onCopyInvite()}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface hover:bg-sunken border border-line text-xs font-semibold text-fg transition cursor-pointer"
+                >
+                  <UserPlus className="w-3.5 h-3.5 text-accent" aria-hidden />
+                  <span>Copy Invite</span>
+                </button>
               )}
             </div>
           );

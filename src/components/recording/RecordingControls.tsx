@@ -138,18 +138,19 @@ export function RecordingControls({
               <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="w-4 h-4 accent-[rgb(var(--accent))]" />
               Don&apos;t ask again for this session
             </label>
-            <div className="flex gap-2">
-              <button
-                onClick={confirmConsent}
-                className="flex-1 px-4 py-2.5 text-sm font-medium bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded-lg transition active:scale-[0.97] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-              >
-                Confirm patient consent &amp; start local recording
-              </button>
+            <div className="flex justify-end gap-2">
               <button
                 onClick={() => setShowConsent(false)}
                 className="px-4 py-2.5 text-sm text-fg bg-elevated hover:bg-sunken border border-line rounded-lg transition active:scale-[0.97] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
               >
                 Cancel
+              </button>
+              <button
+                onClick={confirmConsent}
+                aria-label="Confirm patient consent and start recording"
+                className="px-4 py-2.5 text-sm font-medium bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded-lg transition active:scale-[0.97] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                Confirm &amp; start recording
               </button>
             </div>
           </div>

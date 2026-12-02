@@ -2,6 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { usePathname } from 'next/navigation';
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
 
 export type ToastVariant = 'info' | 'success' | 'warning' | 'error';
@@ -47,6 +48,8 @@ const STYLE: Record<ToastVariant, { box: string; icon: React.ReactNode }> = {
 let seq = 0;
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const isRoom = Boolean(pathname?.startsWith('/room/'));
   const [items, setItems] = useState<ToastItem[]>([]);
   const [mounted, setMounted] = useState(false);
   const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -100,14 +103,18 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     dismissAll,
   }), [toast, dismiss, dismissAll]);
 
-  // Top-center non-blocking pill stack: positioned at top-[64px] below the 52px header + 12px gap
+  // Room toasts sit bottom-left above the ControlDock; Lobby toasts sit top-center below the 56px navbar
   const viewport = (
     <div
-      className="fixed z-[200] top-[64px] left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-md flex flex-col items-center gap-2 pointer-events-none"
+      className={
+        isRoom
+          ? 'fixed z-[200] bottom-[88px] left-5 w-[calc(100vw-2.5rem)] max-w-sm flex flex-col items-start gap-2 pointer-events-none'
+          : 'fixed z-[200] top-[64px] left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-md flex flex-col items-center gap-2 pointer-events-none'
+      }
       role="region"
       aria-label="Notifications"
     >
-      <div aria-live="polite" aria-relevant="additions text" className="w-full flex flex-col items-center gap-2">
+      <div aria-live="polite" aria-relevant="additions text" className={`w-full flex flex-col gap-2 ${isRoom ? 'items-start' : 'items-center'}`}>
         {items.map((t) => (
           <div
             key={t.id}

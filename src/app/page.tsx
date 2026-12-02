@@ -221,48 +221,52 @@ export default function LobbyPage() {
               {/* Right Column (~42%): Unboxed Editorial Setup */}
               <div className="lg:col-span-5 space-y-5">
                 {/* Segmented Pill Toggle */}
-                <div
-                  role="radiogroup"
-                  aria-label="Your clinical role"
-                  className="inline-flex p-1 rounded-full bg-elevated border border-line"
-                >
-                  {(
-                    [
-                      { id: 'junior-dentist', label: 'Junior Clinician' },
-                      { id: 'senior-doctor', label: 'Senior Specialist' },
-                    ] as const
-                  ).map((item) => {
-                    const selected = role === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        disabled={busy || !!created}
-                        onClick={() => {
-                          setRole(item.id);
-                          setFormError(null);
-                        }}
-                        className={`px-4 py-1.5 rounded-full text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer disabled:opacity-60 ${
-                          selected
-                            ? 'bg-surface text-fg shadow-sm border border-line-strong'
-                            : 'text-fg-muted hover:text-fg'
-                        }`}
-                      >
-                        {item.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                {!created && (
+                  <div
+                    role="radiogroup"
+                    aria-label="Your clinical role"
+                    className="inline-flex p-1 rounded-full bg-elevated border border-line"
+                  >
+                    {(
+                      [
+                        { id: 'junior-dentist', label: 'Junior Clinician' },
+                        { id: 'senior-doctor', label: 'Senior Specialist' },
+                      ] as const
+                    ).map((item) => {
+                      const selected = role === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          disabled={busy}
+                          onClick={() => {
+                            setRole(item.id);
+                            setFormError(null);
+                          }}
+                          className={`px-4 py-1.5 rounded-full text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer disabled:opacity-60 ${
+                            selected
+                              ? 'bg-surface text-fg shadow-sm border border-line-strong'
+                              : 'text-fg-muted hover:text-fg'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Editorial Display Headline & 1-Line Subtitle */}
                 <div className="space-y-1.5">
                   <h1 className="font-display text-[32px] sm:text-[36px] leading-[1.12] font-semibold tracking-[-0.025em] text-fg">
-                    {isJunior ? 'Start a live consultation' : 'Join a consultation'}
+                    {created ? 'Your room is ready' : isJunior ? 'Start a live consultation' : 'Join a consultation'}
                   </h1>
                   <p className="text-sm text-fg-muted">
-                    {isJunior
+                    {created
+                      ? 'Share the invite link with your specialist, then enter the consultation room.'
+                      : isJunior
                       ? 'Stream your intraoral camera and webcam directly to a specialist.'
                       : 'Connect to the clinic room with live telestration and freeze studio.'}
                   </p>
@@ -320,10 +324,22 @@ export default function LobbyPage() {
                         required
                         maxLength={80}
                         value={userName}
-                        onChange={(e) => setUserName(e.target.value)}
+                        aria-invalid={formError === 'Please enter your name.'}
+                        aria-describedby={formError === 'Please enter your name.' ? 'name-error' : undefined}
+                        onChange={(e) => {
+                          setUserName(e.target.value);
+                          if (formError === 'Please enter your name.') setFormError(null);
+                        }}
                         placeholder={isJunior ? 'e.g. Dr. Sarah Jenkins (Rural Clinic)' : 'e.g. Dr. Alan Rao (Specialist)'}
-                        className={INPUT_CLS}
+                        className={`${INPUT_CLS} ${
+                          formError === 'Please enter your name.' ? 'border-danger ring-2 ring-danger/20' : ''
+                        }`}
                       />
+                      {formError === 'Please enter your name.' && (
+                        <p id="name-error" role="alert" className="text-[13px] font-medium text-danger mt-1.5">
+                          {formError}
+                        </p>
+                      )}
                     </div>
 
                     {!isJunior && (
@@ -385,7 +401,7 @@ export default function LobbyPage() {
                       </>
                     )}
 
-                    {formError && (
+                    {formError && formError !== 'Please enter your name.' && (
                       <p role="alert" className="text-xs font-medium text-danger bg-danger-soft border border-danger/40 rounded-xl px-3.5 py-2.5">
                         {formError}
                       </p>

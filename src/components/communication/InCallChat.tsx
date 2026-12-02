@@ -182,11 +182,14 @@ export function InCallChat({
             maxLength={CHAT_MAX_LENGTH}
             onChange={(e) => setInputText(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Message colleague..."
+            placeholder="Write a clinical note..."
             aria-label="Message as clinician"
             className="w-full min-h-[40px] max-h-24 bg-canvas border border-line rounded-xl px-3 py-2 text-xs text-fg placeholder:text-fg-subtle focus:outline-none focus:border-accent resize-none"
           />
-          {remaining < 200 && <p className="text-[11px] text-fg-subtle font-mono mt-0.5">{remaining} left</p>}
+          <div className="flex items-center justify-between mt-1 px-0.5">
+            <span className="text-[11px] text-fg-subtle">Enter to send</span>
+            {remaining < 200 && <span className="text-[11px] text-fg-subtle font-mono clinical-nums">{remaining} left</span>}
+          </div>
         </div>
         <button
           type="submit"

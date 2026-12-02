@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ParticipantRole } from '@/lib/webrtc-types';
 import { useSessionTimer } from '@/hooks/useSessionTimer';
 import type { LowBandwidthStats } from '@/components/clinical/LowBandwidthBanner';
@@ -8,7 +9,6 @@ import {
   Activity,
   Check,
   Copy,
-  Cpu,
   Eraser,
   FolderOpen,
   LayoutGrid,
@@ -73,7 +73,7 @@ export function SessionHeader({
   recordingSlot,
   sessionStartedAt,
   networkStats,
-  qualityLimitationReason = null,
+  qualityLimitationReason: _qualityLimitationReason = null,
   onToggleForceLowBandwidth,
   hasLiveMarkings = false,
   onClearMarkings,
@@ -88,19 +88,33 @@ export function SessionHeader({
   const [copiedRoom, setCopiedRoom] = useState(false);
   const [inviteState, setInviteState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [netOpen, setNetOpen] = useState(false);
+  const [netPos, setNetPos] = useState<{ top: number; left: number }>({ top: 60, left: 16 });
   const netRef = useRef<HTMLDivElement>(null);
+  const netBtnRef = useRef<HTMLButtonElement>(null);
+  const netPopoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!netOpen) return;
+    const updatePos = () => {
+      const rect = netBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const left = Math.max(12, Math.min(rect.right - 288, window.innerWidth - 300));
+      setNetPos({ top: rect.bottom + 8, left });
+    };
+    updatePos();
     const onDown = (e: MouseEvent) => {
-      if (netRef.current && !netRef.current.contains(e.target as Node)) setNetOpen(false);
+      const target = e.target as Node;
+      if (netRef.current?.contains(target) || netPopoverRef.current?.contains(target)) return;
+      setNetOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setNetOpen(false);
     };
+    window.addEventListener('resize', updatePos);
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
     return () => {
+      window.removeEventListener('resize', updatePos);
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
@@ -231,6 +245,7 @@ export function SessionHeader({
         {/* Compact Connection Quality Pill */}
         <div ref={netRef} className="relative">
           <button
+            ref={netBtnRef}
             type="button"
             onClick={() => setNetOpen((v) => !v)}
             aria-expanded={netOpen}
@@ -244,51 +259,52 @@ export function SessionHeader({
             )}
           </button>
 
-          {netOpen && (
-            <div className="absolute right-0 top-11 w-72 rounded-xl bg-surface border border-line p-3.5 shadow-xl z-50 space-y-3 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-fg flex items-center gap-1.5">
-                  <Activity className="w-3.5 h-3.5 text-accent" aria-hidden />
-                  {tierMeta.full}
-                </span>
-                {qualityLimitationReason && qualityLimitationReason !== 'none' && (
-                  <span className="inline-flex items-center gap-1 text-warning font-medium">
-                    <Cpu className="w-3 h-3" aria-hidden />
-                    {qualityLimitationReason}
-                  </span>
-                )}
-              </div>
-
-              <dl className="grid grid-cols-3 gap-2 bg-elevated border border-line rounded-lg p-2 font-mono clinical-nums">
-                <div>
-                  <dt className="text-[11px] text-fg-subtle">RTT</dt>
-                  <dd className="text-fg font-semibold">{num(networkStats.rttMs) ? `${Math.round(networkStats.rttMs)}ms` : '--'}</dd>
-                </div>
-                <div>
-                  <dt className="text-[11px] text-fg-subtle">Loss</dt>
-                  <dd className="text-fg font-semibold">{num(networkStats.packetLossPercent) ? `${networkStats.packetLossPercent.toFixed(1)}%` : '--'}</dd>
-                </div>
-                <div>
-                  <dt className="text-[11px] text-fg-subtle">Uplink</dt>
-                  <dd className="text-fg font-semibold">{num(networkStats.currentUplinkKbps) ? `${Math.round(networkStats.currentUplinkKbps)} kbps` : '--'}</dd>
-                </div>
-              </dl>
-
-              <button
-                type="button"
-                onClick={onToggleForceLowBandwidth}
-                aria-pressed={networkStats.forcedLowBandwidth}
-                className={`w-full min-h-[38px] flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
-                  networkStats.forcedLowBandwidth
-                    ? 'bg-accent text-accent-fg border-accent'
-                    : 'bg-elevated hover:bg-sunken text-fg border-line'
-                }`}
+          {netOpen &&
+            typeof document !== 'undefined' &&
+            createPortal(
+              <div
+                ref={netPopoverRef}
+                style={{ top: netPos.top, left: netPos.left }}
+                className="fixed w-72 rounded-xl bg-surface border border-line p-3.5 shadow-2xl z-[120] space-y-3 text-xs animate-popoverIn"
               >
-                <Sliders className="w-3.5 h-3.5" aria-hidden />
-                <span>{networkStats.forcedLowBandwidth ? 'Low-BW mode: FORCED ON' : 'Low-BW mode: AUTO'}</span>
-              </button>
-            </div>
-          )}
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-fg flex items-center gap-1.5">
+                    <Activity className="w-3.5 h-3.5 text-accent" aria-hidden />
+                    {tierMeta.full}
+                  </span>
+                </div>
+
+                <dl className="grid grid-cols-3 gap-2 bg-elevated border border-line rounded-lg p-2 font-mono clinical-nums">
+                  <div>
+                    <dt className="text-[11px] text-fg-subtle">RTT</dt>
+                    <dd className="text-fg font-semibold">{num(networkStats.rttMs) ? `${Math.round(networkStats.rttMs)}ms` : '--'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-fg-subtle">Loss</dt>
+                    <dd className="text-fg font-semibold">{num(networkStats.packetLossPercent) ? `${networkStats.packetLossPercent.toFixed(1)}%` : '--'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-fg-subtle">Uplink</dt>
+                    <dd className="text-fg font-semibold">{num(networkStats.currentUplinkKbps) ? `${Math.round(networkStats.currentUplinkKbps)} kbps` : '--'}</dd>
+                  </div>
+                </dl>
+
+                <button
+                  type="button"
+                  onClick={onToggleForceLowBandwidth}
+                  aria-pressed={networkStats.forcedLowBandwidth}
+                  className={`w-full min-h-[38px] flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                    networkStats.forcedLowBandwidth
+                      ? 'bg-accent text-accent-fg border-accent'
+                      : 'bg-elevated hover:bg-sunken text-fg border-line'
+                  }`}
+                >
+                  <Sliders className="w-3.5 h-3.5" aria-hidden />
+                  <span>{networkStats.forcedLowBandwidth ? 'Low-BW mode: FORCED ON' : 'Low-BW mode: AUTO'}</span>
+                </button>
+              </div>,
+              document.body
+            )}
         </div>
 
         {/* Workspace Dock Tabs */}

@@ -393,7 +393,20 @@ export function FreezeAnnotateStudio({
         <div className="flex items-center gap-2 min-w-0">
           <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-elevated border border-line text-xs font-semibold text-fg truncate">
             <span className="w-2 h-2 rounded-full bg-accent live-pulse shrink-0" aria-hidden />
-            <span>Freeze Studio &middot; {snapshot.feedType}</span>
+            <span>
+              Freeze Studio &middot;{' '}
+              {snapshot.feedType === 'intraoral'
+                ? 'Intraoral'
+                : snapshot.feedType === 'mobile'
+                ? 'Mobile'
+                : snapshot.feedType === 'webcam'
+                ? 'Webcam'
+                : snapshot.feedType === 'senior-cam'
+                ? 'Specialist'
+                : snapshot.feedType === 'screen'
+                ? 'Screen'
+                : 'Radiograph'}
+            </span>
           </span>
           <span className="hidden sm:inline text-xs text-fg-subtle font-mono clinical-nums">
             {snapshot.originalWidth}&times;{snapshot.originalHeight}
@@ -556,8 +569,8 @@ export function FreezeAnnotateStudio({
             </div>
           )}
 
-          {/* Floating Glassmorphic Bottom Studio Toolbar */}
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 lg:left-[calc(50%-160px)] z-30 max-w-[calc(100vw-1.5rem)] overflow-x-auto">
+          {/* Floating Glassmorphic Bottom Studio Toolbar (strictly centered inside left canvas pane) */}
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-1.5rem)] overflow-x-auto">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-surface/90 backdrop-blur-xl border border-line shadow-lg text-xs">
               <div role="toolbar" aria-label="Annotation tools" className="flex items-center gap-0.5">
                 {toolBtn('pointer', 'Pointer / Pan', <MousePointer2 className="w-4 h-4" />)}

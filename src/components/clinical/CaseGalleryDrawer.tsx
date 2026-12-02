@@ -148,7 +148,7 @@ export function CaseGalleryDrawer({
     onCaseDetailsChange?.(next);
   };
 
-  const field = (key: keyof CaseDetails, label: string, rows = 2) => (
+  const field = (key: keyof CaseDetails, label: string, rows = 2, placeholder = '') => (
     <div>
       <label htmlFor={`case-${key}`} className={LABEL_CLS}>
         {label}
@@ -157,6 +157,7 @@ export function CaseGalleryDrawer({
         id={`case-${key}`}
         rows={rows}
         maxLength={CASE_FIELD_LIMITS[key]}
+        placeholder={placeholder}
         value={details[key]}
         onChange={(e) => update({ [key]: e.target.value })}
         className={`${FIELD_CLS} resize-y`}
@@ -212,7 +213,7 @@ export function CaseGalleryDrawer({
   };
 
   const body = (
-    <div aria-label="Case documentation gallery" className="relative flex-1 min-h-0 flex flex-col bg-surface text-fg">
+    <div aria-label="Case documentation gallery" className="relative flex-1 h-full min-h-0 flex flex-col bg-surface text-fg">
       {!embedded && (
         <div className="flex items-center justify-between px-4 py-3 bg-canvas border-b border-line shrink-0">
           <div className="flex items-center gap-2">
@@ -260,7 +261,7 @@ export function CaseGalleryDrawer({
       </div>
 
       {/* Scrollable Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-3.5 pb-6 space-y-3">
+      <div className="flex-1 min-h-0 overflow-y-auto p-3.5 pb-8 space-y-3">
         {!persistenceAvailable && (
           <p role="status" className="flex items-start gap-1.5 text-xs text-warning bg-warning-soft border border-warning/40 rounded-lg p-2.5">
             <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" /> Local storage is unavailable (private window?). This case is lost if you refresh.
@@ -306,11 +307,11 @@ export function CaseGalleryDrawer({
               {alias.message || 'Use a pseudonym or case code. Do not enter the patient’s real name, phone or ID.'}
             </p>
 
-            {field('chiefComplaint', 'Chief complaint')}
-            {field('provisionalDiagnosis', 'Provisional diagnosis')}
-            {field('treatmentPlan', 'Recommended treatment plan', 3)}
-            {field('followUp', 'Prescribed follow-up')}
-            {field('notes', 'Additional notes', 2)}
+            {field('chiefComplaint', 'Chief complaint', 2, 'e.g. Sharp pain on lower right molar (#46) with cold')}
+            {field('provisionalDiagnosis', 'Provisional diagnosis', 2, 'e.g. Deep occlusal caries, reversible pulpitis')}
+            {field('treatmentPlan', 'Recommended treatment plan', 3, 'e.g. Excavation, GI base, composite restoration')}
+            {field('followUp', 'Prescribed follow-up', 2, 'e.g. Review in 2 weeks or sooner if pain worsens')}
+            {field('notes', 'Additional notes', 2, 'Additional clinical observations or referrals...')}
 
             <div className="flex items-center justify-between text-xs text-fg-muted pt-2 border-t border-line">
               <span>

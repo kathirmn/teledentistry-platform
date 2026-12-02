@@ -18,6 +18,7 @@ import {
   Sun,
   Wifi,
   WifiOff,
+  X,
   ZoomIn,
 } from 'lucide-react';
 import { ROOM_ID_PATTERN, type JoinErrorPayload, type MobileDeviceStatusPayload } from '@/lib/protocol';
@@ -91,6 +92,7 @@ export default function MobileCompanionPage() {
   const [wakeLockSupported, setWakeLockSupported] = useState(true);
   const [battery, setBattery] = useState<{ level: number; charging: boolean } | null>(null);
   const [showControls, setShowControls] = useState(false);
+  const [micToast, setMicToast] = useState<string | null>(null);
   const [revokedMsg, setRevokedMsg] = useState('');
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -685,29 +687,51 @@ export default function MobileCompanionPage() {
   const canFocus = !!caps.focusMode && caps.focusMode.includes('manual');
   const lowBatt = battery && battery.level < LOW_BATTERY && !battery.charging;
 
+  const toggleAssistantMic = () => {
+    setIsAssistantAudioEnabled((prev) => {
+      const next = !prev;
+      setMicToast(next ? 'Assistant audio streaming to clinic PC' : 'Mic muted to prevent echo');
+      setTimeout(() => setMicToast(null), 2500);
+      return next;
+    });
+  };
+
   return (
     <main id="main" className="relative w-full h-full min-h-screen bg-black flex flex-col justify-between overflow-hidden text-media-fg select-none">
-      <div className="relative z-20 flex items-center justify-between p-4 bg-gradient-to-b from-black/80 to-transparent">
-        <div className="flex items-center gap-2.5 bg-media-scrim backdrop-blur-md border border-media-border px-3 py-1.5 rounded-full">
-          <span className={`w-2.5 h-2.5 rounded-full ${isConnected ? 'bg-emerald-400 live-pulse' : 'bg-rose-500'}`} aria-hidden />
-          <div>
-            <h1 className="text-[11px] font-semibold tracking-wide uppercase text-media-fg">Mobile Companion</h1>
-            <p className="text-[11px] text-media-fg-muted font-mono leading-tight">Room {roomId}</p>
-          </div>
+      {/* Compact Frosted Top Bar (1 row) */}
+      <div className="relative z-20 flex items-center justify-between px-4 pt-4 pb-6 bg-gradient-to-b from-black/70 to-transparent">
+        <div className="flex items-center gap-2 bg-media-scrim/75 backdrop-blur-xl border border-media-border/20 px-3 py-1.5 rounded-full">
+          <span className={`w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-400 live-pulse' : 'bg-rose-500'}`} aria-hidden />
+          <span className="text-xs font-semibold tracking-wide text-media-fg">
+            {isConnected ? 'LIVE' : 'CONNECTING'} &middot; <span className="font-mono">{roomId}</span>
+          </span>
+          {wakeLockSupported && wakeLockActive && (
+            <Sun className="w-3.5 h-3.5 text-amber-300" aria-label="Screen stays awake" />
+          )}
         </div>
         <div className="flex items-center gap-1.5">
           {battery && (
-            <span className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-mono clinical-nums backdrop-blur-md ${lowBatt ? 'bg-amber-950/80 border-amber-500/60 text-amber-300' : 'bg-media-scrim border-media-border text-media-fg'}`} aria-label={`Battery ${Math.round(battery.level * 100)} percent${battery.charging ? ', charging' : ''}`}>
-              <BatteryLow className="w-3.5 h-3.5" aria-hidden />{Math.round(battery.level * 100)}%{battery.charging ? '+' : ''}
+            <span
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-mono clinical-nums backdrop-blur-xl ${
+                lowBatt ? 'bg-amber-950/80 border-amber-500/60 text-amber-300' : 'bg-media-scrim/75 border-media-border/20 text-media-fg'
+              }`}
+              aria-label={`Battery ${Math.round(battery.level * 100)} percent${battery.charging ? ', charging' : ''}`}
+            >
+              <BatteryLow className="w-3.5 h-3.5" aria-hidden />
+              {Math.round(battery.level * 100)}%{battery.charging ? '+' : ''}
             </span>
           )}
-          <span className="flex items-center gap-1.5 bg-media-scrim backdrop-blur-md px-2.5 py-1 rounded-full border border-media-border text-xs font-mono text-media-fg" role="status">
+          <span
+            className="flex items-center justify-center w-8 h-8 rounded-full bg-media-scrim/75 backdrop-blur-xl border border-media-border/20"
+            role="status"
+            aria-label={isConnected ? 'Signal connected' : 'Signal connecting'}
+          >
             {isConnected ? <Wifi className="w-3.5 h-3.5 text-emerald-400" aria-hidden /> : <WifiOff className="w-3.5 h-3.5 text-rose-400" aria-hidden />}
-            <span>{isConnected ? 'ONLINE' : 'CONNECTING'}</span>
           </span>
         </div>
       </div>
 
+      {/* Full-Bleed Viewfinder */}
       <div
         className="absolute inset-0 z-10 flex items-center justify-center bg-black"
         style={{ touchAction: 'none' }}
@@ -717,84 +741,123 @@ export default function MobileCompanionPage() {
         onPointerCancel={onPointerUp}
       >
         <video ref={videoRef} autoPlay playsInline muted aria-label="Camera viewfinder" className="w-full h-full object-cover" />
-        <div className="absolute top-20 left-4 right-4 z-20 flex flex-wrap gap-2 pointer-events-none">
-          <span className="bg-media-scrim backdrop-blur-md px-3 py-1 rounded-full border border-media-border text-xs text-media-fg font-medium" role="status">{videoStatus}</span>
-          <span className={`bg-media-scrim backdrop-blur-md px-3 py-1 rounded-full border text-xs font-medium ${wakeLockActive ? 'border-emerald-500/50 text-emerald-300' : 'border-media-border text-media-fg-muted'}`}>
-            {wakeLockSupported ? (wakeLockActive ? 'Screen stays awake' : 'Screen may lock') : 'Wake lock unsupported'}
-          </span>
-          {zc && zoom > zc.min + 0.01 && <span className="bg-media-scrim backdrop-blur-md px-3 py-1 rounded-full border border-media-border text-xs text-media-fg font-mono clinical-nums">{zoom.toFixed(1)}×</span>}
-        </div>
+        {zc && zoom > zc.min + 0.01 && (
+          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-20 pointer-events-none bg-media-scrim/75 backdrop-blur-xl px-2.5 py-1 rounded-full border border-media-border/20 text-xs text-media-fg font-mono clinical-nums">
+            {zoom.toFixed(1)}×
+          </div>
+        )}
         {camError && (
-          <div className="absolute inset-x-4 top-36 z-30 max-w-sm mx-auto">
+          <div className="absolute inset-x-4 top-24 z-30 max-w-sm mx-auto">
             <HardwareFixCard error={camError} device="camera" onRetry={() => setRetryNonce((n) => n + 1)} />
           </div>
         )}
       </div>
 
-      <div className="relative z-20 p-4 pb-6 bg-gradient-to-t from-black/95 via-black/80 to-transparent flex flex-col gap-3">
+      {/* Bottom Frosted Apple-Style Control Dock */}
+      <div className="relative z-20 px-4 pb-5 pt-8 bg-gradient-to-t from-black/85 via-black/40 to-transparent flex flex-col items-center gap-3">
         {lowBatt && (
-          <p role="alert" className="text-xs text-amber-300 bg-amber-950/70 border border-amber-700 rounded-lg px-3 py-2">
-            Battery is under 20%. Plug the phone in to keep the feed running.
+          <p role="alert" className="w-full text-xs text-amber-200 bg-amber-950/80 backdrop-blur-md border border-amber-700/60 rounded-xl px-3 py-2 text-center">
+            Battery under 20% — plug in to keep streaming.
           </p>
         )}
 
+        {micToast && (
+          <div role="status" className="px-3.5 py-1.5 rounded-full bg-media-scrim/85 backdrop-blur-xl border border-media-border/20 text-xs font-medium text-media-fg shadow-lg animate-popoverIn">
+            {micToast}
+          </div>
+        )}
+
         {showControls && (
-          <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3 space-y-3" aria-label="Camera controls">
-            {zc ? (
-              <label className="block text-xs text-slate-200">
-                <span className="flex items-center gap-1.5 mb-1"><ZoomIn className="w-4 h-4 text-cyan-400" aria-hidden /> Zoom <span className="font-mono text-slate-400">{zoom.toFixed(1)}x</span></span>
-                <input type="range" aria-label="Zoom" min={zc.min} max={zc.max} step={zc.step || 0.1} value={zoom} onChange={(e) => void changeZoom(Number(e.target.value))} className="w-full accent-cyan-500" />
+          <div className="w-full max-w-sm rounded-2xl bg-media-scrim/85 backdrop-blur-xl border border-media-border/20 p-3.5 space-y-3 animate-popoverIn" aria-label="Camera controls">
+            {zc && (
+              <label className="block text-xs text-media-fg">
+                <span className="flex items-center gap-1.5 mb-1"><ZoomIn className="w-4 h-4 text-teal-400" aria-hidden /> Zoom <span className="font-mono text-media-fg-muted ml-auto">{zoom.toFixed(1)}×</span></span>
+                <input type="range" aria-label="Zoom" min={zc.min} max={zc.max} step={zc.step || 0.1} value={zoom} onChange={(e) => void changeZoom(Number(e.target.value))} className="w-full accent-teal-400" />
               </label>
-            ) : <p className="text-xs text-slate-400">Zoom is not supported by this camera.</p>}
+            )}
             {ec && (
-              <label className="block text-xs text-slate-200">
-                <span className="flex items-center gap-1.5 mb-1"><Sun className="w-4 h-4 text-amber-400" aria-hidden /> Exposure <span className="font-mono text-slate-400">{exposure.toFixed(1)}</span></span>
+              <label className="block text-xs text-media-fg">
+                <span className="flex items-center gap-1.5 mb-1"><Sun className="w-4 h-4 text-amber-400" aria-hidden /> Exposure <span className="font-mono text-media-fg-muted ml-auto">{exposure.toFixed(1)}</span></span>
                 <input type="range" aria-label="Exposure compensation" min={ec.min} max={ec.max} step={ec.step || 0.1} value={exposure} onChange={(e) => void changeExposure(Number(e.target.value))} className="w-full accent-amber-400" />
               </label>
             )}
             {caps.focusMode && (
-              <div className="flex items-center gap-2 text-xs text-slate-200">
-                <Focus className="w-4 h-4 text-cyan-400" aria-hidden /> Focus
-                <div className="ml-auto inline-flex rounded-lg overflow-hidden border border-slate-700" role="group" aria-label="Focus mode">
-                  <button type="button" aria-pressed={focusMode === 'continuous'} onClick={() => void changeFocus('continuous')} className={`px-3 py-1.5 text-xs font-bold ${focusMode === 'continuous' ? 'bg-cyan-600 text-white' : 'bg-slate-800 text-slate-300'}`}>Auto</button>
-                  <button type="button" aria-pressed={focusMode === 'manual'} disabled={!canFocus} onClick={() => void changeFocus('manual')} className={`px-3 py-1.5 text-xs font-bold disabled:opacity-40 ${focusMode === 'manual' ? 'bg-cyan-600 text-white' : 'bg-slate-800 text-slate-300'}`}>Lock</button>
+              <div className="flex items-center gap-2 text-xs text-media-fg">
+                <Focus className="w-4 h-4 text-teal-400" aria-hidden /> Focus
+                <div className="ml-auto inline-flex rounded-lg overflow-hidden border border-media-border/20" role="group" aria-label="Focus mode">
+                  <button type="button" aria-pressed={focusMode === 'continuous'} onClick={() => void changeFocus('continuous')} className={`px-3 py-1.5 text-xs font-semibold ${focusMode === 'continuous' ? 'bg-teal-500 text-slate-950' : 'bg-white/10 text-media-fg'}`}>Auto</button>
+                  <button type="button" aria-pressed={focusMode === 'manual'} disabled={!canFocus} onClick={() => void changeFocus('manual')} className={`px-3 py-1.5 text-xs font-semibold disabled:opacity-40 ${focusMode === 'manual' ? 'bg-teal-500 text-slate-950' : 'bg-white/10 text-media-fg'}`}>Lock</button>
                 </div>
               </div>
+            )}
+            {!zc && !ec && !caps.focusMode && (
+              <p className="text-xs text-media-fg-muted text-center">Standard auto-exposure &amp; focus active.</p>
             )}
           </div>
         )}
 
-        <div className="flex items-center justify-between bg-slate-900/90 border border-slate-800 p-2.5 rounded-xl text-xs">
-          <div className="flex items-center gap-2">
-            {isAssistantAudioEnabled ? <Mic className="w-4 h-4 text-emerald-400" aria-hidden /> : <MicOff className="w-4 h-4 text-slate-400" aria-hidden />}
-            <div>
-              <p className="font-semibold text-slate-200">{isAssistantAudioEnabled ? 'Assistant mic active' : 'Audio muted (anti-feedback)'}</p>
-              <p className="text-xs text-slate-400">Muted by default to prevent echo with the clinic PC</p>
-            </div>
-          </div>
-          <button type="button" aria-pressed={isAssistantAudioEnabled} onClick={() => setIsAssistantAudioEnabled((v) => !v)} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${isAssistantAudioEnabled ? 'bg-rose-900/60 text-rose-300 border border-rose-700' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'}`}>
-            {isAssistantAudioEnabled ? 'Mute' : 'Enable mic'}
+        <div className="flex items-center justify-center gap-3.5">
+          <button
+            type="button"
+            onClick={toggleTorch}
+            disabled={!caps.torch}
+            aria-pressed={isTorchOn}
+            aria-label={isTorchOn ? 'Turn torch off' : 'Turn torch on'}
+            className={`w-[52px] h-[52px] rounded-full border backdrop-blur-xl flex items-center justify-center transition active:scale-[0.95] disabled:opacity-35 ${
+              isTorchOn ? 'bg-amber-400 text-slate-950 border-amber-300' : 'bg-media-scrim/80 border-media-border/20 text-media-fg hover:bg-white/15'
+            }`}
+          >
+            {isTorchOn ? <Flashlight className="w-5 h-5" aria-hidden /> : <FlashlightOff className="w-5 h-5" aria-hidden />}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleAssistantMic}
+            aria-pressed={isAssistantAudioEnabled}
+            aria-label={isAssistantAudioEnabled ? 'Mute assistant mic' : 'Enable assistant mic'}
+            className={`w-[52px] h-[52px] rounded-full border backdrop-blur-xl flex items-center justify-center transition active:scale-[0.95] ${
+              isAssistantAudioEnabled ? 'bg-emerald-500 text-slate-950 border-emerald-400' : 'bg-media-scrim/80 border-media-border/20 text-media-fg hover:bg-white/15'
+            }`}
+          >
+            {isAssistantAudioEnabled ? <Mic className="w-5 h-5" aria-hidden /> : <MicOff className="w-5 h-5" aria-hidden />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFacingMode((p) => (p === 'environment' ? 'user' : 'environment'))}
+            aria-label="Flip camera lens"
+            className="w-[52px] h-[52px] rounded-full bg-media-scrim/80 border border-media-border/20 backdrop-blur-xl text-media-fg hover:bg-white/15 flex items-center justify-center transition active:scale-[0.95]"
+          >
+            <FlipHorizontal className="w-5 h-5" aria-hidden />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowControls((v) => !v)}
+            aria-expanded={showControls}
+            aria-label="Adjust camera exposure and focus"
+            className={`w-[52px] h-[52px] rounded-full border backdrop-blur-xl flex items-center justify-center transition active:scale-[0.95] ${
+              showControls ? 'bg-white text-slate-950 border-white' : 'bg-media-scrim/80 border-media-border/20 text-media-fg hover:bg-white/15'
+            }`}
+          >
+            <SlidersHorizontal className="w-5 h-5" aria-hidden />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleRevoked('Disconnected from clinic PC.')}
+            aria-label="End mobile camera stream"
+            className="w-[52px] h-[52px] rounded-full bg-[#DC2626] hover:bg-[#B91C1C] text-white shadow-lg flex items-center justify-center transition active:scale-[0.95]"
+          >
+            <X className="w-5 h-5" aria-hidden />
           </button>
         </div>
 
-        <div className="flex items-center justify-around gap-2">
-          <button type="button" onClick={toggleTorch} disabled={!caps.torch} aria-pressed={isTorchOn} aria-label={isTorchOn ? 'Turn torch off' : 'Turn torch on'} className={`p-3 min-w-[76px] rounded-2xl border transition flex flex-col items-center gap-1 ${isTorchOn ? 'bg-amber-500/20 text-amber-300 border-amber-500/60' : 'bg-slate-900/80 text-slate-300 border-slate-800 disabled:opacity-40'}`}>
-            {isTorchOn ? <Flashlight className="w-6 h-6 text-amber-400" aria-hidden /> : <FlashlightOff className="w-6 h-6" aria-hidden />}
-            <span className="text-xs font-bold">Torch</span>
-          </button>
-          <button type="button" onClick={() => setFacingMode((p) => (p === 'environment' ? 'user' : 'environment'))} aria-label="Flip camera lens" className="p-3 min-w-[76px] rounded-2xl bg-slate-900/80 border border-slate-800 text-slate-200 hover:text-white transition flex flex-col items-center gap-1 active:scale-95">
-            <FlipHorizontal className="w-6 h-6 text-cyan-400" aria-hidden />
-            <span className="text-xs font-bold">Flip lens</span>
-          </button>
-          <button type="button" onClick={() => setShowControls((v) => !v)} aria-expanded={showControls} aria-label="Zoom, exposure and focus controls" className="p-3 min-w-[76px] rounded-2xl bg-slate-900/80 border border-slate-800 text-slate-200 hover:text-white transition flex flex-col items-center gap-1 active:scale-95">
-            <SlidersHorizontal className="w-6 h-6 text-cyan-400" aria-hidden />
-            <span className="text-xs font-bold">Controls</span>
-          </button>
-        </div>
-
-        <details className="text-xs text-slate-300">
-          <summary className="cursor-pointer inline-flex items-center gap-1.5 font-semibold"><Camera className="w-3.5 h-3.5" aria-hidden /> Consent &amp; privacy</summary>
-          <ConsentNotice variant="mobile" className="mt-2" />
+        <details className="text-[11px] text-media-fg-muted text-center">
+          <summary className="cursor-pointer inline-flex items-center gap-1 hover:text-media-fg transition">
+            <Camera className="w-3 h-3" aria-hidden /> Privacy
+          </summary>
+          <ConsentNotice variant="mobile" className="mt-2 text-left" />
         </details>
       </div>
     </main>

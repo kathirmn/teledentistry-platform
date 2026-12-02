@@ -262,6 +262,15 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
     if (mic.status === 'fail' && mic.error?.kind !== 'not-found') {
       return { dot: 'bg-warning', text: 'text-warning', label: mic.error?.title || 'Microphone unavailable' };
     }
+    if (camMuted && micMuted) {
+      return { dot: 'bg-success', text: 'text-fg-muted', label: 'Ready · Camera & mic off' };
+    }
+    if (camMuted) {
+      return { dot: 'bg-success', text: 'text-fg-muted', label: 'Ready · Camera off' };
+    }
+    if (micMuted) {
+      return { dot: 'bg-success', text: 'text-fg-muted', label: 'Ready · Mic muted' };
+    }
     return { dot: 'bg-success', text: 'text-fg-muted', label: 'All systems ready' };
   })();
 
@@ -463,20 +472,20 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
             )}
           </div>
 
-          {/* Live Audio-Level Indicator Pill */}
+          {/* Live Audio-Level Equalizer Pill */}
           <div
             role="meter"
             aria-label="Microphone input level"
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={micMuted ? 0 : level}
-            className="pointer-events-auto h-9 px-3 rounded-full bg-media-scrim/80 backdrop-blur-md border border-media-border/20 flex items-center gap-1"
+            className="pointer-events-auto h-9 px-3 rounded-full bg-media-scrim/80 backdrop-blur-md border border-media-border/20 flex items-center gap-[3px]"
           >
             {barHeights.map((h, i) => (
               <span
                 key={i}
-                className={`w-1 rounded-full transition-all duration-75 ${micMuted || mic.status === 'fail' ? 'bg-media-fg/30' : 'bg-emerald-400'}`}
-                style={{ height: `${micMuted || mic.status === 'fail' ? 22 : h}%`, maxHeight: '16px', minHeight: '4px' }}
+                className={`w-[3px] rounded-full transition-all duration-75 ${micMuted || mic.status === 'fail' ? 'bg-media-fg/35' : 'bg-emerald-400'}`}
+                style={{ height: micMuted || mic.status === 'fail' ? '4px' : `${Math.max(4, Math.round((h / 100) * 16))}px` }}
               />
             ))}
           </div>
@@ -543,10 +552,12 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
                   const st = CHIP[row.res.status];
                   return (
                     <div key={row.name} className="py-2.5 flex items-center justify-between gap-3">
-                      <dt className="font-medium text-fg">{row.name}</dt>
-                      <dd className="flex items-center gap-2 text-right">
-                        <span className="text-fg-muted font-mono">{row.res.detail || st.label}</span>
-                        <span className={`inline-flex items-center gap-1 font-semibold ${st.text}`}>
+                      <dt className="font-medium text-fg shrink-0">{row.name}</dt>
+                      <dd className="flex items-center gap-2 text-right min-w-0">
+                        {row.res.detail && row.res.detail !== st.label && (
+                          <span className="text-fg-muted font-mono truncate">{row.res.detail}</span>
+                        )}
+                        <span className={`inline-flex items-center gap-1 font-semibold whitespace-nowrap shrink-0 ${st.text}`}>
                           <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} aria-hidden />
                           {st.label}
                         </span>

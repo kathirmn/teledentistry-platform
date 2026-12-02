@@ -199,24 +199,46 @@ function roundRect(ctx: Ctx2D, x: number, y: number, w: number, h: number, r: nu
   ctx.closePath();
 }
 
-export function drawAuthorPill(ctx: Ctx2D, name: string, role: ParticipantRole, x: number, y: number, scale = 1) {
-  const label = name.length > 22 ? `${name.slice(0, 21)}…` : name;
+export function authorInitials(name: string): string {
+  const cleaned = name
+    .replace(/^(dr\.?|mr\.?|mrs\.?|ms\.?|prof\.?)\s+/i, '')
+    .replace(/\([^)]*\)/g, '')
+    .trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return 'CL';
+}
+
+export function drawAuthorPill(
+  ctx: Ctx2D,
+  name: string,
+  role: ParticipantRole,
+  x: number,
+  y: number,
+  scale = 1,
+  canvasW?: number,
+  canvasH?: number,
+) {
+  const label = authorInitials(name);
   ctx.save();
-  ctx.font = `600 ${Math.round(11 * scale)}px sans-serif`;
-  ctx.textAlign = 'left';
+  ctx.font = `700 ${Math.round(10 * scale)}px sans-serif`;
+  ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const padX = 6 * scale;
+  const padX = 5 * scale;
   const h = 16 * scale;
-  const w = ctx.measureText(label).width + padX * 2;
+  const w = Math.max(h, ctx.measureText(label).width + padX * 2);
+  const px = canvasW ? Math.max(4, Math.min(x, canvasW - w - 4)) : x;
+  const py = canvasH ? Math.max(4, Math.min(y - h - 4 * scale, canvasH - h - 4)) : y - h - 4 * scale;
   const color = ROLE_COLORS[role] ?? '#94a3b8';
-  roundRect(ctx, x, y - h - 4 * scale, w, h, h / 2);
+  roundRect(ctx, px, py, w, h, h / 2);
   ctx.fillStyle = 'rgba(15,23,42,0.88)';
   ctx.fill();
   ctx.lineWidth = Math.max(1, scale);
   ctx.strokeStyle = color;
   ctx.stroke();
   ctx.fillStyle = color;
-  ctx.fillText(label, x + padX, y - h / 2 - 4 * scale);
+  ctx.fillText(label, px + w / 2, py + h / 2);
   ctx.restore();
 }
 
@@ -283,7 +305,7 @@ export function drawStroke(ctx: Ctx2D, stroke: TelestrationStroke, w: number, h:
   ctx.restore();
 
   if (opts.showAuthors && stroke.authorName) {
-    drawAuthorPill(ctx, stroke.authorName, stroke.authorRole, first.x, first.y, sc);
+    drawAuthorPill(ctx, stroke.authorName, stroke.authorRole, first.x, first.y, sc, w, h);
   }
 }
 

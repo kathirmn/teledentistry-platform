@@ -18,10 +18,10 @@ export function useModalA11y(isOpen: boolean, containerRef: RefObject<HTMLElemen
     const container = containerRef.current;
     const focusables = () =>
       container ? Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.offsetParent !== null) : [];
-    // Defer so the dialog is painted/mounted first
+    // Defer so the dialog is painted/mounted first; focus the container itself so close buttons don't show focus rings on mouse open
     const t = setTimeout(() => {
-      const list = focusables();
-      (list[0] ?? container)?.focus();
+      if (container) container.focus();
+      else focusables()[0]?.focus();
     }, 0);
 
     const onKey = (e: KeyboardEvent) => {

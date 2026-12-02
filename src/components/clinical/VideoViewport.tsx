@@ -432,62 +432,82 @@ function VideoViewportImpl({
         >
           {hasActiveStream && (
             <>
-              <button
-                type="button"
-                aria-label="Toggle horizontal mirror"
-                aria-pressed={isMirrored}
-                title="Toggle horizontal mirror"
-                onClick={() => setIsMirrored((m) => !m)}
-                className={`${ACTION_BTN} ${isMirrored ? 'bg-accent/30 text-media-fg' : 'text-media-fg-muted hover:text-media-fg'}`}
-              >
-                <FlipHorizontal className="w-4 h-4" />
-              </button>
-              {showTelestrator && (
+              <div className="relative group/btn">
                 <button
                   type="button"
-                  aria-label={isTelestrateActive ? 'Telestration on - click to turn off' : 'Telestration off - click to turn on'}
-                  aria-pressed={isTelestrateActive}
-                  title={isTelestrateActive ? 'Telestration: on' : 'Telestration: off'}
-                  onClick={toggleTelestrate}
-                  className={`${ACTION_BTN} ${isTelestrateActive ? 'bg-accent/30 text-media-fg' : 'text-media-fg-muted hover:text-media-fg'}`}
+                  aria-label="Toggle horizontal mirror"
+                  aria-pressed={isMirrored}
+                  onClick={() => setIsMirrored((m) => !m)}
+                  className={`${ACTION_BTN} ${isMirrored ? 'bg-accent/30 text-media-fg' : 'text-media-fg-muted hover:text-media-fg'}`}
                 >
-                  <Crosshair className="w-4 h-4" />
+                  <FlipHorizontal className="w-4 h-4" />
                 </button>
+                <span role="tooltip" className="pointer-events-none opacity-0 group-hover/btn:opacity-100 transition-opacity duration-150 absolute bottom-full mb-1.5 right-0 whitespace-nowrap rounded-md bg-media-scrim/95 border border-media-border/20 px-2 py-1 text-[11px] font-medium text-media-fg shadow-lg">
+                  Mirror
+                </span>
+              </div>
+              {showTelestrator && (
+                <div className="relative group/btn">
+                  <button
+                    type="button"
+                    aria-label={isTelestrateActive ? 'Telestration on - click to turn off' : 'Telestration off - click to turn on'}
+                    aria-pressed={isTelestrateActive}
+                    onClick={toggleTelestrate}
+                    className={`${ACTION_BTN} ${isTelestrateActive ? 'bg-accent/30 text-media-fg' : 'text-media-fg-muted hover:text-media-fg'}`}
+                  >
+                    <Crosshair className="w-4 h-4" />
+                  </button>
+                  <span role="tooltip" className="pointer-events-none opacity-0 group-hover/btn:opacity-100 transition-opacity duration-150 absolute bottom-full mb-1.5 right-0 whitespace-nowrap rounded-md bg-media-scrim/95 border border-media-border/20 px-2 py-1 text-[11px] font-medium text-media-fg shadow-lg">
+                    {isTelestrateActive ? 'Telestrate: On' : 'Telestrate'}
+                  </span>
+                </div>
               )}
               {onSnapshot && (
-                <button
-                  type="button"
-                  aria-label={`Capture snapshot of ${label}`}
-                  title="Capture snapshot"
-                  onClick={onSnapshot}
-                  className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
-                >
-                  <Camera className="w-4 h-4" />
-                </button>
+                <div className="relative group/btn">
+                  <button
+                    type="button"
+                    aria-label={`Capture snapshot of ${label}`}
+                    onClick={onSnapshot}
+                    className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
+                  >
+                    <Camera className="w-4 h-4" />
+                  </button>
+                  <span role="tooltip" className="pointer-events-none opacity-0 group-hover/btn:opacity-100 transition-opacity duration-150 absolute bottom-full mb-1.5 right-0 whitespace-nowrap rounded-md bg-media-scrim/95 border border-media-border/20 px-2 py-1 text-[11px] font-medium text-media-fg shadow-lg">
+                    Freeze frame
+                  </span>
+                </div>
               )}
             </>
           )}
           {!isPrimary && onSwapFocus && (
-            <button
-              type="button"
-              aria-label={`Make ${label} the primary view`}
-              title="Make primary view"
-              onClick={onSwapFocus}
-              className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
-            >
-              <Eye className="w-4 h-4" />
-            </button>
+            <div className="relative group/btn">
+              <button
+                type="button"
+                aria-label={`Make ${label} the primary view`}
+                onClick={onSwapFocus}
+                className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
+              >
+                <Eye className="w-4 h-4" />
+              </button>
+              <span role="tooltip" className="pointer-events-none opacity-0 group-hover/btn:opacity-100 transition-opacity duration-150 absolute bottom-full mb-1.5 right-0 whitespace-nowrap rounded-md bg-media-scrim/95 border border-media-border/20 px-2 py-1 text-[11px] font-medium text-media-fg shadow-lg">
+                Make primary
+              </span>
+            </div>
           )}
           {hasActiveStream && (
-            <button
-              type="button"
-              aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-              title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-              onClick={toggleFullscreen}
-              className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
-            >
-              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-            </button>
+            <div className="relative group/btn">
+              <button
+                type="button"
+                aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                onClick={toggleFullscreen}
+                className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
+              >
+                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              </button>
+              <span role="tooltip" className="pointer-events-none opacity-0 group-hover/btn:opacity-100 transition-opacity duration-150 absolute bottom-full mb-1.5 right-0 whitespace-nowrap rounded-md bg-media-scrim/95 border border-media-border/20 px-2 py-1 text-[11px] font-medium text-media-fg shadow-lg">
+                {isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+              </span>
+            </div>
           )}
         </div>
       )}

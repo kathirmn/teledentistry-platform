@@ -1136,10 +1136,10 @@ export function useWebRTC(options: UseWebRTCOptions) {
     s.on('peer-left', (d: { socketId?: string; participantId?: string; id?: string }) => {
       const sid = d.socketId ?? participantsRef.current.find((p) => p.id === (d.participantId ?? d.id))?.socketId;
       if (!sid) return;
+      const gone = participantsRef.current.find((p) => p.socketId === sid);
       purgePeer(sid);
       setParticipants(participantsRef.current.filter((p) => p.socketId !== sid));
       setRemoteMediaStates((prev) => {
-        const gone = participantsRef.current.find((p) => p.socketId === sid);
         if (!gone || !(gone.id in prev)) return prev;
         const next = { ...prev };
         delete next[gone.id];
