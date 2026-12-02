@@ -34,14 +34,14 @@ export interface ToastApi {
   dismissAll: () => void;
 }
 
-const MAX_VISIBLE = 4;
+const MAX_VISIBLE = 3;
 const ToastContext = createContext<ToastApi | null>(null);
 
 const STYLE: Record<ToastVariant, { box: string; icon: React.ReactNode }> = {
-  info: { box: 'border-cyan-600/60 bg-slate-900 text-slate-100', icon: <Info className="w-4 h-4 text-cyan-400" aria-hidden /> },
-  success: { box: 'border-emerald-600/60 bg-slate-900 text-slate-100', icon: <CheckCircle2 className="w-4 h-4 text-emerald-400" aria-hidden /> },
-  warning: { box: 'border-amber-600/70 bg-slate-900 text-slate-100', icon: <AlertTriangle className="w-4 h-4 text-amber-400" aria-hidden /> },
-  error: { box: 'border-rose-600/70 bg-slate-900 text-slate-100', icon: <XCircle className="w-4 h-4 text-rose-400" aria-hidden /> },
+  info: { box: 'border-accent/60 bg-surface text-fg', icon: <Info className="w-4 h-4 text-accent" aria-hidden /> },
+  success: { box: 'border-success/60 bg-surface text-fg', icon: <CheckCircle2 className="w-4 h-4 text-success" aria-hidden /> },
+  warning: { box: 'border-warning/70 bg-surface text-fg', icon: <AlertTriangle className="w-4 h-4 text-warning" aria-hidden /> },
+  error: { box: 'border-danger/70 bg-surface text-fg', icon: <XCircle className="w-4 h-4 text-danger" aria-hidden /> },
 };
 
 let seq = 0;
@@ -80,7 +80,6 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     const item: ToastItem = { id, title: opts.title, description: opts.description, variant, durationMs, action: opts.action };
     setItems((prev) => {
       const without = prev.filter((i) => i.id !== id);
-      // Queue: newest last; beyond MAX_VISIBLE the oldest are evicted
       return [...without, item].slice(-MAX_VISIBLE);
     });
     const existing = timers.current.get(id);
@@ -101,28 +100,29 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     dismissAll,
   }), [toast, dismiss, dismissAll]);
 
+  // Top-center non-blocking pill stack: never occludes Lobby TURN row, Secondary Feeds, or Freeze Studio toolbar
   const viewport = (
     <div
-      className="fixed z-[200] bottom-4 right-4 left-4 sm:left-auto sm:w-96 flex flex-col gap-2 pointer-events-none"
+      className="fixed z-[200] top-3 left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-md flex flex-col items-center gap-2 pointer-events-none"
       role="region"
       aria-label="Notifications"
     >
-      <div aria-live="polite" aria-relevant="additions text" className="flex flex-col gap-2">
+      <div aria-live="polite" aria-relevant="additions text" className="w-full flex flex-col items-center gap-2">
         {items.map((t) => (
           <div
             key={t.id}
             role={t.variant === 'error' ? 'alert' : 'status'}
-            className={`pointer-events-auto animate-toastIn flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 shadow-2xl ${STYLE[t.variant].box}`}
+            className={`pointer-events-auto w-full animate-toastIn flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 shadow-lg ${STYLE[t.variant].box}`}
           >
             <span className="mt-0.5 shrink-0">{STYLE[t.variant].icon}</span>
             <div className="min-w-0 flex-1">
               <p className="text-sm font-semibold leading-snug">{t.title}</p>
-              {t.description && <p className="text-xs text-slate-300 mt-0.5 leading-snug break-words">{t.description}</p>}
+              {t.description && <p className="text-xs text-fg-muted mt-0.5 leading-snug break-words">{t.description}</p>}
               {t.action && (
                 <button
                   type="button"
                   onClick={() => { t.action?.onClick(); dismiss(t.id); }}
-                  className="mt-1.5 text-xs font-bold text-cyan-300 underline underline-offset-2"
+                  className="mt-1.5 text-xs font-bold text-accent underline underline-offset-2"
                 >
                   {t.action.label}
                 </button>
@@ -132,7 +132,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               type="button"
               aria-label={`Dismiss notification: ${t.title}`}
               onClick={() => dismiss(t.id)}
-              className="shrink-0 p-1 -m-1 rounded text-slate-400 hover:text-white"
+              className="shrink-0 p-1.5 -m-1 rounded-lg text-fg-subtle hover:text-fg hover:bg-elevated transition"
             >
               <X className="w-4 h-4" aria-hidden />
             </button>

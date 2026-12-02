@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ArrowRight, Check, Copy, GraduationCap, Loader2, Sparkles, Stethoscope, ShieldCheck } from 'lucide-react';
+import { ArrowRight, Check, Copy, GraduationCap, Loader2, ShieldCheck, Stethoscope } from 'lucide-react';
 import type { ParticipantRole } from '@/lib/webrtc-types';
 import {
   ApiError,
@@ -19,14 +19,25 @@ import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 import { ShortcutsLegend } from '@/components/ui/ShortcutsLegend';
 import { useToast } from '@/components/ui/Toast';
 
-interface CreatedRoom { roomId: string; token: string; inviteUrl: string }
+interface CreatedRoom {
+  roomId: string;
+  token: string;
+  inviteUrl: string;
+}
 
-const inputCls =
-  'w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 transition';
+const INPUT_CLS =
+  'w-full min-h-[44px] bg-surface border border-line rounded-xl px-4 py-2.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none focus:border-accent transition';
+
+const PRIMARY_BTN =
+  'w-full min-h-[48px] flex items-center justify-center gap-2 py-3 px-6 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 text-accent-fg font-bold text-sm transition cursor-pointer';
+
+const SECONDARY_BTN =
+  'min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-surface hover:bg-elevated border border-line text-fg font-semibold text-xs transition cursor-pointer';
 
 export default function LobbyPage() {
   const router = useRouter();
   const toast = useToast();
+  const mainRef = useRef<HTMLElement>(null);
 
   const [role, setRole] = useState<ParticipantRole>('junior-dentist');
   const [userName, setUserName] = useState('');
@@ -42,6 +53,11 @@ export default function LobbyPage() {
   const [copied, setCopied] = useState(false);
   const initRef = useRef(false);
 
+  // Reset scroll to top on mount (prevents post-call scroll offset)
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, []);
+
   useEffect(() => {
     if (initRef.current) return;
     initRef.current = true;
@@ -53,15 +69,21 @@ export default function LobbyPage() {
     if (room || invite) {
       setRole('senior-doctor');
       setDeepLinked(true);
-      // Keep the invite out of history/referrers once captured
-      try { window.history.replaceState(null, '', window.location.pathname); } catch { /* ignore */ }
+      try {
+        window.history.replaceState(null, '', window.location.pathname);
+      } catch {
+        /* ignore */
+      }
     }
   }, []);
 
   const onInvitePaste = useCallback((value: string) => {
     setInviteText(value);
     const parsed = parseInviteInput(value);
-    if (parsed.room) { setRoomId(parsed.room); setRoomError(null); }
+    if (parsed.room) {
+      setRoomId(parsed.room);
+      setRoomError(null);
+    }
     if (parsed.invite) setInviteToken(parsed.invite);
   }, []);
 
@@ -81,7 +103,9 @@ export default function LobbyPage() {
 
   const describe = (err: unknown): string => {
     if (err instanceof ApiError) {
-      if (err.status === 401 || err.status === 403 || err.code === 'UNAUTHORIZED') return 'This invite link is invalid or has expired. Ask the clinic for a fresh link.';
+      if (err.status === 401 || err.status === 403 || err.code === 'UNAUTHORIZED') {
+        return 'This invite link is invalid or has expired. Ask the clinic for a fresh link.';
+      }
       if (err.status === 404) return 'Room not found. Check the room code.';
       return err.message;
     }
@@ -91,14 +115,22 @@ export default function LobbyPage() {
   const startConsultation = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = userName.trim();
-    if (!name) { setFormError('Please enter your name.'); return; }
+    if (!name) {
+      setFormError('Please enter your name.');
+      return;
+    }
     setFormError(null);
     setBusy(true);
     try {
       const res = await createRoom(name);
       storeRoomToken(res.roomId, res.token);
       setCreated({ roomId: res.roomId, token: res.token, inviteUrl: res.inviteUrl });
-      toast.toast({ title: 'Consultation room created', description: 'Copy the specialist invite link below.', variant: 'success', durationMs: 2500 });
+      toast.toast({
+        title: 'Consultation room created',
+        description: 'Copy the specialist invite link below.',
+        variant: 'success',
+        durationMs: 2500,
+      });
     } catch (err) {
       setFormError(describe(err));
     } finally {
@@ -109,9 +141,15 @@ export default function LobbyPage() {
   const joinConsultation = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = userName.trim();
-    if (!name) { setFormError('Please enter your name.'); return; }
+    if (!name) {
+      setFormError('Please enter your name.');
+      return;
+    }
     if (!validateRoom()) return;
-    if (!inviteToken) { setFormError('Paste the invite link you received from the clinic.'); return; }
+    if (!inviteToken) {
+      setFormError('Paste the invite link you received from the clinic.');
+      return;
+    }
     setFormError(null);
     setBusy(true);
     try {
@@ -139,84 +177,154 @@ export default function LobbyPage() {
 
   const isJunior = role === 'junior-dentist';
 
-  const roleBtn = (r: ParticipantRole, label: string, desc: string, icon: React.ReactNode) => (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={role === r}
-      disabled={busy || !!created}
-      onClick={() => { setRole(r); setFormError(null); }}
-      className={`flex flex-col items-start p-3.5 rounded-2xl border text-left transition disabled:opacity-60 ${
-        role === r ? 'bg-cyan-950/40 border-cyan-500/80 text-white shadow-lg shadow-cyan-950/50' : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'
-      }`}
-    >
-      <span className="flex items-center gap-2 mb-1">{icon}<span className="font-bold text-sm">{label}</span></span>
-      <span className="text-xs text-slate-400 leading-tight">{desc}</span>
-    </button>
-  );
+  const roleBtn = (r: ParticipantRole, label: string, desc: string, icon: React.ReactNode) => {
+    const selected = role === r;
+    return (
+      <button
+        type="button"
+        role="radio"
+        aria-checked={selected}
+        disabled={busy || !!created}
+        onClick={() => {
+          setRole(r);
+          setFormError(null);
+        }}
+        className={`min-h-[76px] flex flex-col items-start p-3.5 rounded-xl border text-left transition cursor-pointer disabled:opacity-60 ${
+          selected
+            ? 'bg-accent-soft border-accent text-fg'
+            : 'bg-surface border-line text-fg-muted hover:border-line-strong hover:bg-elevated'
+        }`}
+      >
+        <span className="flex items-center gap-2 mb-1">
+          <span className={selected ? 'text-accent-soft-fg' : 'text-accent'}>{icon}</span>
+          <span className={`font-bold text-sm ${selected ? 'text-accent-soft-fg' : 'text-fg'}`}>{label}</span>
+        </span>
+        <span className="text-xs text-fg-muted leading-snug">{desc}</span>
+      </button>
+    );
+  };
 
   return (
-    <main id="main" className="flex-1 flex flex-col items-center justify-start sm:justify-center p-4 sm:p-6 bg-slate-950 overflow-y-auto relative">
-      <div className="absolute inset-0 bg-[radial-gradient(circle_at_top,_var(--tw-gradient-stops))] from-cyan-950/20 via-transparent to-transparent pointer-events-none" />
-
-      <div className="relative w-full max-w-4xl bg-slate-900 border border-slate-800 rounded-3xl shadow-2xl p-5 sm:p-8">
-        <header className="flex flex-col sm:flex-row sm:items-center justify-between pb-5 mb-5 border-b border-slate-800 gap-4">
+    <main ref={mainRef} id="main" className="flex-1 flex flex-col overflow-y-auto bg-canvas px-4 py-6 sm:px-6">
+      <div className="mx-auto my-auto w-full max-w-5xl bg-surface border border-line rounded-2xl shadow-sm p-5 sm:p-8">
+        <header className="flex flex-col sm:flex-row sm:items-center justify-between pb-5 mb-6 border-b border-line gap-4">
           <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-cyan-500 to-teal-400 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-              <Sparkles className="w-6 h-6 text-slate-950" aria-hidden />
+            <div className="w-11 h-11 rounded-xl bg-accent text-accent-fg flex items-center justify-center shrink-0">
+              <Stethoscope className="w-6 h-6" aria-hidden />
             </div>
             <div>
-              <h1 className="text-xl sm:text-2xl font-black tracking-tight text-white">TELEDENTISTRY PLATFORM</h1>
-              <p className="text-xs text-slate-400">Real-time remote clinical mentorship &amp; multi-feed teleconsultation</p>
+              <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-fg">
+                Clinical Dental Teleconsultation
+              </h1>
+              <p className="text-xs sm:text-sm text-fg-muted">
+                Live multi-camera intraoral mentorship &amp; local-first case documentation
+              </p>
             </div>
           </div>
-          <div className="flex items-center gap-2 self-start sm:self-auto">
-            <span className="flex items-center gap-2 bg-slate-950/80 px-3 py-1.5 rounded-xl border border-slate-800 text-xs text-slate-300">
-              <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden /> Encrypted peer-to-peer session
+
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            <span className="inline-flex items-center gap-1.5 bg-elevated px-3 py-2 rounded-xl border border-line text-xs font-medium text-fg-muted min-h-[40px]">
+              <ShieldCheck className="w-4 h-4 text-success shrink-0" aria-hidden />
+              <span>Encrypted peer-to-peer</span>
             </span>
             <ThemeSwitcher />
-            <ShortcutsLegend shortcuts={[{ keys: '?', description: 'Show this shortcuts legend' }, { keys: 'Tab', description: 'Move between fields' }, { keys: 'Enter', description: 'Submit the form' }]} />
+            <ShortcutsLegend
+              shortcuts={[
+                { keys: '?', description: 'Show this shortcuts legend' },
+                { keys: 'Tab', description: 'Move between fields' },
+                { keys: 'Enter', description: 'Submit the form' },
+              ]}
+            />
           </div>
         </header>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
           <div className="lg:col-span-7 space-y-5">
             <div role="radiogroup" aria-label="Your clinical role">
-              <p className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">I am the</p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {roleBtn('junior-dentist', 'Junior Clinician', 'Clinic host with PC webcam + USB intraoral camera', <Stethoscope className="w-4 h-4 text-cyan-400" aria-hidden />)}
-                {roleBtn('senior-doctor', 'Senior Specialist', 'Consultant with telestration and freeze tools (needs an invite link)', <GraduationCap className="w-4 h-4 text-cyan-400" aria-hidden />)}
+              <p className="block text-xs font-bold text-fg-muted uppercase tracking-wider mb-2">
+                Select your clinical role
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {roleBtn(
+                  'junior-dentist',
+                  'Junior Clinician',
+                  'Clinic host with PC webcam and USB intraoral camera',
+                  <Stethoscope className="w-4 h-4" aria-hidden />
+                )}
+                {roleBtn(
+                  'senior-doctor',
+                  'Senior Specialist',
+                  'Remote consultant with live telestration and freeze studio',
+                  <GraduationCap className="w-4 h-4" aria-hidden />
+                )}
               </div>
             </div>
 
             {created ? (
               <div className="space-y-4" aria-live="polite">
-                <div className="rounded-2xl border border-emerald-700/60 bg-emerald-950/30 p-4">
-                  <p className="text-sm font-bold text-emerald-300 flex items-center gap-2"><Check className="w-4 h-4" aria-hidden /> Room {created.roomId} is ready</p>
-                  <label htmlFor="invite-link" className="block text-xs font-semibold text-slate-300 mt-3 mb-1.5">Specialist invite link (share securely):</label>
+                <div className="rounded-xl border border-success/50 bg-success-soft p-4">
+                  <p className="text-sm font-bold text-success flex items-center gap-2">
+                    <Check className="w-4 h-4 shrink-0" aria-hidden />
+                    <span>
+                      Room <span className="font-mono clinical-nums">{created.roomId}</span> is ready
+                    </span>
+                  </p>
+                  <label htmlFor="invite-link" className="block text-xs font-semibold text-fg mt-3 mb-1.5">
+                    Specialist invite link (share securely):
+                  </label>
                   <div className="flex gap-2">
-                    <input id="invite-link" readOnly value={created.inviteUrl} onFocus={(e) => e.currentTarget.select()} className={`${inputCls} font-mono text-xs`} />
-                    <button type="button" onClick={copyInvite} aria-label="Copy specialist invite link" className="shrink-0 inline-flex items-center gap-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-100">
-                      {copied ? <Check className="w-4 h-4 text-emerald-400" aria-hidden /> : <Copy className="w-4 h-4" aria-hidden />} {copied ? 'Copied' : 'Copy'}
+                    <input
+                      id="invite-link"
+                      readOnly
+                      value={created.inviteUrl}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className={`${INPUT_CLS} font-mono text-xs`}
+                    />
+                    <button
+                      type="button"
+                      onClick={copyInvite}
+                      aria-label="Copy specialist invite link"
+                      className={`${SECONDARY_BTN} shrink-0`}
+                    >
+                      {copied ? <Check className="w-4 h-4 text-success" aria-hidden /> : <Copy className="w-4 h-4" aria-hidden />}
+                      <span>{copied ? 'Copied' : 'Copy'}</span>
                     </button>
                   </div>
-                  <p className="text-xs text-slate-400 mt-2">You can also copy it again from inside the room.</p>
+                  <p className="text-xs text-fg-muted mt-2">
+                    You can also copy this link later from inside the consultation room.
+                  </p>
                 </div>
-                <button type="button" onClick={() => router.push(`/room/${created.roomId}`)} className="w-full flex items-center justify-center gap-2 py-3.5 px-6 rounded-2xl bg-cyan-600 hover:bg-cyan-500 text-white font-extrabold text-sm shadow-xl shadow-cyan-600/30 transition">
-                  <span>Enter consultation room</span><ArrowRight className="w-4 h-4" aria-hidden />
+
+                <button type="button" onClick={() => router.push(`/room/${created.roomId}`)} className={PRIMARY_BTN}>
+                  <span>Enter consultation room</span>
+                  <ArrowRight className="w-4 h-4" aria-hidden />
                 </button>
               </div>
             ) : (
-              <form onSubmit={isJunior ? startConsultation : joinConsultation} className="space-y-5" noValidate>
+              <form onSubmit={isJunior ? startConsultation : joinConsultation} className="space-y-4" noValidate>
                 <div>
-                  <label htmlFor="name" className="block text-xs font-semibold text-slate-300 mb-1.5">Your name &amp; clinic label</label>
-                  <input id="name" type="text" autoComplete="name" required maxLength={80} value={userName} onChange={(e) => setUserName(e.target.value)} placeholder={isJunior ? 'e.g. Dr. Sarah Jenkins (Rural Clinic)' : 'e.g. Dr. Alan Rao (Specialist)'} className={inputCls} />
+                  <label htmlFor="name" className="block text-xs font-semibold text-fg mb-1.5">
+                    Your name &amp; clinic label
+                  </label>
+                  <input
+                    id="name"
+                    type="text"
+                    autoComplete="name"
+                    required
+                    maxLength={80}
+                    value={userName}
+                    onChange={(e) => setUserName(e.target.value)}
+                    placeholder={isJunior ? 'e.g. Dr. Sarah Jenkins (Rural Clinic)' : 'e.g. Dr. Alan Rao (Specialist)'}
+                    className={INPUT_CLS}
+                  />
                 </div>
 
                 {!isJunior && (
                   <>
                     <div>
-                      <label htmlFor="room" className="block text-xs font-semibold text-slate-300 mb-1.5">Consultation room code</label>
+                      <label htmlFor="room" className="block text-xs font-semibold text-fg mb-1.5">
+                        Consultation room code
+                      </label>
                       <input
                         id="room"
                         type="text"
@@ -229,25 +337,54 @@ export default function LobbyPage() {
                         aria-invalid={!!roomError}
                         aria-describedby={roomError ? 'room-error' : undefined}
                         placeholder="CASE-ABC123"
-                        className={`${inputCls} text-cyan-300 font-mono font-bold uppercase tracking-wider ${roomError ? 'border-rose-500' : ''}`}
+                        className={`${INPUT_CLS} font-mono font-bold uppercase tracking-wider clinical-nums ${
+                          roomError ? 'border-danger' : ''
+                        }`}
                       />
-                      {roomError && <p id="room-error" role="alert" className="text-xs text-rose-400 mt-1">{roomError}</p>}
+                      {roomError && (
+                        <p id="room-error" role="alert" className="text-xs font-medium text-danger mt-1">
+                          {roomError}
+                        </p>
+                      )}
                     </div>
+
                     {deepLinked && inviteToken ? (
-                      <p className="text-xs text-emerald-300 flex items-center gap-1.5"><Check className="w-3.5 h-3.5" aria-hidden /> Invite link detected. Enter your name and join.</p>
+                      <p className="text-xs font-medium text-success flex items-center gap-1.5">
+                        <Check className="w-4 h-4 shrink-0" aria-hidden />
+                        <span>Invite link detected. Enter your name and join.</span>
+                      </p>
                     ) : (
                       <div>
-                        <label htmlFor="invite" className="block text-xs font-semibold text-slate-300 mb-1.5">Invite link</label>
-                        <input id="invite" type="text" autoComplete="off" spellCheck={false} value={inviteText} onChange={(e) => onInvitePaste(e.target.value)} placeholder="Paste the invite link you received" className={`${inputCls} font-mono text-xs`} />
-                        {inviteToken && <p className="text-xs text-emerald-300 mt-1">Invite recognised{roomId ? ` for ${roomId}` : ''}.</p>}
+                        <label htmlFor="invite" className="block text-xs font-semibold text-fg mb-1.5">
+                          Invite link
+                        </label>
+                        <input
+                          id="invite"
+                          type="text"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={inviteText}
+                          onChange={(e) => onInvitePaste(e.target.value)}
+                          placeholder="Paste the invite link you received"
+                          className={`${INPUT_CLS} font-mono text-xs`}
+                        />
+                        {inviteToken && (
+                          <p className="text-xs font-medium text-success mt-1">
+                            Invite recognised{roomId ? ` for ${roomId}` : ''}.
+                          </p>
+                        )}
                       </div>
                     )}
                   </>
                 )}
 
-                {formError && <p role="alert" className="text-sm text-rose-300 bg-rose-950/40 border border-rose-800 rounded-xl px-3 py-2">{formError}</p>}
+                {formError && (
+                  <p role="alert" className="text-sm font-medium text-danger bg-danger-soft border border-danger/40 rounded-xl px-3.5 py-2.5">
+                    {formError}
+                  </p>
+                )}
 
-                <button type="submit" disabled={busy} className="w-full flex items-center justify-center gap-2 py-3.5 px-6 rounded-2xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white font-extrabold text-sm shadow-xl shadow-cyan-600/30 transition">
+                <button type="submit" disabled={busy} className={PRIMARY_BTN}>
                   {busy ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden /> : null}
                   <span>{isJunior ? 'Start consultation' : 'Join consultation'}</span>
                   {!busy && <ArrowRight className="w-4 h-4" aria-hidden />}

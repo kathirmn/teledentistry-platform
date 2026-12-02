@@ -18,22 +18,29 @@ function isInfo(e: unknown): e is MediaErrorInfo {
   return !!e && typeof e === 'object' && 'steps' in e && 'kind' in e && 'title' in e;
 }
 
-/** Contextual fix card for NotAllowedError / NotFoundError / NotReadableError / OverconstrainedError. */
+/** Contextual fix card for camera/microphone access issues. */
 export function HardwareFixCard({ error, device = 'camera', onRetry, retrying = false, compact = false, className = '' }: HardwareFixCardProps) {
   const info = isInfo(error) ? error : classifyMediaError(error, device);
   return (
-    <div role="alert" className={`rounded-xl border border-amber-600/60 bg-amber-950/40 p-3 text-left ${className}`}>
+    <div role="alert" className={`rounded-xl border border-warning/60 bg-warning-soft p-3.5 text-left ${className}`}>
       <div className="flex items-start gap-2.5">
-        <CameraOff className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden />
+        <CameraOff className="w-5 h-5 text-warning shrink-0 mt-0.5" aria-hidden />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-bold text-amber-200">{info.title}</p>
+          <p className="text-sm font-bold text-fg">{info.title}</p>
           {!compact && (
-            <ol className="mt-1.5 space-y-1 list-decimal list-inside text-xs text-slate-300">
-              {info.steps.map((s, i) => <li key={i}>{s}</li>)}
+            <ol className="mt-1.5 space-y-1 list-decimal list-inside text-xs text-fg-muted">
+              {info.steps.map((s, i) => (
+                <li key={i}>{s}</li>
+              ))}
             </ol>
           )}
-          {compact && <p className="mt-1 text-xs text-slate-300">{info.hint}</p>}
-          <p className="mt-1.5 text-xs text-slate-500 font-mono">{info.name}</p>
+          {compact && <p className="mt-1 text-xs text-fg-muted">{info.hint}</p>}
+          {info.name && (
+            <details className="mt-1.5 text-xs text-fg-subtle">
+              <summary className="cursor-pointer underline underline-offset-2">Technical error code</summary>
+              <p className="mt-1 font-mono text-fg-muted">{info.name}</p>
+            </details>
+          )}
         </div>
       </div>
       {onRetry && (
@@ -41,10 +48,10 @@ export function HardwareFixCard({ error, device = 'camera', onRetry, retrying = 
           type="button"
           onClick={onRetry}
           disabled={retrying}
-          className="mt-2.5 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 text-sm font-bold"
+          className="mt-3 min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-surface hover:bg-elevated border border-line text-fg text-xs font-semibold disabled:opacity-60 transition cursor-pointer"
         >
           <RefreshCw className={`w-4 h-4 ${retrying ? 'animate-spin' : ''}`} aria-hidden />
-          {retrying ? 'Retrying...' : 'Retry'}
+          <span>{retrying ? 'Checking...' : 'Check again'}</span>
         </button>
       )}
     </div>

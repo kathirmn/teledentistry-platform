@@ -1,31 +1,46 @@
 'use client';
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { usePathname } from 'next/navigation';
 
-export type Theme = 'surgical-dark' | 'clinical-light' | 'high-contrast';
-export const THEMES: ReadonlyArray<{ id: Theme; label: string }> = [
-  { id: 'surgical-dark', label: 'Surgical Dark' },
+export type Theme = 'operatory-dark' | 'clinical-light' | 'high-contrast';
+export type ThemeSelection = Theme | 'auto';
+
+export const THEMES: ReadonlyArray<{ id: ThemeSelection; label: string }> = [
+  { id: 'auto', label: 'Auto (by screen)' },
   { id: 'clinical-light', label: 'Clinical Light' },
-  { id: 'high-contrast', label: 'High Contrast' },
+  { id: 'operatory-dark', label: 'Operatory Dark' },
+  { id: 'high-contrast', label: 'High Contrast AAA' },
 ];
-export const THEME_STORAGE_KEY = 'td:theme';
-export const DEFAULT_THEME: Theme = 'surgical-dark';
 
-/** Inline script (used in layout <head>) to apply the stored theme before first paint. */
-export const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('${THEME_STORAGE_KEY}');if(t!=='clinical-light'&&t!=='high-contrast'&&t!=='surgical-dark')t='${DEFAULT_THEME}';var r=document.documentElement;r.setAttribute('data-theme',t);r.classList.toggle('dark',t!=='clinical-light');}catch(e){}})();`;
+export const THEME_STORAGE_KEY = 'td:theme';
+export const DEFAULT_THEME: Theme = 'clinical-light';
+
+export function routeDefaultTheme(pathname: string | null | undefined): Theme {
+  return pathname && pathname.startsWith('/room') ? 'operatory-dark' : 'clinical-light';
+}
+
+function normalizeTheme(v: unknown): Theme | null {
+  if (v === 'clinical-light' || v === 'operatory-dark' || v === 'high-contrast') return v;
+  if (v === 'surgical-dark') return 'operatory-dark';
+  return null;
+}
+
+/**
+ * Inline script (used in layout <head>) to apply the stored or route-default theme
+ * synchronously before first paint (zero FOUC).
+ */
+export const THEME_INIT_SCRIPT = `(function(){try{var s=localStorage.getItem('${THEME_STORAGE_KEY}');if(s==='surgical-dark')s='operatory-dark';var t=(s==='clinical-light'||s==='operatory-dark'||s==='high-contrast')?s:(location.pathname.indexOf('/room')===0?'operatory-dark':'clinical-light');var r=document.documentElement;r.setAttribute('data-theme',t);r.classList.toggle('dark',t!=='clinical-light');}catch(e){}})();`;
 
 interface ThemeContextValue {
   theme: Theme;
-  setTheme: (t: Theme) => void;
-  /** Cycles surgical-dark -> clinical-light -> high-contrast. */
+  selection: ThemeSelection;
+  setTheme: (t: ThemeSelection) => void;
+  /** Cycles clinical-light -> operatory-dark -> high-contrast. */
   cycleTheme: () => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
-
-function isTheme(v: unknown): v is Theme {
-  return v === 'surgical-dark' || v === 'clinical-light' || v === 'high-contrast';
-}
 
 function applyTheme(t: Theme) {
   const root = document.documentElement;
@@ -34,54 +49,72 @@ function applyTheme(t: Theme) {
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setThemeState] = useState<Theme>(DEFAULT_THEME);
+  const pathname = usePathname();
+  const [selection, setSelection] = useState<ThemeSelection>('auto');
 
   useEffect(() => {
     let stored: string | null = null;
-    try { stored = localStorage.getItem(THEME_STORAGE_KEY); } catch { /* storage unavailable */ }
-    const initial = isTheme(stored) ? stored : DEFAULT_THEME;
-    setThemeState(initial);
-    applyTheme(initial);
-  }, []);
+    try {
+      stored = localStorage.getItem(THEME_STORAGE_KEY);
+    } catch {
+      /* storage unavailable */
+    }
+    const explicit = normalizeTheme(stored);
+    const nextSel: ThemeSelection = explicit ?? 'auto';
+    setSelection(nextSel);
+    applyTheme(explicit ?? routeDefaultTheme(pathname));
+  }, [pathname]);
 
-  const setTheme = useCallback((t: Theme) => {
-    setThemeState(t);
-    applyTheme(t);
-    try { localStorage.setItem(THEME_STORAGE_KEY, t); } catch { /* ignore */ }
-  }, []);
+  const theme: Theme = selection === 'auto' ? routeDefaultTheme(pathname) : selection;
+
+  const setTheme = useCallback(
+    (next: ThemeSelection) => {
+      setSelection(next);
+      const resolved = next === 'auto' ? routeDefaultTheme(pathname) : next;
+      applyTheme(resolved);
+      try {
+        if (next === 'auto') localStorage.removeItem(THEME_STORAGE_KEY);
+        else localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        /* ignore */
+      }
+    },
+    [pathname]
+  );
 
   const cycleTheme = useCallback(() => {
-    const order = THEMES.map((x) => x.id);
+    const order: Theme[] = ['clinical-light', 'operatory-dark', 'high-contrast'];
     setTheme(order[(order.indexOf(theme) + 1) % order.length]);
   }, [theme, setTheme]);
 
-  const value = useMemo(() => ({ theme, setTheme, cycleTheme }), [theme, setTheme, cycleTheme]);
+  const value = useMemo(() => ({ theme, selection, setTheme, cycleTheme }), [theme, selection, setTheme, cycleTheme]);
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
 
 export function useTheme(): ThemeContextValue {
   const ctx = useContext(ThemeContext);
   if (!ctx) {
-    // Safe fallback so components work outside the provider (tests, error pages)
-    return { theme: DEFAULT_THEME, setTheme: () => {}, cycleTheme: () => {} };
+    return { theme: DEFAULT_THEME, selection: 'auto', setTheme: () => {}, cycleTheme: () => {} };
   }
   return ctx;
 }
 
-/** Small accessible theme selector, drop it in any header. */
+/** Accessible theme selector using semantic tokens. */
 export function ThemeSwitcher({ className = '' }: { className?: string }) {
-  const { theme, setTheme } = useTheme();
+  const { selection, setTheme } = useTheme();
   return (
-    <label className={`inline-flex items-center gap-1.5 text-xs text-slate-300 ${className}`}>
+    <label className={`inline-flex items-center gap-1.5 text-xs text-fg-muted ${className}`}>
       <span className="sr-only">Colour theme</span>
       <select
         aria-label="Colour theme"
-        value={theme}
-        onChange={(e) => setTheme(e.target.value as Theme)}
-        className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200"
+        value={selection}
+        onChange={(e) => setTheme(e.target.value as ThemeSelection)}
+        className="min-h-[40px] bg-surface border border-line rounded-lg px-2.5 py-1.5 text-xs font-medium text-fg focus:outline-none focus:border-accent"
       >
         {THEMES.map((t) => (
-          <option key={t.id} value={t.id}>{t.label}</option>
+          <option key={t.id} value={t.id}>
+            {t.label}
+          </option>
         ))}
       </select>
     </label>
