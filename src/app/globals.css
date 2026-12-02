@@ -222,22 +222,3 @@ a.text-\[9px\], a.text-\[10px\], a.text-\[11px\] {
     scroll-behavior: auto !important;
   }
 }
-
-/* ------------------------------------------------------------------ */
-/* Temporary compatibility layer ONLY for unmigrated /room components   */
-/* (Removed in Batches 2 & 3 once all components use semantic tokens)   */
-/* ------------------------------------------------------------------ */
-:root[data-theme='clinical-light'] :is([class^='bg-slate-950'], [class*=' bg-slate-950']) { background-color: rgb(var(--canvas) / 0.98); }
-:root[data-theme='clinical-light'] :is([class^='bg-slate-900'], [class*=' bg-slate-900']) { background-color: rgb(var(--surface) / 0.98); }
-:root[data-theme='clinical-light'] :is([class^='bg-slate-800'], [class*=' bg-slate-800']) { background-color: rgb(var(--elevated)); }
-:root[data-theme='clinical-light'] :is([class^='text-white'], [class*=' text-white']):not(button[class*='bg-cyan-'], button[class*='bg-rose-'], button[class*='bg-red-'], button[class*='bg-emerald-'], button[class*='bg-amber-']) { color: rgb(var(--fg)); }
-:root[data-theme='clinical-light'] :is([class^='text-slate-100'], [class*=' text-slate-100'], [class^='text-slate-200'], [class*=' text-slate-200']) { color: rgb(var(--fg)); }
-:root[data-theme='clinical-light'] :is([class^='text-slate-300'], [class*=' text-slate-300']) { color: rgb(var(--fg-muted)); }
-:root[data-theme='clinical-light'] :is([class^='text-slate-400'], [class*=' text-slate-400'], [class^='text-slate-500'], [class*=' text-slate-500']) { color: rgb(var(--fg-subtle)); }
-:root[data-theme='clinical-light'] :is([class^='border-slate-800'], [class*=' border-slate-800'], [class^='border-slate-700'], [class*=' border-slate-700']) { border-color: rgb(var(--line)); }
-:root[data-theme='clinical-light'] video { background-color: #000; }
-
-:root[data-theme='high-contrast'] :is([class^='bg-slate-950'], [class*=' bg-slate-950'], [class^='bg-slate-900'], [class*=' bg-slate-900']) { background-color: rgb(0 0 0 / 0.98); }
-:root[data-theme='high-contrast'] :is([class^='bg-slate-800'], [class*=' bg-slate-800'], [class^='bg-slate-700'], [class*=' bg-slate-700']) { background-color: rgb(20 20 20); }
-:root[data-theme='high-contrast'] :is([class^='text-slate-100'], [class*=' text-slate-100'], [class^='text-slate-200'], [class*=' text-slate-200'], [class^='text-slate-300'], [class*=' text-slate-300'], [class^='text-slate-400'], [class*=' text-slate-400'], [class^='text-slate-500'], [class*=' text-slate-500']) { color: rgb(255 255 255); }
-:root[data-theme='high-contrast'] :is([class^='border-slate-800'], [class*=' border-slate-800'], [class^='border-slate-700'], [class*=' border-slate-700']) { border-color: rgb(255 255 255); }

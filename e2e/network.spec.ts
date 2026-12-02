@@ -28,6 +28,7 @@ test('@slow bandwidth monitor shows real metrics under throttling and the forced
   // Settings diagnostics also come from getStats
   await junior.page.getByRole('button', { name: 'Settings', exact: true }).click();
   const diag = junior.page.getByRole('dialog', { name: /settings/i });
+  await diag.getByRole('tab', { name: /diagnostics/i }).click();
   await expect(diag.getByText(/ICE candidate/)).toBeVisible();
   await expect(diag.locator('dd', { hasText: /^(host|srflx|prflx|relay)/ }).first()).toBeVisible({ timeout: 20_000 });
   await junior.page.getByRole('button', { name: /close settings/i }).click();

@@ -37,6 +37,8 @@ import {
   Save,
   X,
   ImagePlus,
+  MousePointer2,
+  PanelRight,
 } from 'lucide-react';
 
 interface FreezeAnnotateStudioProps {
@@ -64,7 +66,7 @@ interface FreezeAnnotateStudioProps {
   onImportImage?: (payload: FreezeFramePayload) => void;
 }
 
-type Tool = 'pen' | 'arrow' | 'circle' | 'rectangle' | 'badge' | 'text';
+type Tool = 'pointer' | 'pen' | 'arrow' | 'circle' | 'rectangle' | 'badge' | 'text';
 
 export function FreezeAnnotateStudio({
   snapshot,
@@ -88,7 +90,8 @@ export function FreezeAnnotateStudio({
   const [badges, setBadges] = useState<DentalBadge[]>(snapshot.annotations?.badges || []);
   const [history, setHistory] = useState<AnnotationHistory>(EMPTY_HISTORY);
 
-  const [isBadgePickerOpen, setIsBadgePickerOpen] = useState(false);
+  const [zoom, setZoom] = useState<1 | 1.5 | 2>(1);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [badgeSystem, setBadgeSystem] = usePreference('toothSystem');
   const [selectedTooth, setSelectedTooth] = useState<ToothInfo | null>(DENTAL_TEETH[4]);
   const [selectedTag, setSelectedTag] = useState<string>('Caries / Decay');
@@ -143,7 +146,7 @@ export function FreezeAnnotateStudio({
       drawStroke(
         ctx,
         {
-          id: 'preview', tool: l.activeTool === 'badge' || l.activeTool === 'text' ? 'pen' : l.activeTool,
+          id: 'preview', tool: l.activeTool === 'badge' || l.activeTool === 'text' || l.activeTool === 'pointer' ? 'pen' : l.activeTool,
           color: l.activeColor, width: l.strokeWidth, points: pts, feedType: snapshot.feedType,
           authorId: currentUserId, authorName: '', authorRole: currentUserRole, timestamp: 0,
         },
@@ -353,15 +356,16 @@ export function FreezeAnnotateStudio({
       type="button"
       onClick={() => {
         setActiveTool(tool);
-        if (tool === 'badge') setIsBadgePickerOpen((o) => !o);
-        else setIsBadgePickerOpen(false);
+        if (tool === 'badge') setInspectorOpen(true);
         extra?.();
       }}
       title={label}
       aria-label={label}
       aria-pressed={activeTool === tool}
-      className={`p-1.5 rounded transition focus-visible:ring-2 focus-visible:ring-cyan-400 ${
-        activeTool === tool ? 'bg-cyan-600 text-white' : 'text-slate-300 hover:text-white'
+      className={`h-9 min-w-[36px] px-2 rounded-lg inline-flex items-center justify-center gap-1 transition-all duration-150 active:scale-[0.97] cursor-pointer ${
+        activeTool === tool
+          ? 'bg-accent text-accent-fg shadow-sm'
+          : 'text-fg-muted hover:text-fg hover:bg-elevated'
       }`}
     >
       {icon}
@@ -371,68 +375,112 @@ export function FreezeAnnotateStudio({
   const canUndo = history.past.length > 0;
   const canRedo = history.future.length > 0;
 
+  const removeBadge = (badgeId: string) => {
+    const nextBadges = badges.filter((b) => b.id !== badgeId);
+    setBadges(nextBadges);
+    emitUpdate(strokes, nextBadges);
+  };
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Freeze and annotate studio"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 backdrop-blur-xl p-4 sm:p-6 animate-fadeIn"
+      className="fixed inset-0 z-50 flex flex-col bg-canvas text-fg animate-fadeIn select-none"
     >
-      <div className="relative flex flex-col w-full max-w-6xl h-full max-h-[92vh] bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center justify-between px-4 py-3 bg-slate-950 border-b border-slate-800">
-          <div className="flex items-center gap-2">
-            <span className="flex h-2.5 w-2.5 rounded-full bg-cyan-400 animate-pulse" />
-            <h2 className="text-sm font-bold text-white tracking-wide uppercase">Freeze & Annotate Studio — {snapshot.feedType}</h2>
-            <span className="text-xs text-slate-300 font-mono">({snapshot.originalWidth}x{snapshot.originalHeight})</span>
-          </div>
-          <div className="flex items-center gap-2">
-            {onImportImage && (
-              <>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
-                  className="hidden"
-                  aria-label="Import local X-ray image"
-                  onChange={(e) => {
-                    void importFile(e.target.files?.[0]);
-                    e.target.value = '';
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={isImporting}
-                  aria-label="Import X-ray or image from this computer"
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 font-semibold text-xs transition focus-visible:ring-2 focus-visible:ring-cyan-400"
-                >
-                  <ImagePlus className="w-4 h-4" /> {isImporting ? 'Importing...' : 'Import X-ray'}
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={handleSave}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs transition shadow-md focus-visible:ring-2 focus-visible:ring-white"
-            >
-              <Save className="w-4 h-4" /> Save to Case Gallery
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close studio"
-              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition focus-visible:ring-2 focus-visible:ring-cyan-400"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
+      {/* Slim 52px Studio Top Bar */}
+      <header className="h-[52px] shrink-0 bg-surface border-b border-line px-3 sm:px-4 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-elevated border border-line text-xs font-semibold text-fg truncate">
+            <span className="w-2 h-2 rounded-full bg-accent live-pulse shrink-0" aria-hidden />
+            <span>Freeze Studio &middot; {snapshot.feedType}</span>
+          </span>
+          <span className="hidden sm:inline text-xs text-fg-subtle font-mono clinical-nums">
+            {snapshot.originalWidth}&times;{snapshot.originalHeight}
+          </span>
         </div>
 
-        {/* Canvas area */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div role="group" aria-label="Image zoom" className="hidden md:inline-flex items-center p-0.5 rounded-lg bg-elevated border border-line">
+            {([1, 1.5, 2] as const).map((z) => (
+              <button
+                key={z}
+                type="button"
+                onClick={() => setZoom(z)}
+                aria-pressed={zoom === z}
+                className={`h-7 px-2 rounded-md text-xs font-mono font-semibold clinical-nums transition cursor-pointer ${
+                  zoom === z ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg'
+                }`}
+              >
+                {Math.round(z * 100)}%
+              </button>
+            ))}
+          </div>
+
+          {onImportImage && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                className="hidden"
+                aria-label="Import local X-ray image"
+                onChange={(e) => {
+                  void importFile(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isImporting}
+                aria-label="Import X-ray or image from this computer"
+                className="h-9 px-3 rounded-xl bg-elevated hover:bg-sunken border border-line text-fg font-semibold text-xs inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+              >
+                <ImagePlus className="w-3.5 h-3.5" aria-hidden />
+                <span className="hidden sm:inline">{isImporting ? 'Importing...' : 'Import X-Ray'}</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSave}
+            className="h-9 px-3.5 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg font-semibold text-xs inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.97] cursor-pointer"
+          >
+            <Save className="w-3.5 h-3.5" aria-hidden />
+            <span>Save to Case Gallery</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setInspectorOpen((v) => !v)}
+            aria-label="Toggle dental inspector rail"
+            aria-pressed={inspectorOpen}
+            className={`lg:hidden h-9 w-9 rounded-xl border inline-flex items-center justify-center transition cursor-pointer ${
+              inspectorOpen ? 'bg-accent-soft border-accent text-accent-soft-fg' : 'bg-elevated border-line text-fg-muted'
+            }`}
+          >
+            <PanelRight className="w-4 h-4" aria-hidden />
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close studio"
+            title="Close (Esc)"
+            className="h-9 w-9 rounded-xl bg-elevated hover:bg-sunken border border-line text-fg-muted hover:text-fg inline-flex items-center justify-center transition-all duration-150 active:scale-[0.97] cursor-pointer"
+          >
+            <X className="w-4 h-4" aria-hidden />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Workstation: Center Canvas + Docked Right Dental Inspector Rail */}
+      <div className="flex-1 min-h-0 flex relative overflow-hidden">
         <div
-          className={`relative flex-1 flex items-center justify-center overflow-hidden bg-black p-2 touch-none ${
-            isDragOver ? 'ring-2 ring-inset ring-cyan-400' : ''
+          className={`relative flex-1 min-w-0 min-h-0 flex items-center justify-center overflow-auto bg-sunken p-4 pb-24 touch-none ${
+            isDragOver ? 'ring-2 ring-inset ring-accent' : ''
           }`}
           style={{ touchAction: 'none' }}
           onDragOver={(e) => {
@@ -448,54 +496,48 @@ export function FreezeAnnotateStudio({
             void importFile(e.dataTransfer.files?.[0]);
           }}
         >
-          <img
-            ref={imageRef}
-            src={snapshot.dataUrl}
-            alt={`${snapshot.feedType} freeze frame`}
-            onLoad={redrawCanvas}
-            className="max-h-full max-w-full object-contain rounded-lg select-none pointer-events-none"
-          />
-          <canvas
-            ref={canvasRef}
-            style={{ touchAction: 'none', position: 'absolute' }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={finishStroke}
-            onPointerCancel={finishStroke}
-            aria-label="Annotation canvas"
-            className="cursor-crosshair z-10 touch-none"
-          />
+          <div
+            className="relative flex items-center justify-center transition-transform duration-150"
+            style={{ transform: `scale(${zoom})`, transformOrigin: 'center center' }}
+          >
+            <img
+              ref={imageRef}
+              src={snapshot.dataUrl}
+              alt={`${snapshot.feedType} freeze frame`}
+              onLoad={redrawCanvas}
+              className="max-h-[calc(100vh-180px)] max-w-full object-contain rounded-lg select-none pointer-events-none"
+            />
+            <canvas
+              ref={canvasRef}
+              style={{ touchAction: 'none', position: 'absolute' }}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={finishStroke}
+              onPointerCancel={finishStroke}
+              aria-label="Annotation canvas"
+              className={`z-10 touch-none ${activeTool === 'pointer' ? 'cursor-default' : 'cursor-crosshair'}`}
+            />
+          </div>
 
           {isDragOver && onImportImage && (
-            <div className="absolute inset-0 z-40 flex items-center justify-center bg-cyan-950/70 text-cyan-100 text-sm font-semibold pointer-events-none">
+            <div className="absolute inset-0 z-40 flex items-center justify-center bg-accent-soft/80 text-fg text-sm font-semibold pointer-events-none">
               Drop a .jpg / .png / .webp radiograph to open it as a new frozen frame
             </div>
           )}
 
           {importError && (
-            <div role="alert" className="absolute top-3 left-1/2 -translate-x-1/2 z-40 max-w-md px-3 py-2 rounded-lg bg-rose-950/90 border border-rose-800 text-rose-100 text-xs flex items-start gap-2">
+            <div role="alert" className="absolute top-3 left-1/2 -translate-x-1/2 z-40 max-w-md px-3.5 py-2 rounded-xl bg-danger-soft border border-danger/50 text-danger text-xs flex items-start gap-2">
               <span>{importError}</span>
-              <button type="button" aria-label="Dismiss error" onClick={() => setImportError(null)}><X className="w-3.5 h-3.5" /></button>
-            </div>
-          )}
-
-          {isBadgePickerOpen && (
-            <div className="absolute top-4 left-4 z-30">
-              <ToothBadgeTool
-                system={badgeSystem}
-                selectedTooth={selectedTooth}
-                selectedTag={selectedTag}
-                onSelectTooth={(t) => setSelectedTooth(t)}
-                onSelectTag={(tag) => setSelectedTag(tag)}
-                onToggleSystem={() => setBadgeSystem(badgeSystem === 'FDI' ? 'Universal' : 'FDI')}
-              />
+              <button type="button" aria-label="Dismiss error" onClick={() => setImportError(null)}>
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
           {textPromptPos && (
             <div
-              className="absolute z-30 bg-slate-900 border border-slate-700 p-2 rounded-lg shadow-xl flex gap-1.5"
-              style={{ left: `calc(${textPromptPos.x * 100}% - 0px)`, top: `${textPromptPos.y * 100}%`, transform: 'translate(0, -50%)' }}
+              className="animate-popoverIn absolute z-30 bg-surface border border-line p-2 rounded-xl shadow-xl flex gap-1.5"
+              style={{ left: `${textPromptPos.x * 100}%`, top: `${textPromptPos.y * 100}%`, transform: 'translate(0, -50%)' }}
             >
               <input
                 type="text"
@@ -506,95 +548,161 @@ export function FreezeAnnotateStudio({
                 value={textValue}
                 onChange={(e) => setTextValue(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleAddText()}
-                className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-cyan-500"
+                className="bg-canvas border border-line rounded-lg px-2.5 py-1 text-xs text-fg focus:outline-none focus:border-accent"
               />
-              <button type="button" onClick={handleAddText} className="px-2 py-1 bg-cyan-600 text-white rounded text-xs font-semibold">
+              <button type="button" onClick={handleAddText} className="px-3 py-1 bg-accent text-accent-fg rounded-lg text-xs font-semibold cursor-pointer">
                 Add
               </button>
             </div>
           )}
+
+          {/* Floating Glassmorphic Bottom Studio Toolbar */}
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 lg:left-[calc(50%-160px)] z-30 max-w-[calc(100vw-1.5rem)] overflow-x-auto">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-surface/90 backdrop-blur-xl border border-line shadow-lg text-xs">
+              <div role="toolbar" aria-label="Annotation tools" className="flex items-center gap-0.5">
+                {toolBtn('pointer', 'Pointer / Pan', <MousePointer2 className="w-4 h-4" />)}
+                {toolBtn('arrow', 'Pointer arrow', <MoveRight className="w-4 h-4" />)}
+                {toolBtn('pen', 'Freehand pen', <Pen className="w-4 h-4" />)}
+                {toolBtn('circle', 'Circle', <Circle className="w-4 h-4" />)}
+                {toolBtn('rectangle', 'Rectangle', <Square className="w-4 h-4" />)}
+                {toolBtn(
+                  'badge',
+                  'Dental tooth badge',
+                  <span className="flex items-center gap-1 px-0.5">
+                    <Tag className="w-4 h-4" />
+                    <span className="font-mono font-bold text-xs clinical-nums">
+                      {badgeSystem === 'FDI' ? selectedTooth?.fdi || '14' : `#${selectedTooth?.universal || '5'}`}
+                    </span>
+                  </span>
+                )}
+                {toolBtn('text', 'Text callout', <Type className="w-4 h-4" />)}
+              </div>
+
+              <span className="w-px h-6 bg-line" aria-hidden />
+
+              <div className="flex items-center gap-1.5" role="group" aria-label="Annotation colour">
+                {['#14b8a6', '#ef4444', '#f59e0b', '#10b981', '#ffffff'].map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => setActiveColor(c)}
+                    aria-label={`Colour ${c}`}
+                    aria-pressed={activeColor === c}
+                    style={{ backgroundColor: c }}
+                    className={`w-5 h-5 rounded-full border border-line transition cursor-pointer ${
+                      activeColor === c ? 'ring-2 ring-accent scale-110' : 'opacity-80 hover:opacity-100'
+                    }`}
+                  />
+                ))}
+              </div>
+
+              <label className="hidden sm:flex items-center gap-1.5 text-fg-muted pl-1">
+                <span className="text-[11px]">Size</span>
+                <input
+                  type="range"
+                  min="1"
+                  max="8"
+                  value={strokeWidth}
+                  onChange={(e) => setStrokeWidth(parseInt(e.target.value, 10))}
+                  className="w-14 accent-teal-500 cursor-pointer"
+                />
+              </label>
+
+              <span className="w-px h-6 bg-line" aria-hidden />
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={doUndo}
+                  disabled={!canUndo}
+                  title="Undo (Ctrl/Cmd+Z)"
+                  aria-label="Undo (Ctrl+Z)"
+                  className="h-9 px-2.5 rounded-lg bg-elevated hover:bg-sunken disabled:opacity-40 text-fg inline-flex items-center gap-1 transition active:scale-[0.97] cursor-pointer"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Undo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={doRedo}
+                  disabled={!canRedo}
+                  title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+                  aria-label="Redo (Ctrl+Y)"
+                  className="h-9 px-2.5 rounded-lg bg-elevated hover:bg-sunken disabled:opacity-40 text-fg inline-flex items-center gap-1 transition active:scale-[0.97] cursor-pointer"
+                >
+                  <Redo2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Redo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearAll}
+                  title="Clear all annotations"
+                  aria-label="Clear all annotations"
+                  className="h-9 px-2.5 rounded-lg bg-danger-soft hover:bg-danger/20 text-danger inline-flex items-center gap-1 transition active:scale-[0.97] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Clear</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
-        {/* Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-slate-950 border-t border-slate-800 text-xs">
-          <div role="toolbar" aria-label="Annotation tools" className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
-            {toolBtn('arrow', 'Pointer arrow', <MoveRight className="w-4 h-4" />)}
-            {toolBtn('pen', 'Freehand pen', <Pen className="w-4 h-4" />)}
-            {toolBtn('circle', 'Circle', <Circle className="w-4 h-4" />)}
-            {toolBtn('rectangle', 'Rectangle', <Square className="w-4 h-4" />)}
-            {toolBtn(
-              'badge',
-              'Dental tooth badge',
-              <span className="flex items-center gap-1 px-1">
-                <Tag className="w-4 h-4" />
-                <span className="font-mono font-bold text-xs">
-                  {badgeSystem === 'FDI' ? selectedTooth?.fdi || '14' : `#${selectedTooth?.universal || '5'}`}
-                </span>
-              </span>,
-            )}
-            {toolBtn('text', 'Text callout', <Type className="w-4 h-4" />)}
-          </div>
-
-          <div className="flex items-center gap-1.5" role="group" aria-label="Annotation colour">
-            {['#06b6d4', '#ef4444', '#f59e0b', '#10b981', '#ffffff'].map((c) => (
-              <button
-                key={c}
-                type="button"
-                onClick={() => setActiveColor(c)}
-                aria-label={`Colour ${c}`}
-                aria-pressed={activeColor === c}
-                style={{ backgroundColor: c }}
-                className={`w-5 h-5 rounded-full transition focus-visible:ring-2 focus-visible:ring-cyan-300 ${
-                  activeColor === c ? 'ring-2 ring-white scale-110' : 'opacity-80 hover:opacity-100'
-                }`}
-              />
-            ))}
-          </div>
-
-          <label className="flex items-center gap-2 text-slate-300">
-            <span className="text-xs">Thickness:</span>
-            <input
-              type="range"
-              min="1"
-              max="8"
-              value={strokeWidth}
-              onChange={(e) => setStrokeWidth(parseInt(e.target.value, 10))}
-              className="w-16 accent-cyan-500 cursor-pointer"
+        {/* Docked Right-Hand Dental Inspector Rail (300px) */}
+        {inspectorOpen && (
+          <aside
+            aria-label="Dental inspector rail"
+            className="w-[320px] shrink-0 bg-surface border-l border-line flex flex-col overflow-y-auto p-3.5 space-y-4 fixed inset-y-[52px] right-0 z-30 lg:static lg:inset-auto shadow-2xl lg:shadow-none"
+          >
+            <ToothBadgeTool
+              system={badgeSystem}
+              selectedTooth={selectedTooth}
+              selectedTag={selectedTag}
+              onSelectTooth={(t) => {
+                setSelectedTooth(t);
+                setActiveTool('badge');
+              }}
+              onSelectTag={(tag) => {
+                setSelectedTag(tag);
+                setActiveTool('badge');
+              }}
+              onToggleSystem={() => setBadgeSystem(badgeSystem === 'FDI' ? 'Universal' : 'FDI')}
             />
-          </label>
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={doUndo}
-              disabled={!canUndo}
-              title="Undo (Ctrl/Cmd+Z)"
-              aria-label="Undo (Ctrl+Z)"
-              className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-slate-200 rounded-lg transition border border-slate-800 focus-visible:ring-2 focus-visible:ring-cyan-400"
-            >
-              <Undo2 className="w-3.5 h-3.5" /> Undo
-            </button>
-            <button
-              type="button"
-              onClick={doRedo}
-              disabled={!canRedo}
-              title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
-              aria-label="Redo (Ctrl+Y)"
-              className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-slate-200 rounded-lg transition border border-slate-800 focus-visible:ring-2 focus-visible:ring-cyan-400"
-            >
-              <Redo2 className="w-3.5 h-3.5" /> Redo
-            </button>
-            <button
-              type="button"
-              onClick={handleClearAll}
-              title="Clear all annotations (undoable)"
-              aria-label="Clear all annotations"
-              className="flex items-center gap-1 px-2.5 py-1.5 bg-rose-950/40 hover:bg-rose-900/60 text-rose-200 rounded-lg transition border border-rose-900/40 focus-visible:ring-2 focus-visible:ring-rose-400"
-            >
-              <Trash2 className="w-3.5 h-3.5" /> Clear
-            </button>
-          </div>
-        </div>
+            <div className="pt-3 border-t border-line space-y-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
+                Placed Markings ({badges.length})
+              </h3>
+              {badges.length === 0 ? (
+                <p className="text-xs text-fg-subtle">
+                  Select a tooth &amp; condition above, then click on the image to place a badge.
+                </p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {badges.map((b) => (
+                    <li
+                      key={b.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-elevated border border-line text-xs"
+                    >
+                      <span className="truncate">
+                        <strong className="font-mono clinical-nums text-fg">#{b.toothNumber}</strong>{' '}
+                        <span className="text-fg-muted">{b.conditionTag}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => removeBadge(b.id)}
+                        aria-label={`Remove tooth badge ${b.toothNumber}`}
+                        className="p-1 rounded text-fg-subtle hover:text-danger transition cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </aside>
+        )}
       </div>
     </div>
   );

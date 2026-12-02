@@ -6,7 +6,6 @@ import {
   Copy,
   Check,
   Smartphone,
-  ShieldCheck,
   X,
   RefreshCw,
   Unplug,
@@ -102,7 +101,14 @@ export function MobilePairingModal({
     }
     let cancelled = false;
     import('qrcode')
-      .then((mod) => (mod.default ?? mod).toDataURL(selectedUrl, { width: 260, margin: 2, errorCorrectionLevel: 'M', color: { dark: '#0f172a', light: '#ffffff' } }))
+      .then((mod) =>
+        (mod.default ?? mod).toDataURL(selectedUrl, {
+          width: 260,
+          margin: 2,
+          errorCorrectionLevel: 'M',
+          color: { dark: '#0f172a', light: '#ffffff' },
+        }),
+      )
       .then((u) => !cancelled && setQrDataUrl(u))
       .catch((e) => console.error('Failed to generate QR code', e));
     return () => {
@@ -139,96 +145,110 @@ export function MobilePairingModal({
     mobileStatus?.charging ? BatteryCharging : level == null ? BatteryMedium : level < 0.2 ? BatteryLow : level < 0.6 ? BatteryMedium : BatteryFull;
   const lowBattery = level != null && level < 0.2 && !mobileStatus?.charging;
   const btn =
-    'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300';
+    'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-accent';
   const loading = isGenerating || busy === 'gen';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-fadeIn">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+    >
       <div
         ref={ref}
         role="dialog"
         aria-modal="true"
         aria-labelledby="pairing-title"
         tabIndex={-1}
-        className="relative w-full max-w-md max-h-[95vh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-6 text-slate-100"
+        className="relative w-full max-w-md max-h-[95vh] overflow-y-auto bg-surface border border-line rounded-2xl shadow-2xl p-6 text-fg animate-popoverIn"
       >
         <button
           type="button"
           onClick={onClose}
           aria-label="Close mobile pairing"
-          className="absolute top-4 right-4 p-1.5 text-slate-400 hover:text-white rounded-lg bg-slate-800 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+          className="absolute top-4 right-4 p-1.5 text-fg-muted hover:text-fg rounded-lg hover:bg-elevated transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
         >
-          <X className="w-5 h-5" />
+          <X className="w-4 h-4" aria-hidden="true" />
         </button>
 
         <div className="flex items-center gap-3 mb-4 pr-10">
-          <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-400">
-            <Smartphone className="w-6 h-6" aria-hidden="true" />
+          <div className="p-2.5 rounded-xl bg-accent-soft border border-accent/25 text-accent">
+            <Smartphone className="w-5 h-5" aria-hidden="true" />
           </div>
           <div>
-            <h3 id="pairing-title" className="text-base font-bold text-white">
+            <h3 id="pairing-title" className="text-base font-semibold text-fg">
               Connect mobile companion camera
             </h3>
-            <p className="text-xs text-slate-400">Scan with iPhone or Android. The code works once and expires.</p>
+            <p className="text-xs text-fg-muted">Single-use pairing code for iPhone or Android.</p>
           </div>
         </div>
 
         {/* Mobile live status */}
         {isMobileConnected && (
-          <div className="flex flex-wrap items-center gap-2 mb-3 text-xs">
-            <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-emerald-800 bg-emerald-950/50 text-emerald-200 font-semibold">
-              <span className="w-2 h-2 rounded-full bg-emerald-400" aria-hidden="true" /> Phone connected
+          <div className="flex flex-wrap items-center gap-2 mb-4 text-xs">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-success/30 bg-success-soft text-success font-medium">
+              <span className="w-2 h-2 rounded-full bg-success live-pulse" aria-hidden="true" /> Phone connected
             </span>
             {mobileStatus && (
               <>
                 <span
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border ${
-                    lowBattery ? 'border-rose-800 bg-rose-950/50 text-rose-200' : 'border-slate-700 bg-slate-950 text-slate-300'
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border clinical-nums ${
+                    lowBattery ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-sunken text-fg-muted'
                   }`}
                 >
-                  <BatteryIcon className="w-4 h-4" aria-hidden="true" />
+                  <BatteryIcon className="w-3.5 h-3.5" aria-hidden="true" />
                   {level != null ? `${Math.round(level * 100)}%` : 'Battery n/a'}
                   {mobileStatus.charging ? ' · charging' : lowBattery ? ' · low' : ''}
                 </span>
                 <span
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border ${
-                    mobileStatus.wakeLockActive ? 'border-slate-700 bg-slate-950 text-slate-300' : 'border-amber-800 bg-amber-950/50 text-amber-200'
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${
+                    mobileStatus.wakeLockActive ? 'border-line bg-sunken text-fg-muted' : 'border-warning/30 bg-warning-soft text-warning'
                   }`}
                   title="Screen wake lock keeps the phone awake during procedures"
                 >
-                  <Sun className="w-4 h-4" aria-hidden="true" />
-                  {mobileStatus.wakeLockActive ? 'Screen kept awake' : 'Screen may sleep'}
+                  <Sun className="w-3.5 h-3.5" aria-hidden="true" />
+                  {mobileStatus.wakeLockActive ? 'Screen awake' : 'Screen may sleep'}
                 </span>
               </>
             )}
           </div>
         )}
 
-        {/* QR */}
-        <div className="relative flex flex-col items-center justify-center bg-white p-4 rounded-xl shadow-inner mb-3">
+        {/* White-framed QR card */}
+        <div className="relative flex flex-col items-center justify-center bg-white p-4 rounded-xl border border-line shadow-sm mb-3">
           {qrDataUrl && pairing ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
               src={qrDataUrl}
               alt="Mobile pairing QR code"
-              className={`w-56 h-56 select-none transition ${expired ? 'opacity-20 blur-sm' : ''}`}
+              className={`w-52 h-52 select-none transition ${expired ? 'opacity-20 blur-sm' : ''}`}
             />
           ) : (
-            <div className="w-56 h-56 flex items-center justify-center text-slate-400">
-              {loading ? <Loader2 className="w-10 h-10 motion-safe:animate-spin" aria-label="Generating code" /> : <QrCode className="w-12 h-12" aria-hidden="true" />}
+            <div className="w-52 h-52 flex items-center justify-center text-slate-400">
+              {loading ? (
+                <Loader2 className="w-9 h-9 motion-safe:animate-spin" aria-label="Generating code" />
+              ) : (
+                <QrCode className="w-11 h-11" aria-hidden="true" />
+              )}
             </div>
           )}
           {expired && (
-            <span className="absolute inset-0 flex items-center justify-center text-sm font-bold text-slate-800">Code expired</span>
+            <span className="absolute inset-0 flex items-center justify-center text-sm font-semibold text-slate-900">Code expired</span>
           )}
-          <span className="text-xs font-mono text-slate-600 mt-1" role="timer" aria-live="off">
+          <span className="text-xs font-mono clinical-nums text-slate-600 mt-1.5" role="timer" aria-live="off">
             {!pairing ? 'No active pairing code' : expired ? 'Expired' : `Expires in ${formatDuration(remaining)}`}
           </span>
         </div>
 
+        {/* 3 plain numbered steps */}
+        <ol className="bg-sunken/60 border border-line rounded-xl p-3.5 mb-3 text-xs text-fg-muted space-y-1.5 list-decimal list-inside">
+          <li>Open the camera app on your phone.</li>
+          <li>Scan the QR code above to open the companion viewfinder.</li>
+          <li>Allow camera access to start streaming into this room.</li>
+        </ol>
+
         {pairing && pairing.lanUrls.length > 0 && (
           <div className="mb-3">
-            <p className="text-xs text-slate-400 mb-1">Phone cannot open the link? Try a local-network address:</p>
+            <p className="text-[11px] text-fg-subtle mb-1.5">Alternate local network addresses:</p>
             <div className="flex flex-wrap gap-1.5">
               {[pairing.url, ...pairing.lanUrls.filter((u) => u !== pairing.url)].map((u) => {
                 let host = u;
@@ -243,8 +263,10 @@ export function MobilePairingModal({
                     type="button"
                     onClick={() => setSelectedUrl(u)}
                     aria-pressed={selectedUrl === u}
-                    className={`px-2 py-1 rounded-md border text-xs font-mono focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 ${
-                      selectedUrl === u ? 'bg-cyan-600 border-cyan-400 text-white' : 'bg-slate-950 border-slate-700 text-slate-300 hover:bg-slate-800'
+                    className={`px-2 py-1 rounded-md border text-xs font-mono transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                      selectedUrl === u
+                        ? 'bg-accent border-accent text-accent-fg'
+                        : 'bg-sunken border-line text-fg-muted hover:text-fg hover:bg-elevated'
                     }`}
                   >
                     {host}
@@ -255,35 +277,29 @@ export function MobilePairingModal({
           </div>
         )}
 
-        <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg mb-3 text-xs text-slate-300 space-y-1">
-          <div className="flex items-center gap-1.5 text-cyan-400 font-semibold">
-            <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-            <span>On the phone</span>
-          </div>
-          <p className="leading-relaxed">
-            Scan, open the link and allow camera access. On a local network with a self-signed certificate tap <strong>Advanced</strong> then{' '}
-            <strong>Proceed</strong>.
-          </p>
-        </div>
-
         {(error || actionError) && (
-          <p role="alert" className="mb-3 text-xs text-rose-300">
+          <p role="alert" className="mb-3 text-xs text-danger">
             {error || actionError}
           </p>
         )}
 
-        <div className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-lg p-2 mb-3">
+        <div className="flex items-center gap-2 bg-sunken border border-line rounded-xl p-1.5 mb-3">
           <input
             type="text"
             readOnly
             aria-label="Pairing link"
             value={pairing ? selectedUrl : ''}
             placeholder="Generating link…"
-            className="flex-1 min-w-0 bg-transparent text-xs text-slate-300 font-mono truncate focus:outline-none px-1"
+            className="flex-1 min-w-0 bg-transparent text-xs text-fg-muted font-mono truncate focus:outline-none px-2"
           />
-          <button type="button" onClick={handleCopy} disabled={!pairing || expired} className={`${btn} bg-cyan-600 hover:bg-cyan-500 text-white`}>
-            {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied ? 'Copied' : 'Copy'}
+          <button
+            type="button"
+            onClick={handleCopy}
+            disabled={!pairing || expired}
+            className={`${btn} bg-accent hover:bg-accent-hover text-accent-fg`}
+          >
+            {copied ? <Check className="w-3.5 h-3.5" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
+            {copied ? 'Copied' : 'Copy link'}
           </button>
         </div>
 
@@ -292,17 +308,18 @@ export function MobilePairingModal({
             type="button"
             onClick={() => run('gen', onGenerate)}
             disabled={loading || busy === 'revoke'}
-            className={`${btn} bg-slate-800 hover:bg-slate-700 text-slate-100`}
+            className={`${btn} bg-elevated hover:bg-sunken text-fg border border-line`}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" /> Regenerate
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" /> Refresh code
           </button>
           <button
             type="button"
             onClick={() => run('revoke', onRevoke)}
             disabled={(!pairing && !isMobileConnected) || busy !== null}
-            className={`${btn} bg-rose-950/60 hover:bg-rose-900/70 text-rose-200 border border-rose-800`}
+            aria-label="Revoke / unpair mobile"
+            className={`${btn} bg-danger-soft hover:bg-danger/20 text-danger border border-danger/30`}
           >
-            <Unplug className="w-3.5 h-3.5" aria-hidden="true" /> Revoke / Unpair mobile
+            <Unplug className="w-3.5 h-3.5" aria-hidden="true" /> Unpair mobile
           </button>
         </div>
       </div>

@@ -307,10 +307,12 @@ function VideoViewportImpl({
       className={`relative group bg-sunken border rounded-xl overflow-hidden flex items-center justify-center transition-all duration-200 select-none ${
         isCssFullscreen
           ? 'fixed inset-0 z-[9999] w-screen h-screen bg-black rounded-none border-none'
+          : isSpeaking && !isAudioMuted
+          ? 'w-full h-full border-accent ring-2 ring-accent/40'
           : isPrimary
           ? 'w-full h-full border-line'
           : 'w-full aspect-video border-line hover:border-accent/70 cursor-pointer'
-      } ${isSpeaking && !isAudioMuted ? 'ring-2 ring-accent' : ''}`}
+      }`}
       onClick={!isPrimary && onSwapFocus ? onSwapFocus : undefined}
     >
       {/* Persistent <video>: never unmounted, only hidden, so there is no black flash on swap/resume. */}

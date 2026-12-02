@@ -149,19 +149,19 @@ function CameraPreview({
 
   return (
     <div className="shrink-0 w-32">
-      <div className="relative w-32 h-24 rounded-lg overflow-hidden bg-slate-950 border border-slate-700 flex items-center justify-center">
+      <div className="relative w-32 h-24 rounded-lg overflow-hidden bg-sunken border border-line flex items-center justify-center">
         <video ref={videoRef} muted playsInline autoPlay className={`w-full h-full object-cover ${status === 'live' ? 'block' : 'hidden'}`} />
         {status !== 'live' && (
-          <div className="flex flex-col items-center gap-1 text-slate-500 text-xs text-center px-1">
+          <div className="flex flex-col items-center gap-1 text-fg-subtle text-xs text-center px-1">
             <VideoOff className="w-5 h-5" aria-hidden="true" />
             {status === 'loading' ? 'Opening…' : status === 'error' ? 'No preview' : 'No device'}
           </div>
         )}
         {status === 'live' && isShared && (
-          <span className="absolute top-1 left-1 px-1.5 rounded bg-emerald-950/90 text-emerald-300 text-xs font-semibold">LIVE</span>
+          <span className="absolute top-1 left-1 px-1.5 rounded bg-media-scrim text-media-fg text-[10px] font-semibold">LIVE</span>
         )}
       </div>
-      <p className="mt-1 text-xs font-mono text-slate-400 text-center min-h-[1rem]" aria-live="off">
+      <p className="mt-1 text-xs font-mono clinical-nums text-fg-muted text-center min-h-[1rem]" aria-live="off">
         {readout}
       </p>
     </div>
@@ -249,12 +249,12 @@ export function IntraoralCamManager({
         aria-modal="true"
         aria-labelledby="devices-title"
         tabIndex={-1}
-        className="relative w-full max-w-2xl max-h-[95vh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-6 text-slate-100"
+        className="relative w-full max-w-2xl max-h-[95vh] overflow-y-auto bg-surface border border-line rounded-2xl shadow-2xl p-6 text-fg animate-popoverIn"
       >
-        <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-800">
+        <div className="flex items-center justify-between pb-3 mb-4 border-b border-line">
           <div className="flex items-center gap-2">
-            <Camera className="w-5 h-5 text-cyan-400" aria-hidden="true" />
-            <h3 id="devices-title" className="text-base font-bold text-white">
+            <Camera className="w-5 h-5 text-accent" aria-hidden="true" />
+            <h3 id="devices-title" className="text-base font-semibold text-fg">
               Camera, microphone &amp; speaker setup
             </h3>
           </div>
@@ -263,7 +263,7 @@ export function IntraoralCamManager({
               type="button"
               onClick={onRefreshDevices}
               title="Scan for newly connected USB devices"
-              className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-fg bg-elevated hover:bg-sunken border border-line rounded-lg transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" /> Re-scan USB
             </button>
@@ -271,7 +271,7 @@ export function IntraoralCamManager({
               type="button"
               onClick={onClose}
               aria-label="Close device settings"
-              className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              className="p-1.5 rounded-lg text-fg-muted hover:text-fg hover:bg-elevated transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               <X className="w-4 h-4" />
             </button>
@@ -279,10 +279,10 @@ export function IntraoralCamManager({
         </div>
 
         {usbContentionWarning && (
-          <div role="alert" className="flex items-start gap-2.5 bg-amber-950/40 border border-amber-800/60 p-3 rounded-xl mb-4 text-xs text-amber-200">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <div role="alert" className="flex items-start gap-2.5 bg-warning-soft border border-warning/30 p-3 rounded-xl mb-4 text-xs text-fg">
+            <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
             <div>
-              <span className="font-semibold text-amber-300">USB 2.0 bus constraint: </span>
+              <span className="font-semibold text-warning">USB 2.0 bus constraint: </span>
               {usbContentionWarning}
             </div>
           </div>
@@ -296,7 +296,7 @@ export function IntraoralCamManager({
               type="button"
               onClick={swap}
               disabled={!selectedIntraoralId && !selectedWebcamId}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-100 disabled:opacity-40 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-line bg-elevated hover:bg-sunken text-xs font-medium text-fg disabled:opacity-40 transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" /> Swap cameras
             </button>
@@ -305,17 +305,17 @@ export function IntraoralCamManager({
           {renderCameraRow('Clinician / face webcam', 'Room & ergonomics', selectedWebcamId, onSelectWebcam, selectedIntraoralId, 'intraoral', 'web')}
 
           {sameDevice && (
-            <p role="alert" className="text-xs text-amber-300">
+            <p role="alert" className="text-xs text-warning">
               The same camera is selected twice. Pick a different device for one of the views.
             </p>
           )}
 
           {(audioDevices.length > 0 || speakerDevices.length > 0) && (
-            <div className="pt-4 border-t border-slate-800 space-y-4">
+            <div className="pt-4 border-t border-line space-y-4">
               {audioDevices.length > 0 && onSelectAudio && (
                 <div>
-                  <label htmlFor="mic-select" className="flex items-center gap-1.5 font-semibold text-slate-200 mb-1.5 text-xs">
-                    <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" /> Microphone
+                  <label htmlFor="mic-select" className="flex items-center gap-1.5 font-medium text-fg mb-1.5 text-xs">
+                    <Mic className="w-3.5 h-3.5 text-success" aria-hidden="true" /> Microphone
                   </label>
                   <select id="mic-select" value={selectedAudioId} onChange={(e) => onSelectAudio(e.target.value)} className={FIELD}>
                     {audioDevices.map((d) => (
@@ -330,8 +330,8 @@ export function IntraoralCamManager({
 
               {speakerSelectionSupported && speakerDevices.length > 0 && onSelectSpeaker && (
                 <div>
-                  <label htmlFor="speaker-select" className="flex items-center gap-1.5 font-semibold text-slate-200 mb-1.5 text-xs">
-                    <Volume2 className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" /> Speaker / headset output
+                  <label htmlFor="speaker-select" className="flex items-center gap-1.5 font-medium text-fg mb-1.5 text-xs">
+                    <Volume2 className="w-3.5 h-3.5 text-accent" aria-hidden="true" /> Speaker / headset output
                   </label>
                   <div className="flex gap-2">
                     <select id="speaker-select" value={selectedSpeakerId} onChange={(e) => onSelectSpeaker(e.target.value)} className={FIELD}>
@@ -346,7 +346,7 @@ export function IntraoralCamManager({
                       <button
                         type="button"
                         onClick={onPlayTestChime}
-                        className="shrink-0 px-3 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                        className="shrink-0 px-3 rounded-lg border border-line bg-elevated hover:bg-sunken text-xs font-medium text-fg transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                       >
                         Test
                       </button>
@@ -358,11 +358,11 @@ export function IntraoralCamManager({
           )}
         </div>
 
-        <div className="mt-6 pt-4 border-t border-slate-800 flex justify-end">
+        <div className="mt-6 pt-4 border-t border-line flex justify-end">
           <button
             type="button"
             onClick={onClose}
-            className="px-5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs transition shadow focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+            className="px-5 py-2 rounded-lg bg-accent hover:bg-accent-hover text-accent-fg font-medium text-xs transition active:scale-[0.97] shadow focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             Apply &amp; close
           </button>

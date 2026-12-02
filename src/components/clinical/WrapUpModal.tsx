@@ -67,19 +67,22 @@ export function WrapUpModal({
   const Item = ({ ok, children }: { ok: boolean; children: React.ReactNode }) => (
     <li className="flex items-start gap-2 text-sm">
       {ok ? (
-        <CheckCircle2 className="w-4 h-4 mt-0.5 text-emerald-400 shrink-0" aria-hidden="true" />
+        <CheckCircle2 className="w-4 h-4 mt-0.5 text-success shrink-0" aria-hidden="true" />
       ) : (
-        <AlertTriangle className="w-4 h-4 mt-0.5 text-amber-400 shrink-0" aria-hidden="true" />
+        <AlertTriangle className="w-4 h-4 mt-0.5 text-warning shrink-0" aria-hidden="true" />
       )}
-      <span className={ok ? 'text-slate-300' : 'text-amber-100'}>{children}</span>
+      <span className={ok ? 'text-fg-muted' : 'text-fg'}>{children}</span>
     </li>
   );
 
   const btn =
-    'inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300';
+    'inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-accent';
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+      onMouseDown={(e) => e.target === e.currentTarget && !busy && onCancel()}
+    >
       <div
         ref={ref}
         role="dialog"
@@ -87,26 +90,26 @@ export function WrapUpModal({
         aria-labelledby="wrapup-title"
         aria-describedby="wrapup-desc"
         tabIndex={-1}
-        className="relative w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-6 text-slate-100"
+        className="relative w-full max-w-md bg-surface border border-line rounded-2xl shadow-2xl p-6 text-fg animate-popoverIn"
       >
         <button
           type="button"
           onClick={onCancel}
           disabled={!!busy}
           aria-label="Cancel and return to consultation"
-          className="absolute top-4 right-4 p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+          className="absolute top-4 right-4 p-1.5 rounded-lg text-fg-muted hover:text-fg hover:bg-elevated transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
         >
           <X className="w-4 h-4" />
         </button>
-        <h2 id="wrapup-title" className="text-lg font-bold text-white">
+        <h2 id="wrapup-title" className="text-lg font-semibold text-fg">
           End consultation?
         </h2>
-        <p id="wrapup-desc" className="text-sm text-slate-400 mt-1">
-          Session duration <strong className="text-slate-100 font-mono">{formatDuration(sessionDurationSeconds)}</strong>. Review what is
+        <p id="wrapup-desc" className="text-sm text-fg-muted mt-1">
+          Session duration <strong className="text-fg font-mono clinical-nums">{formatDuration(sessionDurationSeconds)}</strong>. Review what is
           still unsaved before you leave.
         </p>
 
-        <ul className="mt-4 space-y-2 bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+        <ul className="mt-4 space-y-2 bg-sunken/60 border border-line rounded-xl p-3.5">
           <Item ok={snapshotCount === 0 || unexported === 0}>
             {snapshotCount === 0
               ? 'No snapshots captured'
@@ -128,7 +131,7 @@ export function WrapUpModal({
             type="button"
             disabled={!!busy || snapshotCount === 0}
             onClick={() => run('pdf', onExportPdf)}
-            className={`${btn} bg-cyan-600 hover:bg-cyan-500 text-white`}
+            className={`${btn} bg-accent hover:bg-accent-hover text-accent-fg`}
           >
             {busy === 'pdf' ? <Loader2 className="w-4 h-4 motion-safe:animate-spin" /> : <FileDown className="w-4 h-4" />}
             Export final PDF report
@@ -138,7 +141,7 @@ export function WrapUpModal({
               type="button"
               disabled={!!busy}
               onClick={() => run('rec', onStopRecording)}
-              className={`${btn} bg-rose-600 hover:bg-rose-500 text-white`}
+              className={`${btn} bg-[#DC2626] hover:bg-[#B91C1C] text-white`}
             >
               {busy === 'rec' ? <Loader2 className="w-4 h-4 motion-safe:animate-spin" /> : <Save className="w-4 h-4" />}
               Save recording
@@ -146,36 +149,36 @@ export function WrapUpModal({
           )}
         </div>
 
-        <label className="mt-4 flex items-start gap-2.5 text-sm text-slate-300 cursor-pointer">
+        <label className="mt-4 flex items-start gap-2.5 text-sm text-fg-muted cursor-pointer">
           <input
             type="checkbox"
             checked={clearData}
             onChange={(e) => setClearData(e.target.checked)}
-            className="mt-0.5 w-4 h-4 accent-cyan-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+            className="mt-0.5 w-4 h-4 accent-[rgb(var(--accent))] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           />
           <span>
-            <span className="flex items-center gap-1.5 font-semibold text-slate-100">
-              <Trash2 className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" /> End &amp; clear local case data
+            <span className="flex items-center gap-1.5 font-medium text-fg">
+              <Trash2 className="w-3.5 h-3.5 text-danger" aria-hidden="true" /> End &amp; clear local case data
             </span>
-            <span className="text-xs text-slate-400">Removes snapshots, notes and chat stored on this computer (shared clinic PCs).</span>
+            <span className="text-xs text-fg-muted">Removes snapshots, notes and chat stored on this computer (shared clinic PCs).</span>
           </span>
         </label>
 
         {error && (
-          <p role="alert" className="mt-3 text-xs text-rose-300">
+          <p role="alert" className="mt-3 text-xs text-danger">
             {error}
           </p>
         )}
 
-        <div className="mt-5 pt-4 border-t border-slate-800 flex justify-end gap-2">
-          <button type="button" onClick={onCancel} disabled={!!busy} className={`${btn} bg-slate-800 hover:bg-slate-700 text-slate-200`}>
+        <div className="mt-5 pt-4 border-t border-line flex justify-end gap-2">
+          <button type="button" onClick={onCancel} disabled={!!busy} className={`${btn} bg-elevated hover:bg-sunken text-fg border border-line`}>
             Cancel
           </button>
           <button
             type="button"
             disabled={!!busy}
             onClick={() => run('end', () => onConfirmEnd(clearData))}
-            className={`${btn} bg-rose-700 hover:bg-rose-600 text-white`}
+            className={`${btn} bg-[#DC2626] hover:bg-[#B91C1C] text-white`}
           >
             {busy === 'end' && <Loader2 className="w-4 h-4 motion-safe:animate-spin" />}
             Confirm end consultation

@@ -131,6 +131,7 @@ export default function LobbyPage() {
       storeRoomToken(res.roomId, res.token);
       setCreated({ roomId: res.roomId, token: res.token, inviteUrl: res.inviteUrl });
       toast.toast({
+        id: 'room-created',
         title: 'Consultation room created',
         description: 'Copy the specialist invite link below.',
         variant: 'success',
@@ -301,7 +302,7 @@ export default function LobbyPage() {
                       </div>
                     </div>
 
-                    <button type="button" onClick={() => router.push(`/room/${created.roomId}`)} className={PRIMARY_BTN}>
+                    <button type="button" onClick={() => { toast.dismiss('room-created'); router.push(`/room/${created.roomId}`); }} className={PRIMARY_BTN}>
                       <span>Enter consultation room</span>
                       <ArrowRight className="w-4 h-4" aria-hidden />
                     </button>

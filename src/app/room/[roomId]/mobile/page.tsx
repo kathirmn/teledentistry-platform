@@ -654,22 +654,26 @@ export default function MobileCompanionPage() {
   // ---------------------------------------------------------------------
   if (phase === 'init') {
     return (
-      <main id="main" className="flex-1 min-h-screen flex items-center justify-center bg-black text-slate-200">
-        <p className="text-sm" role="status">Connecting to clinic...</p>
+      <main id="main" className="flex-1 min-h-screen flex items-center justify-center bg-canvas text-fg">
+        <p className="text-sm text-fg-muted" role="status">Connecting to clinic...</p>
       </main>
     );
   }
 
   if (phase === 'unpaired' || phase === 'revoked') {
     return (
-      <main id="main" className="flex-1 min-h-screen flex items-center justify-center p-5 bg-black text-white overflow-y-auto">
-        <div className="w-full max-w-sm text-center space-y-4">
-          {phase === 'revoked' ? <ScanLine className="w-12 h-12 text-amber-400 mx-auto" aria-hidden /> : <QrCode className="w-12 h-12 text-cyan-400 mx-auto" aria-hidden />}
-          <h1 className="text-lg font-bold">{phase === 'revoked' ? 'Phone unpaired' : 'Scan a fresh QR code'}</h1>
-          <p className="text-sm text-slate-300" role="status">
+      <main id="main" className="flex-1 min-h-screen flex items-center justify-center p-5 bg-canvas text-fg overflow-y-auto">
+        <div className="w-full max-w-sm rounded-2xl border border-line bg-surface p-6 text-center shadow-xl space-y-4 animate-popoverIn">
+          <div className={`w-12 h-12 mx-auto rounded-2xl flex items-center justify-center border ${
+            phase === 'revoked' ? 'bg-warning-soft border-warning/30 text-warning' : 'bg-accent-soft border-accent/25 text-accent'
+          }`}>
+            {phase === 'revoked' ? <ScanLine className="w-6 h-6" aria-hidden /> : <QrCode className="w-6 h-6" aria-hidden />}
+          </div>
+          <h1 className="text-lg font-semibold text-fg">{phase === 'revoked' ? 'Phone unpaired' : 'Scan a fresh QR code'}</h1>
+          <p className="text-sm text-fg-muted" role="status">
             {revokedMsg || 'Scan a fresh QR code from the clinic PC to connect this phone as a camera.'}
           </p>
-          <p className="text-xs text-slate-400">On the clinic PC open the room, choose &quot;Pair mobile camera&quot; and scan the new code.</p>
+          <p className="text-xs text-fg-subtle">On the clinic PC open the room, choose &quot;Mobile&quot; and scan the new code.</p>
           <ConsentNotice variant="mobile" className="text-left" />
         </div>
       </main>
@@ -682,23 +686,23 @@ export default function MobileCompanionPage() {
   const lowBatt = battery && battery.level < LOW_BATTERY && !battery.charging;
 
   return (
-    <main id="main" className="relative w-full h-full min-h-screen bg-black flex flex-col justify-between overflow-hidden text-white select-none">
+    <main id="main" className="relative w-full h-full min-h-screen bg-black flex flex-col justify-between overflow-hidden text-media-fg select-none">
       <div className="relative z-20 flex items-center justify-between p-4 bg-gradient-to-b from-black/80 to-transparent">
-        <div className="flex items-center gap-2">
-          <span className={`w-3 h-3 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-500'}`} aria-hidden />
+        <div className="flex items-center gap-2.5 bg-media-scrim backdrop-blur-md border border-media-border px-3 py-1.5 rounded-full">
+          <span className={`w-2.5 h-2.5 rounded-full ${isConnected ? 'bg-emerald-400 live-pulse' : 'bg-rose-500'}`} aria-hidden />
           <div>
-            <h1 className="text-xs font-black tracking-wider uppercase text-cyan-400">Mobile Companion Camera</h1>
-            <p className="text-xs text-slate-300 font-mono">Room: {roomId}</p>
+            <h1 className="text-[11px] font-semibold tracking-wide uppercase text-media-fg">Mobile Companion</h1>
+            <p className="text-[11px] text-media-fg-muted font-mono leading-tight">Room {roomId}</p>
           </div>
         </div>
         <div className="flex items-center gap-1.5">
           {battery && (
-            <span className={`flex items-center gap-1 px-2 py-1 rounded-full border text-xs font-mono ${lowBatt ? 'bg-amber-950/80 border-amber-600 text-amber-300' : 'bg-slate-900/80 border-slate-700 text-slate-200'}`} aria-label={`Battery ${Math.round(battery.level * 100)} percent${battery.charging ? ', charging' : ''}`}>
+            <span className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-mono clinical-nums backdrop-blur-md ${lowBatt ? 'bg-amber-950/80 border-amber-500/60 text-amber-300' : 'bg-media-scrim border-media-border text-media-fg'}`} aria-label={`Battery ${Math.round(battery.level * 100)} percent${battery.charging ? ', charging' : ''}`}>
               <BatteryLow className="w-3.5 h-3.5" aria-hidden />{Math.round(battery.level * 100)}%{battery.charging ? '+' : ''}
             </span>
           )}
-          <span className="flex items-center gap-1.5 bg-slate-900/80 px-2.5 py-1 rounded-full border border-slate-700 text-xs font-mono" role="status">
-            {isConnected ? <Wifi className="w-3.5 h-3.5 text-cyan-400" aria-hidden /> : <WifiOff className="w-3.5 h-3.5 text-rose-400" aria-hidden />}
+          <span className="flex items-center gap-1.5 bg-media-scrim backdrop-blur-md px-2.5 py-1 rounded-full border border-media-border text-xs font-mono text-media-fg" role="status">
+            {isConnected ? <Wifi className="w-3.5 h-3.5 text-emerald-400" aria-hidden /> : <WifiOff className="w-3.5 h-3.5 text-rose-400" aria-hidden />}
             <span>{isConnected ? 'ONLINE' : 'CONNECTING'}</span>
           </span>
         </div>
@@ -714,11 +718,11 @@ export default function MobileCompanionPage() {
       >
         <video ref={videoRef} autoPlay playsInline muted aria-label="Camera viewfinder" className="w-full h-full object-cover" />
         <div className="absolute top-20 left-4 right-4 z-20 flex flex-wrap gap-2 pointer-events-none">
-          <span className="bg-black/60 backdrop-blur-md px-3 py-1 rounded-lg border border-slate-700/60 text-xs text-slate-200 font-medium" role="status">{videoStatus}</span>
-          <span className={`bg-black/60 backdrop-blur-md px-3 py-1 rounded-lg border text-xs font-medium ${wakeLockActive ? 'border-emerald-700 text-emerald-300' : 'border-slate-700/60 text-slate-300'}`}>
+          <span className="bg-media-scrim backdrop-blur-md px-3 py-1 rounded-full border border-media-border text-xs text-media-fg font-medium" role="status">{videoStatus}</span>
+          <span className={`bg-media-scrim backdrop-blur-md px-3 py-1 rounded-full border text-xs font-medium ${wakeLockActive ? 'border-emerald-500/50 text-emerald-300' : 'border-media-border text-media-fg-muted'}`}>
             {wakeLockSupported ? (wakeLockActive ? 'Screen stays awake' : 'Screen may lock') : 'Wake lock unsupported'}
           </span>
-          {zc && zoom > zc.min + 0.01 && <span className="bg-black/60 px-3 py-1 rounded-lg border border-slate-700/60 text-xs text-cyan-300 font-mono">{zoom.toFixed(1)}x</span>}
+          {zc && zoom > zc.min + 0.01 && <span className="bg-media-scrim backdrop-blur-md px-3 py-1 rounded-full border border-media-border text-xs text-media-fg font-mono clinical-nums">{zoom.toFixed(1)}×</span>}
         </div>
         {camError && (
           <div className="absolute inset-x-4 top-36 z-30 max-w-sm mx-auto">
