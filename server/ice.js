@@ -8,14 +8,19 @@ const GOOGLE_STUN = [
 ];
 
 /**
- * ICE server provider. Order: Xirsys (TLS verified, cached 10 min) -> coturn REST shared secret ->
- * static TURN -> Google STUN. Returns { iceServers, ttlSeconds }.
+ * ICE server provider. Order: Xirsys (TLS verified) -> coturn REST shared secret -> static TURN -> Google STUN.
+ * Xirsys: single-flight fetch (concurrent callers share one promise), stale-while-revalidate cache
+ * (fresh for cacheMs; after that the stale copy is served instantly while ONE background refresh runs),
+ * and a short failure back-off so an outage does not make every join wait on a 5s timeout.
+ * Returns { iceServers, ttlSeconds }.
  */
-function createIceService({ config, logger, fetchImpl = globalThis.fetch }) {
-  const CACHE_MS = 10 * 60 * 1000;
+function createIceService({ config, logger, fetchImpl = globalThis.fetch, metrics = null, now = Date.now, cacheMs = 10 * 60 * 1000, failBackoffMs = 15_000 }) {
   let cache = null; // { servers, fetchedAt }
   let inflight = null;
   let lastXirsysOk = null; // null = never tried
+  let lastFailAt = -Infinity;
+  const okC = metrics && metrics.xirsysFetch.child('success');
+  const failC = metrics && metrics.xirsysFetch.child('failure');
 
   async function fetchXirsys() {
     const x = config.xirsys;
@@ -35,14 +40,13 @@ function createIceService({ config, logger, fetchImpl = globalThis.fetch }) {
     return list;
   }
 
-  async function getXirsys() {
-    const now = Date.now();
-    if (cache && now - cache.fetchedAt < CACHE_MS) return cache;
+  function refresh() {
     if (!inflight) {
       inflight = fetchXirsys()
         .then((servers) => {
-          cache = { servers, fetchedAt: Date.now() };
+          cache = { servers, fetchedAt: now() };
           lastXirsysOk = true;
+          if (okC) okC.inc();
           const hasTls443 = servers.some((s) => [].concat(s.urls || s.url || []).some((u) => /^turns:.*:443\?transport=tcp/.test(u)));
           logger.info({ count: servers.length, hasTls443 }, 'xirsys ice servers fetched');
           if (!hasTls443) logger.warn('Xirsys response has no turns:...:443?transport=tcp entry; strict firewalls may fail');
@@ -50,6 +54,8 @@ function createIceService({ config, logger, fetchImpl = globalThis.fetch }) {
         })
         .catch((err) => {
           lastXirsysOk = false;
+          lastFailAt = now();
+          if (failC) failC.inc();
           logger.warn({ err: err.message }, 'xirsys fetch failed');
           return cache; // stale cache if any
         })
@@ -58,6 +64,18 @@ function createIceService({ config, logger, fetchImpl = globalThis.fetch }) {
         });
     }
     return inflight;
+  }
+
+  async function getXirsys() {
+    const t = now();
+    if (cache && t - cache.fetchedAt < cacheMs) return cache;
+    if (cache) {
+      // stale-while-revalidate: answer immediately, refresh in the background (single flight)
+      if (!inflight && t - lastFailAt >= failBackoffMs) refresh();
+      return cache;
+    }
+    if (!inflight && lastXirsysOk === false && t - lastFailAt < failBackoffMs) return null; // recently failed, no cache: use fallback
+    return refresh();
   }
 
   function coturn(label) {
@@ -80,7 +98,7 @@ function createIceService({ config, logger, fetchImpl = globalThis.fetch }) {
     if (config.xirsys) {
       const c = await getXirsys();
       if (c) {
-        const age = Math.floor((Date.now() - c.fetchedAt) / 1000);
+        const age = Math.floor((now() - c.fetchedAt) / 1000);
         return { iceServers: c.servers, ttlSeconds: Math.max(60, config.xirsys.credentialTtlSeconds - age) };
       }
     }

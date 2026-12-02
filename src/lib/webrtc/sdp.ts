@@ -2,14 +2,38 @@
  * Pure SDP / codec helpers (unit-testable, no DOM access).
  */
 
-/** Lower = preferred. AV1 > H.264 > VP9 > VP8 > everything else (rtx/red/fec keep relative order). */
-export function videoCodecPriority(mimeOrName: string): number {
+/**
+ * Default video codec order: H.264 first (hardware encode/decode on most clinic PCs), then VP9, AV1 (software
+ * encode is CPU-heavy on low-end machines) and VP8. Override with NEXT_PUBLIC_VIDEO_CODEC_PREFERENCE, e.g. "av1,h264,vp9,vp8".
+ */
+export const DEFAULT_CODEC_ORDER: readonly string[] = ['h264', 'vp9', 'av1', 'vp8'];
+const KNOWN_CODECS = new Set(['h264', 'vp9', 'av1', 'vp8']);
+
+/** Parses a comma/space separated codec list. Unknown names are dropped, duplicates removed, missing codecs appended in default order. */
+export function parseCodecPreference(raw: string | undefined | null): string[] {
+  const out: string[] = [];
+  for (const part of (raw ?? '').toLowerCase().split(/[\s,;|]+/)) {
+    const name = part === 'avc' || part === 'avc1' ? 'h264' : part === 'vp09' ? 'vp9' : part === 'av01' ? 'av1' : part;
+    if (KNOWN_CODECS.has(name) && !out.includes(name)) out.push(name);
+  }
+  if (out.length === 0) return [...DEFAULT_CODEC_ORDER];
+  for (const c of DEFAULT_CODEC_ORDER) if (!out.includes(c)) out.push(c);
+  return out;
+}
+
+let configuredOrder: string[] | null = null;
+function activeOrder(): string[] {
+  // NEXT_PUBLIC_* is inlined by Next at build time; the literal access below is required for that
+  return (configuredOrder ??= parseCodecPreference(process.env.NEXT_PUBLIC_VIDEO_CODEC_PREFERENCE));
+}
+
+/** Lower = preferred. Unlisted codecs (rtx/red/fec/ulpfec...) sort last, keeping their relative order. */
+export function videoCodecPriority(mimeOrName: string, order: readonly string[] = activeOrder()): number {
   const m = mimeOrName.toLowerCase();
-  if (m.includes('av1')) return 1;
-  if (m.includes('h264')) return 2;
-  if (m.includes('vp9')) return 3;
-  if (m.includes('vp8')) return 4;
-  return 10;
+  const key = m.includes('av1') ? 'av1' : m.includes('h264') ? 'h264' : m.includes('vp9') ? 'vp9' : m.includes('vp8') ? 'vp8' : null;
+  if (!key) return 10;
+  const i = order.indexOf(key);
+  return i < 0 ? 9 : i + 1;
 }
 
 /** Stable sort of RTCRtpCodec capabilities by preference. Does not mutate the input. */
@@ -30,13 +54,13 @@ export interface SdpMungeOptions {
 const DEFAULTS: Required<SdpMungeOptions> = {
   opusFec: true,
   opusDtx: true,
-  opusMaxAverageBitrate: 32000,
+  opusMaxAverageBitrate: 40000,
   reorderVideoCodecs: true,
 };
 
 /**
  * - Forces Opus in-band FEC, DTX and a max average bitrate (adds an fmtp line if the SDP has none).
- * - Re-orders the m=video payload types so AV1 / H.264 / VP9 / VP8 come first (stable; rtx etc. trail).
+ * - Re-orders the m=video payload types so the preferred codecs (H.264 / VP9 / AV1 / VP8 by default) come first (stable; rtx etc. trail).
  * Idempotent. Returns the input untouched when it is empty.
  */
 export function mungeSdpForCodecsAndAudio(sdp: string, options: SdpMungeOptions = {}): string {

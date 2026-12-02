@@ -4,6 +4,7 @@
 #   DATABASE_URL=postgres://teledentistry:teledentistry@localhost:5432/teledentistry
 #   TURN_URLS=turn:localhost:3478?transport=udp,turn:localhost:3478?transport=tcp
 #   TURN_SHARED_SECRET=dev-turn-shared-secret
+# Optional ops vars for local testing: METRICS_TOKEN=dev-metrics-token-1234 ADMIN_API_KEY=<32+ chars> ROOM_IDLE_TTL_MINUTES=30
 services:
   postgres:
     image: postgres:16-alpine

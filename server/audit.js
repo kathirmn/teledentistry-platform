@@ -79,6 +79,8 @@ function createAudit({ config, logger, Pool } = {}) {
         [r.roomId]
       );
       await pool.query('INSERT INTO room_participants (room_id, participant_id, role) VALUES ($1,$2,$3)', [r.roomId, r.actorId, r.role]);
+    } else if (r.event === 'session_ended' && r.roomId) {
+      await pool.query("UPDATE consultation_rooms SET status='ended', ended_at=now() WHERE id=$1", [r.roomId]);
     } else if (r.event === 'user_left' && r.roomId && r.actorId) {
       await pool.query(
         'UPDATE room_participants SET left_at = now() WHERE id = (SELECT id FROM room_participants WHERE room_id=$1 AND participant_id=$2 AND left_at IS NULL ORDER BY id DESC LIMIT 1)',
@@ -87,9 +89,36 @@ function createAudit({ config, logger, Pool } = {}) {
     }
   }
 
+  const EXPORT_BATCH = 2000;
+  /** Async generator over audit rows (keyset pagination by id, bounded memory). Filters: from/to (Date), roomId. */
+  async function* exportRows({ from, to, roomId, limit = 50_000 } = {}) {
+    if (!pool) throw new Error('audit database not configured');
+    let lastId = 0;
+    let sent = 0;
+    while (sent < limit) {
+      const where = ['id > $1'];
+      const args = [lastId];
+      if (from) { args.push(from); where.push(`ts >= $${args.length}`); }
+      if (to) { args.push(to); where.push(`ts <= $${args.length}`); }
+      if (roomId) { args.push(roomId); where.push(`room_id = $${args.length}`); }
+      args.push(Math.min(EXPORT_BATCH, limit - sent));
+      const { rows } = await pool.query(
+        `SELECT id, ts, event, room_id, actor_id, role, ip_hash, meta FROM audit_logs WHERE ${where.join(' AND ')} ORDER BY id LIMIT $${args.length}`,
+        args
+      );
+      if (!rows.length) return;
+      for (const row of rows) yield row;
+      sent += rows.length;
+      lastId = rows[rows.length - 1].id;
+      if (rows.length < EXPORT_BATCH) return;
+    }
+  }
+
   return {
     init,
     record,
+    exportRows,
+    hasDb: () => Boolean(pool),
     hashIp,
     async health() {
       if (!pool) return 'disabled';

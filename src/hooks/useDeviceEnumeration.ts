@@ -203,7 +203,7 @@ export function useDeviceEnumeration() {
               deviceId: { exact: deviceId },
               width: { ideal: 1920 },
               height: { ideal: 1080 },
-              frameRate: { ideal: 20 },
+              frameRate: { ideal: 30 },
             },
             // Intraoral Ladder 2: 720p if 1080p saturated USB bus
             {
@@ -230,7 +230,7 @@ export function useDeviceEnumeration() {
               deviceId: { exact: deviceId },
               width: { ideal: 1280 },
               height: { ideal: 720 },
-              frameRate: { ideal: 15 },
+              frameRate: { ideal: 24 },
             },
             // Webcam Ladder 2: 480p standard VGA (native to USB 2.0 PC cameras like 1908:2311)
             {

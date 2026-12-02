@@ -16,7 +16,7 @@ const newId = (prefix) => `${prefix}-${crypto.randomUUID()}`;
 
 /**
  * HS256 JWT service for room / invite / pairing tokens (see src/lib/protocol.ts).
- *  - room:    {kind,roomId,role,name,sub,jti,exp[,pe]}   12h. `pe` (pairing epoch) only on mobile-cam tokens.
+ *  - room:    {kind,roomId,role,name,sub,jti,exp,re[,pe]}   12h. `re` = room epoch (bumped when the consultation is ended). `pe` (pairing epoch) only on mobile-cam tokens.
  *  - invite:  {kind,roomId,role:'senior-doctor',jti,exp}  24h, multi-use.
  *  - pairing: {kind,roomId,pe,jti,exp}                     5min, single use (jti consumed in room store).
  */
@@ -53,8 +53,8 @@ function createTokenService(config) {
   return {
     TokenError,
     newParticipantId: () => newId('p'),
-    signRoom: ({ roomId, role, name, sub, pe }) =>
-      sign('room', { roomId, role, name, ...(pe !== undefined ? { pe } : {}) }, ttl.room, { sub }),
+    signRoom: ({ roomId, role, name, sub, pe, re = 0 }) =>
+      sign('room', { roomId, role, name, re, ...(pe !== undefined ? { pe } : {}) }, ttl.room, { sub }),
     signInvite: ({ roomId }) => sign('invite', { roomId, role: 'senior-doctor' }, ttl.invite),
     signPairing: ({ roomId, pe }) => sign('pairing', { roomId, pe }, ttl.pairing),
     verifyRoom: async (token) => {

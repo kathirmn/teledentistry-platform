@@ -13,7 +13,7 @@ import {
   type StatsSnapshot,
   type TierState,
 } from '@/lib/webrtc/stats';
-import { pausedFeedsForTier, worseTier } from '@/lib/webrtc/sender-params';
+import { INITIAL_CPU_STATE, nextCpuState, pausedFeedsForTier, worseTier, type CpuState, type CpuStep } from '@/lib/webrtc/sender-params';
 
 // Pure helpers re-exported for unit tests / other modules
 export { computeTier, parseStatsReport, mergeSamples } from '@/lib/webrtc/stats';
@@ -36,7 +36,7 @@ export interface UseBandwidthMonitorProps {
   /** From useWebRTC().getPeerConnections */
   getPeerConnections: () => MonitorPeerSource[];
   /** From useWebRTC().applySenderTier: called whenever the effective tier changes. */
-  applySenderTier?: (tier: LowBandwidthTier) => void;
+  applySenderTier?: (tier: LowBandwidthTier, cpuStep?: CpuStep) => void;
   /** Tier reported by the remote side (useWebRTC().remoteTier); the sender follows the worse of both. */
   remoteTier?: LowBandwidthTier;
   /** Called with the LOCAL measured/forced tier only (wire to broadcastTier). */
@@ -66,10 +66,26 @@ const DEFAULT_STATS: NetworkHealthStats = {
   forcedLowBandwidth: false,
 };
 
+const roundOrNull = (v: number | null): number | null => (v === null || !Number.isFinite(v) ? v : Math.round(v));
+
+/** Display values are rounded, so tiny jitter must not re-render the room every 2 s. */
+function sameMetrics(a: LiveMetrics, b: LiveMetrics): boolean {
+  return (
+    a.rttMs === b.rttMs &&
+    a.packetLossPercent === b.packetLossPercent &&
+    a.uplinkKbps === b.uplinkKbps &&
+    a.sentKbps === b.sentKbps &&
+    a.fps === b.fps &&
+    a.qualityLimitationReason === b.qualityLimitationReason
+  );
+}
+
 export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remoteTier = 'optimal', onTierChange, socket }: UseBandwidthMonitorProps) {
   const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
   const [localTier, setLocalTier] = useState<LowBandwidthTier>('optimal');
-  const [forcedTier, setForcedTierState] = useState<LowBandwidthTier | null>(null);
+  const [forcedTier, setForcedTier_] = useState<LowBandwidthTier | null>(null);
+  const [cpuStep, setCpuStep] = useState<CpuStep>(0);
+  const cpuStateRef = useRef<CpuState>({ ...INITIAL_CPU_STATE });
 
   const cbRef = useRef({ getPeerConnections, applySenderTier, onTierChange, socket });
   cbRef.current = { getPeerConnections, applySenderTier, onTierChange, socket };
@@ -87,8 +103,8 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
 
   // Apply encoder parameters whenever the effective tier changes (also covers remote + manual overrides)
   useEffect(() => {
-    cbRef.current.applySenderTier?.(effectiveTier);
-  }, [effectiveTier]);
+    cbRef.current.applySenderTier?.(effectiveTier, cpuStep);
+  }, [effectiveTier, cpuStep]);
 
   const commitLocalTier = useCallback((tier: LowBandwidthTier) => {
     if (tier === localTierRef.current) return;
@@ -117,7 +133,9 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
           connectedTicksRef.current = 0;
           historyRef.current = [];
           tierStateRef.current = { ...INITIAL_TIER_STATE };
-          setMetrics(null);
+          setMetrics((m) => (m === null ? m : null));
+          cpuStateRef.current = { ...INITIAL_CPU_STATE };
+          setCpuStep(0);
           if (!forcedRef.current) commitLocalTier('optimal');
           return;
         }
@@ -146,14 +164,18 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
         historyRef.current = result.history;
 
         const live: LiveMetrics = {
-          rttMs: result.averaged?.rttMs ?? merged.rttMs,
-          packetLossPercent: result.averaged?.lossPercent ?? merged.lossPercent,
-          uplinkKbps: result.averaged?.uplinkKbps ?? null,
+          rttMs: roundOrNull(result.averaged?.rttMs ?? merged.rttMs),
+          packetLossPercent: Math.round((result.averaged?.lossPercent ?? merged.lossPercent) * 10) / 10,
+          uplinkKbps: roundOrNull(result.averaged?.uplinkKbps ?? null),
           sentKbps: merged.sentKbps,
           fps: merged.fps,
           qualityLimitationReason: merged.qualityLimitationReason,
         };
-        setMetrics(live);
+        setMetrics((prev) => (prev && sameMetrics(prev, live) ? prev : live));
+        const cpuReason = parsed.some((x) => x?.cpuLimited) ? 'cpu' : merged.qualityLimitationReason === 'none' ? 'none' : 'other';
+        const cpuNext = nextCpuState(cpuStateRef.current, cpuReason, Date.now());
+        cpuStateRef.current = cpuNext;
+        setCpuStep(cpuNext.step);
         if (!forcedRef.current) commitLocalTier(result.state.tier);
 
         const now = Date.now();
@@ -185,7 +207,7 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
   const setForcedTier = useCallback(
     (tier: LowBandwidthTier | null) => {
       forcedRef.current = tier;
-      setForcedTierState(tier);
+      setForcedTier_(tier);
       if (tier) {
         localTierRef.current = tier;
         setLocalTier(tier);
@@ -229,6 +251,8 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
     activeTier: forcedTier ?? localTier,
     /** Worse of local and remote tier: what the encoders actually run at */
     effectiveTier,
+    /** CPU-adaptive step currently applied on top of the tier (0 = none) */
+    cpuStep,
     forcedTier,
     setForcedTier,
     toggleForcedLowBandwidth,

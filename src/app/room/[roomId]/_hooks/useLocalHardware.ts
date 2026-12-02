@@ -89,6 +89,8 @@ export function useLocalHardware({ role, devices, isAudioMuted, setWebcamStream,
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
+            channelCount: { ideal: 1 },
+            sampleRate: { ideal: 48000 },
           },
           video: false,
         });
@@ -202,8 +204,8 @@ export function useLocalHardware({ role, devices, isAudioMuted, setWebcamStream,
           }
           const targetDocId = selectedWebcamId || (videoDevicesRef.current[0]?.deviceId ?? undefined);
           const docConstraints: MediaStreamConstraints = targetDocId
-            ? { video: { deviceId: { ideal: targetDocId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }
-            : { video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false };
+            ? { video: { deviceId: { ideal: targetDocId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } }, audio: false }
+            : { video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } }, audio: false };
           const docCam = await navigator.mediaDevices.getUserMedia(docConstraints);
           if (mounted) adoptWebcam(docCam);
           else stopMediaStream(docCam);

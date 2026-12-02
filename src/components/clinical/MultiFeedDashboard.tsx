@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   VideoFeedType,
   ParticipantRole,
@@ -60,7 +60,12 @@ export interface MultiFeedDashboardProps {
   onPrimaryCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
 }
 
-export function MultiFeedDashboard({
+const NO_STROKES: TelestrationStroke[] = [];
+const NO_PAUSES: Partial<Record<VideoFeedType, FeedPauseReason>> = {};
+const NO_FLAGS: Partial<Record<ViewportFeedType, boolean>> = {};
+const NO_METRICS: Partial<Record<ViewportFeedType, FeedLinkMetrics>> = {};
+
+function MultiFeedDashboardImpl({
   currentUserRole,
   currentUserId,
   currentUserName,
@@ -71,15 +76,15 @@ export function MultiFeedDashboard({
   screenStream = null,
   screenLabel = 'Shared Screen / Radiograph',
   onBroadcastStroke,
-  externalStrokes = [],
+  externalStrokes = NO_STROKES,
   onTriggerSnapshot,
   onTriggerScreenSnapshot,
   networkStats,
   isMobileBackgrounded = false,
-  pausedFeeds = {},
-  speakingFeeds = {},
-  mutedFeeds = {},
-  feedMetrics = {},
+  pausedFeeds = NO_PAUSES,
+  speakingFeeds = NO_FLAGS,
+  mutedFeeds = NO_FLAGS,
+  feedMetrics = NO_METRICS,
   isModalOpen = false,
   autoFocusScreen = true,
   onFocusChange,
@@ -102,6 +107,17 @@ export function MultiFeedDashboard({
   useEffect(() => {
     onFocusChange?.(effectivePrimary);
   }, [effectivePrimary, onFocusChange]);
+
+  // Stable per-feed callbacks (latest props via ref) so memoized viewports do not re-render on unrelated updates
+  const latest = useRef({ onTriggerSnapshot, onTriggerScreenSnapshot });
+  latest.current = { onTriggerSnapshot, onTriggerScreenSnapshot };
+  const handlers = useMemo(() => {
+    const mk = (t: ViewportFeedType) => ({
+      swap: () => setPrimaryFeedType(t),
+      snap: () => (t === 'screen' ? latest.current.onTriggerScreenSnapshot?.() : latest.current.onTriggerSnapshot(t)),
+    });
+    return { intraoral: mk('intraoral'), webcam: mk('webcam'), mobile: mk('mobile'), 'senior-cam': mk('senior-cam'), screen: mk('screen') } as const;
+  }, []);
 
   useFootPedalHotkey({
     onTriggerSnapshot: () => {
@@ -141,7 +157,7 @@ export function MultiFeedDashboard({
       currentUserRole={currentUserRole}
       currentUserId={currentUserId}
       currentUserName={currentUserName}
-      onSwapFocus={isPrimary ? undefined : () => setPrimaryFeedType(feed.type)}
+      onSwapFocus={isPrimary ? undefined : handlers[feed.type].swap}
       onBroadcastStroke={onBroadcastStroke}
       externalStrokes={externalStrokes}
       pausedReason={feed.pausedReason}
@@ -151,11 +167,7 @@ export function MultiFeedDashboard({
       isAudioMuted={mutedFeeds[feed.type] ?? false}
       bitrateKbps={feedMetrics[feed.type]?.bitrateKbps ?? null}
       packetLossPercent={feedMetrics[feed.type]?.packetLossPercent ?? null}
-      onSnapshot={
-        feed.type === 'screen'
-          ? onTriggerScreenSnapshot
-          : () => onTriggerSnapshot(feed.type as VideoFeedType)
-      }
+      onSnapshot={feed.type === 'screen' && !onTriggerScreenSnapshot ? undefined : handlers[feed.type].snap}
     />
   );
 
@@ -181,3 +193,5 @@ export function MultiFeedDashboard({
     </div>
   );
 }
+
+export const MultiFeedDashboard = React.memo(MultiFeedDashboardImpl);

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RecordingStatePayload } from '../lib/protocol';
 import type { ParticipantRole } from '../lib/webrtc-types';
-import { Compositor } from '../lib/recording/compositor';
+import type { Compositor } from '../lib/recording/compositor';
 import { PRESETS, TIMESLICE_MS, buildFileName, pickCodec } from '../lib/recording/codecs';
 import { createSink, triggerDownload, buildDeliverable, STORE_CLEANUP_DELAY_MS, UserCancelledError, type RecordingSink } from '../lib/recording/sinks';
 import { listStoredSessions, openChunkStore } from '../lib/recording/opfs-store';
@@ -231,7 +231,8 @@ export function useLocalRecorder(options: UseLocalRecorderOptions): UseLocalReco
       if (startOpts.mode === 'raw') {
         videoTrack = o.intraoralStream!.getVideoTracks().find((t) => t.readyState === 'live')!;
       } else {
-        compositor = new Compositor({
+        const { Compositor: CompositorImpl } = await import('../lib/recording/compositor');
+        compositor = new CompositorImpl({
           width: cfg.width, height: cfg.height, fps: cfg.fps,
           mode: startOpts.mode,
           roomId: o.roomId,

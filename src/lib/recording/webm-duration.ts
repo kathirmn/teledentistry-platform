@@ -1,5 +1,3 @@
-import fixWebmDuration from 'fix-webm-duration';
-
 /** Above this size we skip header patching (it needs the whole file in memory). */
 export const MAX_PATCH_BYTES = 1.5 * 1024 * 1024 * 1024;
 
@@ -18,6 +16,7 @@ export async function patchWebmDuration(blob: Blob, durationMs: number): Promise
       log(`skipping duration patch: file is ${(blob.size / 1024 ** 3).toFixed(2)} GB (>= 1.5 GB)`);
       return blob;
     }
+    const fixWebmDuration = (await import('fix-webm-duration')).default;
     const fixed = await fixWebmDuration(blob, durationMs, { logger: false });
     return fixed && fixed.size > 0 ? fixed : blob;
   } catch (e) {
