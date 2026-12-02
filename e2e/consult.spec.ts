@@ -29,12 +29,15 @@ test.describe('two-party consultation', () => {
     await junior.page.getByRole('textbox', { name: /message as/i }).fill('reply from junior');
     await junior.page.getByRole('button', { name: /send message/i }).click();
     await expect(senior.page.locator('[aria-label="Chat messages"]')).toContainText('reply from junior');
-    await junior.page.getByRole('button', { name: /close chat/i }).click();
-    await senior.page.getByRole('button', { name: /close chat/i }).click();
+    await junior.page.getByRole('button', { name: /close workspace dock/i }).click();
+    await senior.page.getByRole('button', { name: /close workspace dock/i }).click();
 
     // --- live telestration: senior draws on the intraoral viewport, junior's overlay gets pixels
-    // Fake device = one camera, so the junior's feed arrives as the webcam. Focus it, then draw.
-    await senior.page.getByRole('button', { name: /make clinician.*primary view/i }).click();
+    // With Smart Auto-Stage, the active webcam feed may already be primary; focus it if it's in the dock.
+    const swapClinician = senior.page.getByRole('button', { name: /make clinician.*primary view/i });
+    if (await swapClinician.isVisible().catch(() => false)) {
+      await swapClinician.click();
+    }
     const sFeed = senior.page.locator('[data-feed="webcam"]').first();
     await sFeed.hover();
     const tele = sFeed.getByRole('button', { name: /telestration o(n|ff)/i });
@@ -72,10 +75,10 @@ test.describe('two-party consultation', () => {
 
     for (const p of [junior, senior]) {
       await p.page.getByRole('button', { name: /case files/i }).first().click();
-      const drawer = p.page.getByRole('dialog', { name: /case documentation gallery/i }).or(p.page.getByLabel('Case documentation gallery'));
+      const drawer = p.page.getByLabel('Case documentation gallery');
       await expect(drawer).toBeVisible();
       await expect(drawer.getByRole('button', { name: /open snapshot 2/i })).toBeVisible({ timeout: 15_000 });
-      await p.page.getByRole('button', { name: /close case gallery/i }).click();
+      await p.page.getByRole('button', { name: /close workspace dock/i }).click();
     }
 
     // --- persistence: reload junior, snapshots survive
@@ -83,7 +86,7 @@ test.describe('two-party consultation', () => {
     await expect(junior.page.getByRole('button', { name: /end consultation/i })).toBeVisible({ timeout: 30_000 });
     await junior.page.getByRole('button', { name: /case files/i }).first().click();
     await expect(junior.page.getByRole('button', { name: /open snapshot 2/i })).toBeVisible({ timeout: 15_000 });
-    await junior.page.getByRole('button', { name: /close case gallery/i }).click();
+    await junior.page.getByRole('button', { name: /close workspace dock/i }).click();
 
     // --- security: second senior on the same invite is rejected (invite single-use / seat taken)
     const intruder = await newPeer(browser);

@@ -25,7 +25,7 @@ export function Odontogram({ snapshots, system, onSystemChange, className = '' }
   const findings = useMemo(() => orderedFindings(summary), [summary]);
 
   const renderRow = (row: string[], label: string) => (
-    <div role="group" aria-label={label} className="grid grid-cols-16 gap-[2px]" style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}>
+    <div role="group" aria-label={label} className="grid gap-[2px]" style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}>
       {row.map((fdi) => {
         const tooth = getToothByFdi(fdi)!;
         const f = summary.byTooth.get(fdi);
@@ -39,8 +39,8 @@ export function Odontogram({ snapshots, system, onSystemChange, className = '' }
             title={desc}
             aria-label={desc}
             role="img"
-            className={`flex items-center justify-center h-7 rounded text-xs font-mono font-bold border ${
-              f ? 'text-slate-950' : 'bg-slate-900 text-slate-400 border-slate-800'
+            className={`flex items-center justify-center h-7 rounded text-[11px] font-mono font-bold border clinical-nums ${
+              f ? 'text-slate-950' : 'bg-elevated text-fg-muted border-line'
             }`}
             style={f ? { backgroundColor: color, borderColor: color } : undefined}
           >
@@ -52,9 +52,9 @@ export function Odontogram({ snapshots, system, onSystemChange, className = '' }
   );
 
   return (
-    <section aria-label="Odontogram summary" className={`text-slate-200 ${className}`}>
-      <div className="flex items-center justify-between mb-2">
-        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+    <section aria-label="Odontogram summary" className={`text-fg ${className}`}>
+      <div className="flex items-center justify-between mb-2.5">
+        <h4 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
           Odontogram ({summary.totalBadges} finding{summary.totalBadges === 1 ? '' : 's'})
         </h4>
         {onSystemChange && (
@@ -62,32 +62,39 @@ export function Odontogram({ snapshots, system, onSystemChange, className = '' }
             type="button"
             onClick={() => onSystemChange(system === 'FDI' ? 'Universal' : 'FDI')}
             aria-label={`Numbering system: ${system}. Click to switch.`}
-            className="px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 text-xs font-mono hover:bg-cyan-900"
+            className="px-2.5 py-1 rounded-lg bg-accent-soft text-accent-soft-fg border border-accent/40 text-xs font-mono font-semibold cursor-pointer"
           >
             {system}
           </button>
         )}
       </div>
       <div className="space-y-1">
-        <div className="text-xs text-slate-400 flex justify-between"><span>Upper right</span><span>Upper left</span></div>
+        <div className="text-[11px] text-fg-subtle flex justify-between">
+          <span>Upper right</span>
+          <span>Upper left</span>
+        </div>
         {renderRow(FDI_UPPER_ROW, 'Upper arch')}
         {renderRow(FDI_LOWER_ROW, 'Lower arch')}
-        <div className="text-xs text-slate-400 flex justify-between"><span>Lower right</span><span>Lower left</span></div>
+        <div className="text-[11px] text-fg-subtle flex justify-between">
+          <span>Lower right</span>
+          <span>Lower left</span>
+        </div>
       </div>
       {findings.length === 0 ? (
-        <p className="mt-2 text-xs text-slate-400">No tooth badges placed yet. Use the tooth tag tool in the annotate studio.</p>
+        <p className="mt-3 text-xs text-fg-muted">No tooth badges placed yet. Use the tooth tag tool in Freeze Studio.</p>
       ) : (
-        <ul className="mt-2 space-y-1">
+        <ul className="mt-3 space-y-1.5">
           {findings.map((f) => (
             <li key={f.tooth.fdi} className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="font-mono font-bold text-slate-100">{toothLabel(f.tooth, system)}</span>
+              <span className="font-mono font-bold text-fg clinical-nums">{toothLabel(f.tooth, system)}</span>
               {f.conditions.map((c) => (
                 <span
                   key={c.label}
-                  className="px-1.5 py-0.5 rounded border text-xs"
+                  className="px-1.5 py-0.5 rounded border text-xs font-medium"
                   style={{ borderColor: c.color, color: c.color }}
                 >
-                  {c.label}{c.count > 1 ? ` x${c.count}` : ''}
+                  {c.label}
+                  {c.count > 1 ? ` ×${c.count}` : ''}
                 </span>
               ))}
             </li>
@@ -95,7 +102,7 @@ export function Odontogram({ snapshots, system, onSystemChange, className = '' }
         </ul>
       )}
       {summary.unmapped > 0 && (
-        <p className="mt-1 text-xs text-amber-400">{summary.unmapped} badge(s) used an unrecognised tooth number.</p>
+        <p className="mt-2 text-xs text-warning">{summary.unmapped} badge(s) used an unrecognised tooth number.</p>
       )}
     </section>
   );

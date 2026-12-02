@@ -32,8 +32,13 @@
   --danger: 190 18 60;            /* #BE123C */
   --danger-soft: 255 228 230;     /* #FFE4E6 */
   --focus-ring: 15 118 110;       /* #0F766E */
+  --media-scrim: 10 12 16;
+  --media-fg: 248 250 252;
+  --media-fg-muted: 203 213 225;
+  --media-border: 255 255 255;
   --scroll-track: #e8eef3;
   --scroll-thumb: #94a3b8;
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Operatory Neutral Dark: true achromatic charcoal — zero blue/navy cast next to intraoral video */
@@ -63,6 +68,10 @@
   --danger: 251 113 133;          /* #FB7185 */
   --danger-soft: 45 18 25;        /* #2D1219 */
   --focus-ring: 45 212 191;       /* #2DD4BF */
+  --media-scrim: 10 12 16;
+  --media-fg: 248 250 252;
+  --media-fg-muted: 203 213 225;
+  --media-border: 255 255 255;
   --scroll-track: #16191d;
   --scroll-thumb: #3e4551;
 }
@@ -93,6 +102,10 @@
   --danger: 255 107 107;          /* #FF6B6B */
   --danger-soft: 0 0 0;
   --focus-ring: 250 204 21;       /* #FACC15 */
+  --media-scrim: 0 0 0;
+  --media-fg: 255 255 255;
+  --media-fg-muted: 228 228 231;
+  --media-border: 255 255 255;
   --scroll-track: #000000;
   --scroll-thumb: #ffffff;
 }
@@ -125,10 +138,31 @@ body {
 .animate-fadeIn { animation: fadeIn 0.15s ease-out forwards; }
 
 @keyframes toastIn {
-  from { opacity: 0; transform: translateY(-8px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: translateY(-8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
-.animate-toastIn { animation: toastIn 0.18s ease-out forwards; }
+.animate-toastIn { animation: toastIn 180ms var(--ease-out-expo) forwards; }
+
+@keyframes popoverIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.animate-popoverIn { animation: popoverIn 180ms var(--ease-out-expo) forwards; }
+
+@keyframes dockIn {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.animate-dockIn { animation: dockIn 220ms var(--ease-out-expo) forwards; }
+
+@keyframes livePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.65; transform: scale(1.15); }
+}
+.live-pulse { animation: livePulse 2s ease-in-out infinite; }
+
+.btn-press { transition: all 150ms var(--ease-out-expo); }
+.btn-press:active { transform: scale(0.97); }
 
 /* Scrollbars */
 ::-webkit-scrollbar { width: 6px; height: 6px; }

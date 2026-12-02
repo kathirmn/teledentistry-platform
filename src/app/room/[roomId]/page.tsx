@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useParams, useRouter } from 'next/navigation';
-import { Eraser, Volume2, VolumeX } from 'lucide-react';
+import { Volume2, VolumeX } from 'lucide-react';
 import type {
   ChatMessage,
   DentalBadge,
@@ -25,9 +25,11 @@ import { useLocalRecorder } from '@/hooks/useLocalRecorder';
 import { useSessionTimer } from '@/hooks/useSessionTimer';
 import { usePreference } from '@/lib/persistence/prefs';
 import { captureTrackFrame } from '@/lib/webrtc/snapshot-transfer';
-import { SessionHeader, type PeerLink, type PeerLinkState } from '@/components/communication/SessionHeader';
-import { LowBandwidthBanner } from '@/components/clinical/LowBandwidthBanner';
+import { SessionHeader, type DockTab, type PeerLink, type PeerLinkState } from '@/components/communication/SessionHeader';
+import { ControlDock } from '@/components/communication/ControlDock';
 import { MultiFeedDashboard } from '@/components/clinical/MultiFeedDashboard';
+import { CaseGalleryDrawer } from '@/components/clinical/CaseGalleryDrawer';
+import { InCallChat } from '@/components/communication/InCallChat';
 import type { FeedPauseReason, ViewportFeedType } from '@/components/clinical/VideoViewport';
 import { ReconnectOverlay } from '@/components/clinical/ReconnectOverlay';
 import { ShutterFlash } from '@/components/clinical/ShutterFlash';
@@ -102,8 +104,10 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   // ---- UI state -------------------------------------------------------------
   const [isMobileModalOpen, setIsMobileModalOpen] = useState(false);
   const [isDeviceModalOpen, setIsDeviceModalOpen] = useState(false);
-  const [isGalleryOpen, setIsGalleryOpen] = useState(false);
-  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [dockOpen, setDockOpen] = useState(true);
+  const [dockTab, setDockTab] = useState<DockTab>('feeds');
+  const [isLaserActive, setIsLaserActive] = useState(false);
+  const [hasLiveMarkings, setHasLiveMarkings] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isRecordingOpen, setIsRecordingOpen] = useState(false);
@@ -112,7 +116,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   const [activeFreezeSnapshot, setActiveFreezeSnapshot] = useState<FreezeFramePayload | null>(null);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const isChatOpenRef = useRef(false);
-  isChatOpenRef.current = isChatOpen;
+  isChatOpenRef.current = dockOpen && dockTab === 'chat';
   const [shutterCount, setShutterCount] = useState(0);
   const [clearSignal, setClearSignal] = useState(0);
   const [externalStrokes, setExternalStrokes] = useState<TelestrationStroke[]>([]);
@@ -123,8 +127,22 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   const [retryingDevice, setRetryingDevice] = useState(false);
   const mountMobile = useEverTrue(isMobileModalOpen);
   const mountDevices = useEverTrue(isDeviceModalOpen);
-  const mountGallery = useEverTrue(isGalleryOpen);
-  const mountChat = useEverTrue(isChatOpen);
+  const handleSelectDockTab = useCallback(
+    (tab: DockTab) => {
+      setDockOpen((open) => (open && dockTab === tab ? false : true));
+      setDockTab(tab);
+      if (tab === 'chat') setUnreadChatCount(0);
+    },
+    [dockTab]
+  );
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) setDockOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (externalStrokes.length > 0) setHasLiveMarkings(true);
+  }, [externalStrokes.length]);
   const mountSettings = useEverTrue(isSettingsOpen);
   const mountRecording = useEverTrue(isRecordingOpen);
   const mountWrapUp = useEverTrue(isWrapUpOpen);
@@ -661,26 +679,11 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   if (!self || !role) return <RoomLoading label={isConnected ? 'Joining the consultation...' : 'Connecting to the server...'} />;
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-clinical-dark overflow-hidden select-none relative">
+    <div className="flex-1 flex flex-col h-full bg-canvas overflow-hidden select-none relative">
       <ErrorBoundary label="session header" compact>
         <SessionHeader
           roomId={roomId}
           role={role}
-          participantName={self.name}
-          participants={participants}
-          isAudioMuted={isAudioMuted}
-          onToggleAudio={toggleAudio}
-          onTriggerSnapshot={handleTriggerSnapshot}
-          onOpenMobileModal={() => setIsMobileModalOpen(true)}
-          onOpenDeviceModal={() => setIsDeviceModalOpen(true)}
-          onOpenGallery={() => setIsGalleryOpen(true)}
-          onOpenChat={() => {
-            setIsChatOpen(true);
-            setUnreadChatCount(0);
-          }}
-          snapshotCount={snapshotCount}
-          unreadChatCount={unreadChatCount}
-          onEndCall={() => setIsWrapUpOpen(true)}
           links={links}
           onCopyInvite={isJunior ? handleCopyInvite : undefined}
           recordingSlot={
@@ -693,32 +696,33 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
             />
           }
           sessionStartedAt={persistence.sessionStartedAt}
-          onOpenRecording={() => setIsRecordingOpen(true)}
-          isRecording={isLocallyRecording}
-          onShareScreen={toggleScreenShare}
-          isScreenSharing={!!localScreenStream}
-          screenShareSupported={screen.isSupported}
+          networkStats={bannerStats}
+          qualityLimitationReason={monitor.metrics?.qualityLimitationReason ?? null}
+          onToggleForceLowBandwidth={monitor.toggleForcedLowBandwidth}
+          hasLiveMarkings={hasLiveMarkings}
+          onClearMarkings={() => {
+            handleClearMarkings();
+            setHasLiveMarkings(false);
+          }}
+          dockOpen={dockOpen}
+          dockTab={dockTab}
+          onSelectDockTab={handleSelectDockTab}
+          snapshotCount={snapshotCount}
+          unreadChatCount={unreadChatCount}
           onOpenSettings={() => setIsSettingsOpen(true)}
-          micDevices={devices.audioDevices}
-          selectedMicId={devices.selectedAudioId}
-          onSelectMic={devices.setSelectedAudioId}
-          speakerDevices={audioOut.speakers}
-          selectedSpeakerId={audioOut.selectedSpeakerId}
-          onSelectSpeaker={audioOut.setSelectedSpeakerId}
-          speakerSelectionSupported={audioOut.isSupported}
         />
       </ErrorBoundary>
 
       {!isAudioUnlocked && (
-        <div className="bg-gradient-to-r from-amber-900/90 to-amber-950/90 border-b border-amber-600/70 text-amber-100 px-4 py-2 flex items-center justify-between shadow-lg z-40">
+        <div className="bg-warning-soft border-b border-warning/40 text-fg px-4 py-2 flex items-center justify-between z-40">
           <div className="flex items-center gap-2.5">
-            <VolumeX className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
+            <VolumeX className="w-4 h-4 text-warning shrink-0" aria-hidden="true" />
             <span className="text-xs font-semibold">Browser audio protection is on: incoming voice stays muted until you enable it.</span>
           </div>
           <button
             type="button"
             onClick={unlockAudio}
-            className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded transition shadow-sm flex items-center gap-1.5 shrink-0"
+            className="px-3 py-1.5 bg-accent hover:bg-accent-hover text-accent-fg font-semibold text-xs rounded-lg transition flex items-center gap-1.5 shrink-0 cursor-pointer"
           >
             <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Enable clinical audio</span>
@@ -728,10 +732,8 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
 
       {recorder.recoverable.length > 0 && <RecoveryBanner recoverable={recorder.recoverable} onRecover={recorder.recover} onDiscard={recorder.discard} />}
 
-      <LowBandwidthBanner stats={bannerStats} qualityLimitationReason={monitor.metrics?.qualityLimitationReason ?? null} onToggleForceMode={monitor.toggleForcedLowBandwidth} />
-
       {connectionWarning && (
-        <div role="status" className="bg-amber-950/80 border-b border-amber-800 text-amber-200 px-4 py-1.5 text-xs font-medium">
+        <div role="status" className="bg-warning-soft border-b border-warning/40 text-fg px-4 py-1.5 text-xs font-medium">
           {connectionWarning}
         </div>
       )}
@@ -751,17 +753,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
         </div>
       )}
 
-      <div className="flex items-center justify-end gap-2 px-3 pt-2">
-        <button
-          type="button"
-          onClick={handleClearMarkings}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-        >
-          <Eraser className="w-3.5 h-3.5" aria-hidden="true" /> Clear all live markings
-        </button>
-      </div>
-
-      <ErrorBoundary label="video feeds" className="flex-1 min-h-0">
+      <ErrorBoundary label="video feeds" className="flex-1 min-h-0 flex flex-col">
         <MultiFeedDashboard
           currentUserRole={role}
           currentUserId={self.id}
@@ -772,7 +764,10 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
           seniorStream={activeSenior}
           screenStream={sharedScreen}
           screenLabel={localScreenStream ? 'Your shared screen' : 'Shared screen / radiograph'}
-          onBroadcastStroke={broadcastStroke}
+          onBroadcastStroke={(stroke) => {
+            setHasLiveMarkings(true);
+            broadcastStroke(stroke);
+          }}
           externalStrokes={externalStrokes}
           onTriggerSnapshot={triggerSnapshot}
           onTriggerScreenSnapshot={triggerScreenSnapshot}
@@ -781,12 +776,83 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
           pausedFeeds={pausedFeeds}
           speakingFeeds={speakingFeeds}
           mutedFeeds={mutedFeeds}
-          isModalOpen={isWrapUpOpen || isSettingsOpen || isRecordingOpen || isMobileModalOpen || isDeviceModalOpen || isGalleryOpen || isChatOpen || !!activeFreezeSnapshot}
+          isModalOpen={isWrapUpOpen || isSettingsOpen || isRecordingOpen || isMobileModalOpen || isDeviceModalOpen || !!activeFreezeSnapshot}
           onFocusChange={handleFocusChange}
           clearSignal={clearSignal}
           onPrimaryCanvasReady={handlePrimaryCanvas}
+          isLaserActive={isLaserActive}
+          onToggleLaser={() => setIsLaserActive((v) => !v)}
+          onOpenDeviceModal={() => setIsDeviceModalOpen(true)}
+          onOpenMobileModal={() => setIsMobileModalOpen(true)}
+          dockOpen={dockOpen}
+          dockTab={dockTab}
+          onSelectDockTab={handleSelectDockTab}
+          onCloseDock={() => setDockOpen(false)}
+          snapshotCount={snapshotCount}
+          unreadChatCount={unreadChatCount}
+          caseContent={
+            <CaseGalleryDrawer
+              embedded
+              isOpen={dockOpen && dockTab === 'case'}
+              onClose={() => setDockOpen(false)}
+              snapshots={persistence.snapshots}
+              onDeleteSnapshot={persistence.removeSnapshot}
+              onSelectSnapshotToAnnotate={(snap) => setActiveFreezeSnapshot(snap)}
+              roomId={roomId}
+              dentistName={self.name}
+              consultants={participants.filter((p) => p.role === 'senior-doctor')}
+              chatMessages={persistence.chatMessages}
+              caseDetails={persistence.caseDetails}
+              onCaseDetailsChange={persistence.updateCaseDetails}
+              sessionStartedAt={persistence.sessionStartedAt}
+              onEndAndClearCase={async () => {
+                await persistence.clear();
+                toastRef.current.info('Case data cleared', 'Snapshots, chat and notes were removed from this device.');
+              }}
+              onPdfExported={({ bytes }) => {
+                setPdfExported(true);
+                void postAudit(roomId, 'pdf_exported', { bytes });
+              }}
+              persistenceAvailable={persistence.persistenceAvailable}
+            />
+          }
+          chatContent={
+            <InCallChat
+              embedded
+              messages={persistence.chatMessages}
+              onSendMessage={sendChatMessage}
+              isOpen={dockOpen && dockTab === 'chat'}
+              onClose={() => setDockOpen(false)}
+              currentUserRole={role}
+              currentUserId={self.id}
+            />
+          }
         />
       </ErrorBoundary>
+
+      <ControlDock
+        role={role}
+        isAudioMuted={isAudioMuted}
+        onToggleAudio={toggleAudio}
+        onOpenDeviceModal={() => setIsDeviceModalOpen(true)}
+        onOpenMobileModal={() => setIsMobileModalOpen(true)}
+        onTriggerSnapshot={handleTriggerSnapshot}
+        isLaserActive={isLaserActive}
+        onToggleLaser={() => setIsLaserActive((v) => !v)}
+        onShareScreen={toggleScreenShare}
+        isScreenSharing={!!localScreenStream}
+        screenShareSupported={screen.isSupported}
+        onOpenRecording={() => setIsRecordingOpen(true)}
+        isRecording={isLocallyRecording}
+        onEndCall={() => setIsWrapUpOpen(true)}
+        micDevices={devices.audioDevices}
+        selectedMicId={devices.selectedAudioId}
+        onSelectMic={devices.setSelectedAudioId}
+        speakerDevices={audioOut.speakers}
+        selectedSpeakerId={audioOut.selectedSpeakerId}
+        onSelectSpeaker={audioOut.setSelectedSpeakerId}
+        speakerSelectionSupported={audioOut.isSupported}
+      />
 
       {firstTrouble && (
         <ReconnectOverlay
@@ -868,46 +934,6 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
           activeAudioStream={audioStream}
           isOpen={isDeviceModalOpen}
           onClose={() => setIsDeviceModalOpen(false)}
-        />
-      )}
-
-      {mountGallery && (
-        <LazyCaseGalleryDrawer
-          isOpen={isGalleryOpen}
-          onClose={() => setIsGalleryOpen(false)}
-          snapshots={persistence.snapshots}
-          onDeleteSnapshot={persistence.removeSnapshot}
-          onSelectSnapshotToAnnotate={(snap) => {
-            setActiveFreezeSnapshot(snap);
-            setIsGalleryOpen(false);
-          }}
-          roomId={roomId}
-          dentistName={self.name}
-          consultants={participants.filter((p) => p.role === 'senior-doctor')}
-          chatMessages={persistence.chatMessages}
-          caseDetails={persistence.caseDetails}
-          onCaseDetailsChange={persistence.updateCaseDetails}
-          sessionStartedAt={persistence.sessionStartedAt}
-          onEndAndClearCase={async () => {
-            await persistence.clear();
-            toastRef.current.info('Case data cleared', 'Snapshots, chat and notes were removed from this device.');
-          }}
-          onPdfExported={({ bytes }) => {
-            setPdfExported(true);
-            void postAudit(roomId, 'pdf_exported', { bytes });
-          }}
-          persistenceAvailable={persistence.persistenceAvailable}
-        />
-      )}
-
-      {mountChat && (
-        <LazyInCallChat
-          messages={persistence.chatMessages}
-          onSendMessage={sendChatMessage}
-          isOpen={isChatOpen}
-          onClose={() => setIsChatOpen(false)}
-          currentUserRole={role}
-          currentUserId={self.id}
         />
       )}
 

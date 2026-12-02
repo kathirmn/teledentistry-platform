@@ -13,14 +13,15 @@ interface InCallChatProps {
   isOpen: boolean;
   onClose: () => void;
   currentUserRole: ParticipantRole;
-  /** Optional: highlights the user's own messages. */
   currentUserId?: string;
+  /** When true, renders directly inside WorkspaceDock without floating fixed positioning. */
+  embedded?: boolean;
 }
 
 const ROLE_BADGES: Record<ParticipantRole, { label: string; color: string }> = {
-  'senior-doctor': { label: 'Senior Specialist', color: 'bg-cyan-950/60 text-cyan-300 border-cyan-800' },
-  'junior-dentist': { label: 'Junior Clinician', color: 'bg-amber-950/60 text-amber-300 border-amber-800' },
-  'mobile-cam': { label: 'Mobile Cam', color: 'bg-purple-950/60 text-purple-300 border-purple-800' },
+  'senior-doctor': { label: 'Specialist', color: 'bg-accent-soft text-accent-soft-fg border-accent/40' },
+  'junior-dentist': { label: 'Clinician', color: 'bg-warning-soft text-warning border-warning/40' },
+  'mobile-cam': { label: 'Mobile', color: 'bg-elevated text-fg-muted border-line' },
 };
 
 export function InCallChat({
@@ -28,8 +29,8 @@ export function InCallChat({
   onSendMessage,
   isOpen,
   onClose,
-  currentUserRole,
   currentUserId,
+  embedded = false,
 }: InCallChatProps) {
   const [inputText, setInputText] = useState('');
   const [hasNewBelow, setHasNewBelow] = useState(false);
@@ -52,14 +53,12 @@ export function InCallChat({
     if (atBottom) setHasNewBelow(false);
   };
 
-  // Jump to bottom whenever the panel (re)opens
   useLayoutEffect(() => {
-    if (isOpen) scrollToBottom();
-  }, [isOpen, scrollToBottom]);
+    if (isOpen || embedded) scrollToBottom();
+  }, [isOpen, embedded, scrollToBottom]);
 
-  // Autoscroll only when the reader is already at the bottom (or sent the message themselves)
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen && !embedded) return;
     const grew = messages.length > prevCountRef.current;
     prevCountRef.current = messages.length;
     if (!grew) return;
@@ -67,9 +66,9 @@ export function InCallChat({
     const mine = !!currentUserId && last?.senderId === currentUserId;
     if (stickRef.current || mine) scrollToBottom();
     else setHasNewBelow(true);
-  }, [messages, isOpen, currentUserId, scrollToBottom]);
+  }, [messages, isOpen, embedded, currentUserId, scrollToBottom]);
 
-  if (!isOpen) return null;
+  if (!isOpen && !embedded) return null;
 
   const submit = () => {
     const text = inputText.trim().slice(0, CHAT_MAX_LENGTH);
@@ -93,27 +92,35 @@ export function InCallChat({
 
   const remaining = CHAT_MAX_LENGTH - inputText.length;
 
-  return (
+  const panel = (
     <div
       role="complementary"
       aria-label="Clinical chat"
-      className="fixed bottom-16 right-4 z-40 w-80 sm:w-96 h-[450px] bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-fadeIn text-slate-100"
+      className={
+        embedded
+          ? 'flex-1 min-h-0 flex flex-col bg-surface text-fg'
+          : 'fixed bottom-20 right-4 z-40 w-80 sm:w-96 h-[450px] bg-surface border border-line rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-fadeIn text-fg'
+      }
     >
-      <div className="flex items-center justify-between px-4 py-3 bg-slate-950 border-b border-slate-800">
-        <div className="flex items-center gap-2">
-          <MessageSquare className="w-4 h-4 text-cyan-400" aria-hidden="true" />
-          <h3 className="text-sm font-bold text-white tracking-wide uppercase">Clinical Chat</h3>
-          <span className="text-xs text-slate-300 font-mono" aria-label={`${messages.length} messages`}>({messages.length})</span>
+      {!embedded && (
+        <div className="flex items-center justify-between px-4 py-3 bg-canvas border-b border-line">
+          <div className="flex items-center gap-2">
+            <MessageSquare className="w-4 h-4 text-accent" aria-hidden="true" />
+            <h3 className="text-xs font-bold text-fg tracking-wide uppercase">Clinical Chat</h3>
+            <span className="text-xs text-fg-muted font-mono clinical-nums" aria-label={`${messages.length} messages`}>
+              ({messages.length})
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close chat"
+            className="p-1.5 rounded-lg text-fg-muted hover:text-fg hover:bg-elevated transition cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close chat"
-          className="p-1 rounded text-slate-300 hover:text-white focus-visible:ring-2 focus-visible:ring-cyan-400 transition"
-        >
-          <X className="w-4 h-4" />
-        </button>
-      </div>
+      )}
 
       <div className="relative flex-1 min-h-0">
         <div
@@ -125,10 +132,10 @@ export function InCallChat({
           className="h-full overflow-y-auto p-3 space-y-3 text-sm"
         >
           {messages.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-slate-400 text-center p-4">
-              <MessageSquare className="w-8 h-8 mb-2 opacity-30" aria-hidden="true" />
-              <p className="text-sm font-medium">No messages yet</p>
-              <p className="text-xs text-slate-400 mt-0.5">Send a quick note or diagnosis comment</p>
+            <div className="h-full flex flex-col items-center justify-center text-fg-muted text-center p-4">
+              <MessageSquare className="w-8 h-8 mb-2 text-fg-subtle" aria-hidden="true" />
+              <p className="text-sm font-medium text-fg">No messages yet</p>
+              <p className="text-xs text-fg-muted mt-0.5">Send a clinical note or diagnosis comment</p>
             </div>
           ) : (
             messages.map((m) => {
@@ -138,21 +145,16 @@ export function InCallChat({
                 <div key={m.id} className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-semibold text-slate-100 truncate">{mine ? `${m.senderName} (you)` : m.senderName}</span>
-                      <span className={`text-xs px-1.5 rounded border font-mono shrink-0 ${badge.color}`}>{badge.label}</span>
+                      <span className={`font-semibold text-xs truncate ${mine ? 'text-accent' : 'text-fg'}`}>{m.senderName}</span>
+                      <span className={`text-[11px] px-1.5 py-0.5 rounded border font-medium shrink-0 ${badge.color}`}>
+                        {badge.label}
+                      </span>
                     </div>
-                    <time
-                      className="text-xs text-slate-400 font-mono shrink-0"
-                      dateTime={new Date(m.timestamp).toISOString()}
-                    >
+                    <time className="text-[11px] text-fg-subtle font-mono clinical-nums shrink-0">
                       {new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </time>
                   </div>
-                  <div
-                    className={`p-2.5 rounded-xl border text-slate-100 text-sm break-words whitespace-pre-wrap leading-relaxed ${
-                      mine ? 'bg-cyan-950/40 border-cyan-900/60' : 'bg-slate-950/80 border-slate-800/80'
-                    }`}
-                  >
+                  <div className="p-2.5 rounded-xl bg-elevated border border-line text-fg text-xs break-words leading-relaxed">
                     {m.text}
                   </div>
                 </div>
@@ -160,45 +162,43 @@ export function InCallChat({
             })
           )}
         </div>
+
         {hasNewBelow && (
           <button
             type="button"
             onClick={scrollToBottom}
-            aria-label="Scroll to newest messages"
-            className="absolute bottom-2 left-1/2 -translate-x-1/2 flex items-center gap-1 px-3 py-1 rounded-full bg-cyan-600 text-white text-xs font-semibold shadow-lg focus-visible:ring-2 focus-visible:ring-white"
+            className="absolute bottom-2 left-1/2 -translate-x-1/2 flex items-center gap-1 px-3 py-1 rounded-full bg-accent text-accent-fg text-xs font-semibold shadow-lg cursor-pointer"
           >
-            <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" /> New messages
+            <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" /> New message
           </button>
         )}
       </div>
 
-      <form onSubmit={handleSend} className="p-2.5 bg-slate-950 border-t border-slate-800">
-        <div className="flex gap-2 items-end">
+      <form onSubmit={handleSend} className="p-3 bg-surface border-t border-line flex items-end gap-2">
+        <div className="flex-1 min-w-0">
           <textarea
-            rows={2}
-            maxLength={CHAT_MAX_LENGTH}
-            placeholder="Type clinical observation... (Enter to send, Shift+Enter for new line)"
-            aria-label={`Message as ${ROLE_BADGES[currentUserRole]?.label ?? 'participant'}`}
+            rows={1}
             value={inputText}
+            maxLength={CHAT_MAX_LENGTH}
             onChange={(e) => setInputText(e.target.value)}
             onKeyDown={handleKeyDown}
-            className="flex-1 resize-none bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+            placeholder="Message colleague..."
+            aria-label="Message as clinician"
+            className="w-full min-h-[40px] max-h-24 bg-canvas border border-line rounded-xl px-3 py-2 text-xs text-fg placeholder:text-fg-subtle focus:outline-none focus:border-accent resize-none"
           />
-          <button
-            type="submit"
-            aria-label="Send message"
-            disabled={!inputText.trim()}
-            className="p-2.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white transition shadow focus-visible:ring-2 focus-visible:ring-white"
-          >
-            <Send className="w-4 h-4" />
-          </button>
+          {remaining < 200 && <p className="text-[11px] text-fg-subtle font-mono mt-0.5">{remaining} left</p>}
         </div>
-        {remaining < 200 && (
-          <p className={`mt-1 text-xs text-right ${remaining < 0 ? 'text-rose-400' : 'text-slate-400'}`} aria-live="polite">
-            {remaining} characters left
-          </p>
-        )}
+        <button
+          type="submit"
+          aria-label="Send message"
+          disabled={!inputText.trim()}
+          className="h-10 w-10 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-40 text-accent-fg inline-flex items-center justify-center transition cursor-pointer shrink-0"
+        >
+          <Send className="w-4 h-4" aria-hidden="true" />
+        </button>
       </form>
     </div>
   );
+
+  return panel;
 }

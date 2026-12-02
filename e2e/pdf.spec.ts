@@ -11,6 +11,7 @@ test('case summary PDF export after a snapshot', async ({ browser }) => {
   await junior.page.keyboard.press('Space');
   await expect(junior.page.getByText(/Snapshot #1 saved/)).toBeVisible({ timeout: 20_000 });
   const close = junior.page.getByRole('button', { name: 'Close studio' });
+  await close.waitFor({ state: 'visible', timeout: 5000 }).catch(() => undefined);
   if (await close.isVisible().catch(() => false)) await close.click();
 
   await junior.page.getByRole('button', { name: /case files/i }).first().click();

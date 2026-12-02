@@ -58,6 +58,9 @@ export interface VideoViewportProps {
   clearSignal?: number;
   /** Receives the telestration overlay canvas (null on unmount) so the recorder can burn it in. */
   onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
+  /** Controlled laser/telestration toggle (defaults to false for pointer pass-through). */
+  isLaserActive?: boolean;
+  onToggleLaser?: () => void;
 }
 
 function readTrackState(stream: MediaStream | null): TrackState {
@@ -100,11 +103,18 @@ function VideoViewportImpl({
   enableTelestration = true,
   clearSignal,
   onCanvasReady,
+  isLaserActive,
+  onToggleLaser,
 }: VideoViewportProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [isMirrored, setIsMirrored] = useState(false);
-  const [isTelestrateActive, setIsTelestrateActive] = useState(true);
+  const [localTelestrate, setLocalTelestrate] = useState(false);
+  const isTelestrateActive = isLaserActive ?? localTelestrate;
+  const toggleTelestrate = () => {
+    if (onToggleLaser) onToggleLaser();
+    else setLocalTelestrate((v) => !v);
+  };
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isCssFullscreen, setIsCssFullscreen] = useState(false);
   const [trackState, setTrackState] = useState<TrackState>(() => readTrackState(stream));
@@ -294,13 +304,13 @@ function VideoViewportImpl({
     <div
       ref={containerRef}
       data-feed={feedType}
-      className={`relative group bg-clinical-dark border rounded-xl overflow-hidden flex items-center justify-center transition-all duration-200 select-none ${
+      className={`relative group bg-sunken border rounded-xl overflow-hidden flex items-center justify-center transition-all duration-200 select-none ${
         isCssFullscreen
           ? 'fixed inset-0 z-[9999] w-screen h-screen bg-black rounded-none border-none'
           : isPrimary
-          ? 'w-full h-full border-clinical-accent/40 shadow-2xl'
-          : 'w-full h-44 sm:h-52 border-slate-700/60 hover:border-clinical-accent/70 cursor-pointer'
-      } ${isSpeaking && !isAudioMuted ? 'ring-2 ring-cyan-400 shadow-[0_0_18px_rgba(34,211,238,0.55)]' : ''}`}
+          ? 'w-full h-full border-line'
+          : 'w-full aspect-video border-line hover:border-accent/70 cursor-pointer'
+      } ${isSpeaking && !isAudioMuted ? 'ring-2 ring-accent' : ''}`}
       onClick={!isPrimary && onSwapFocus ? onSwapFocus : undefined}
     >
       {/* Persistent <video>: never unmounted, only hidden, so there is no black flash on swap/resume. */}
@@ -370,13 +380,17 @@ function VideoViewportImpl({
 
       {overlaySlot}
 
-      {/* Always-visible status chip */}
-      <div className="absolute top-2 left-2 z-30 max-w-[calc(100%-1rem)] flex items-center gap-1.5 bg-slate-900/85 backdrop-blur-md px-2.5 py-1 rounded-md border border-slate-700/60 text-xs text-slate-200">
+      {/* Always-visible status chip (white-on-dark-glass via media tokens) */}
+      <div className="absolute top-2 left-2 z-30 max-w-[calc(100%-1rem)] flex items-center gap-1.5 bg-media-scrim/80 backdrop-blur-md px-2.5 py-1 rounded-md border border-media-border/20 text-xs text-media-fg">
         <span className={`w-2 h-2 rounded-full shrink-0 ${chipState.dot}`} aria-hidden="true" />
         <span className="font-semibold tracking-wide truncate">{label}</span>
-        <span className={`shrink-0 font-bold ${hasActiveStream ? 'text-emerald-300' : 'text-amber-300'}`}>{chipState.text}</span>
-        {resText && <span className="shrink-0 text-cyan-300 font-mono font-bold">{resText}</span>}
-        {bitrateText && <span className="hidden sm:inline shrink-0 text-slate-400 font-mono">{bitrateText}</span>}
+        {isPrimary && (
+          <>
+            <span className={`shrink-0 font-bold ${hasActiveStream ? 'text-emerald-300' : 'text-amber-300'}`}>{chipState.text}</span>
+            {resText && <span className="shrink-0 text-teal-300 font-mono font-bold clinical-nums">{resText}</span>}
+            {bitrateText && <span className="hidden sm:inline shrink-0 text-media-fg-muted font-mono clinical-nums">{bitrateText}</span>}
+          </>
+        )}
         {hasLinkMetrics && (
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${lossDot}`}
@@ -409,7 +423,7 @@ function VideoViewportImpl({
       {/* Action bar: hover/focus on desktop, persistent + larger targets on touch */}
       {(hasActiveStream || (!isPrimary && onSwapFocus)) && (
         <div
-          className="absolute bottom-2 right-2 z-30 flex items-center gap-1 bg-slate-900/85 backdrop-blur-md p-1 rounded-md border border-slate-700/60 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media_(hover:none)]:opacity-100 transition-opacity"
+          className="absolute bottom-2 right-2 z-30 flex items-center gap-1 bg-media-scrim/80 backdrop-blur-md p-1 rounded-md border border-media-border/20 text-media-fg opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media_(hover:none)]:opacity-100 transition-opacity"
           role="toolbar"
           aria-label={`${label} controls`}
           onClick={(e) => e.stopPropagation()}
@@ -422,7 +436,7 @@ function VideoViewportImpl({
                 aria-pressed={isMirrored}
                 title="Toggle horizontal mirror"
                 onClick={() => setIsMirrored((m) => !m)}
-                className={`${ACTION_BTN} ${isMirrored ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-300 hover:text-white'}`}
+                className={`${ACTION_BTN} ${isMirrored ? 'bg-accent/30 text-media-fg' : 'text-media-fg-muted hover:text-media-fg'}`}
               >
                 <FlipHorizontal className="w-4 h-4" />
               </button>
@@ -432,8 +446,8 @@ function VideoViewportImpl({
                   aria-label={isTelestrateActive ? 'Telestration on - click to turn off' : 'Telestration off - click to turn on'}
                   aria-pressed={isTelestrateActive}
                   title={isTelestrateActive ? 'Telestration: on' : 'Telestration: off'}
-                  onClick={() => setIsTelestrateActive((a) => !a)}
-                  className={`${ACTION_BTN} ${isTelestrateActive ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-300 hover:text-white'}`}
+                  onClick={toggleTelestrate}
+                  className={`${ACTION_BTN} ${isTelestrateActive ? 'bg-accent/30 text-media-fg' : 'text-media-fg-muted hover:text-media-fg'}`}
                 >
                   <Crosshair className="w-4 h-4" />
                 </button>
@@ -444,7 +458,7 @@ function VideoViewportImpl({
                   aria-label={`Capture snapshot of ${label}`}
                   title="Capture snapshot"
                   onClick={onSnapshot}
-                  className={`${ACTION_BTN} text-slate-300 hover:text-white`}
+                  className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
                 >
                   <Camera className="w-4 h-4" />
                 </button>
@@ -457,7 +471,7 @@ function VideoViewportImpl({
               aria-label={`Make ${label} the primary view`}
               title="Make primary view"
               onClick={onSwapFocus}
-              className={`${ACTION_BTN} text-slate-300 hover:text-white`}
+              className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
             >
               <Eye className="w-4 h-4" />
             </button>
@@ -468,7 +482,7 @@ function VideoViewportImpl({
               aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
               title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
               onClick={toggleFullscreen}
-              className={`${ACTION_BTN} text-slate-300 hover:text-white`}
+              className={`${ACTION_BTN} text-media-fg-muted hover:text-media-fg`}
             >
               {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>

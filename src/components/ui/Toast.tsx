@@ -100,10 +100,10 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     dismissAll,
   }), [toast, dismiss, dismissAll]);
 
-  // Top-center non-blocking pill stack: never occludes Lobby TURN row, Secondary Feeds, or Freeze Studio toolbar
+  // Top-center non-blocking pill stack: positioned at top-[64px] below the 52px header + 12px gap
   const viewport = (
     <div
-      className="fixed z-[200] top-3 left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-md flex flex-col items-center gap-2 pointer-events-none"
+      className="fixed z-[200] top-[64px] left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-md flex flex-col items-center gap-2 pointer-events-none"
       role="region"
       aria-label="Notifications"
     >

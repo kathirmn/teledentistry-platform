@@ -35,23 +35,19 @@ interface CaseGalleryDrawerProps {
   dentistName: string;
   consultants: Participant[];
   chatMessages: ChatMessage[];
-  /** Controlled case metadata (from useCasePersistence). If omitted the drawer keeps its own in-memory copy. */
   caseDetails?: CaseDetails;
-  /** Receives the full next CaseDetails on every edit. */
   onCaseDetailsChange?: (next: CaseDetails) => void;
-  /** Epoch ms the session started (useCasePersistence.sessionStartedAt). Defaults to the first snapshot / now. */
   sessionStartedAt?: number;
-  /** If set the duration is frozen at this time instead of ticking. */
   sessionEndedAt?: number;
-  /** "End & Clear Case": integrator should call useCasePersistence().clear() and leave/reset. */
   onEndAndClearCase?: () => void | Promise<void>;
-  /** Fired after a PDF was generated + downloaded (for audit logging). */
   onPdfExported?: (info: { fileName: string; bytes: number }) => void;
-  /** Warns the user that nothing is saved across refresh. */
   persistenceAvailable?: boolean;
+  /** When true, renders directly inside WorkspaceDock without a backdrop or outer dialog shell. */
+  embedded?: boolean;
 }
 
 type Confirm = { kind: 'delete'; snap: FreezeFramePayload } | { kind: 'clear' } | null;
+type CaseSubTab = 'notes' | 'odontogram' | 'snapshots';
 
 function AnnotatedThumb({ snap }: { snap: FreezeFramePayload }) {
   const hasMarks = (snap.annotations?.strokes.length ?? 0) + (snap.annotations?.badges.length ?? 0) > 0;
@@ -85,8 +81,8 @@ function AnnotatedThumb({ snap }: { snap: FreezeFramePayload }) {
 }
 
 const FIELD_CLS =
-  'w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-slate-100 mt-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 text-sm';
-const LABEL_CLS = 'text-xs font-semibold text-slate-300';
+  'w-full bg-canvas border border-line rounded-lg px-2.5 py-1.5 text-fg mt-1 focus:outline-none focus:border-accent text-xs';
+const LABEL_CLS = 'text-xs font-semibold text-fg-muted';
 
 export function CaseGalleryDrawer({
   isOpen,
@@ -105,9 +101,11 @@ export function CaseGalleryDrawer({
   onEndAndClearCase,
   onPdfExported,
   persistenceAvailable = true,
+  embedded = false,
 }: CaseGalleryDrawerProps) {
   const [localDetails, setLocalDetails] = useState<CaseDetails>(EMPTY_CASE_DETAILS);
   const details = caseDetails ?? localDetails;
+  const [subTab, setSubTab] = useState<CaseSubTab>('snapshots');
   const [isExporting, setIsExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Confirm>(null);
@@ -142,7 +140,7 @@ export function CaseGalleryDrawer({
     return items.sort((a, b) => a.at - b.at);
   }, [startedAt, snapshots, chatMessages]);
 
-  if (!isOpen) return null;
+  if (!isOpen && !embedded) return null;
 
   const update = (patch: Partial<CaseDetails>) => {
     const next = { ...details, ...patch };
@@ -152,7 +150,9 @@ export function CaseGalleryDrawer({
 
   const field = (key: keyof CaseDetails, label: string, rows = 2) => (
     <div>
-      <label htmlFor={`case-${key}`} className={LABEL_CLS}>{label}</label>
+      <label htmlFor={`case-${key}`} className={LABEL_CLS}>
+        {label}
+      </label>
       <textarea
         id={`case-${key}`}
         rows={rows}
@@ -167,15 +167,13 @@ export function CaseGalleryDrawer({
   const handleExportPdf = async () => {
     if (alias.level === 'error') {
       setError(alias.message);
+      setSubTab('notes');
       return;
     }
     setError(null);
     setIsExporting(true);
     try {
-      const participants = [
-        { name: dentistName, role: 'junior-dentist' as const },
-        ...consultants,
-      ];
+      const participants = [{ name: dentistName, role: 'junior-dentist' as const }, ...consultants];
       const { fileName, bytes } = await exportCasePdf({
         roomId,
         caseDetails: details,
@@ -213,35 +211,69 @@ export function CaseGalleryDrawer({
     else await onEndAndClearCase?.();
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm animate-fadeIn">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Case documentation gallery"
-        className="relative w-full max-w-md h-full bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col text-slate-100"
-      >
-        <div className="flex items-center justify-between px-5 py-4 bg-slate-950 border-b border-slate-800">
+  const body = (
+    <div aria-label="Case documentation gallery" className="relative flex-1 min-h-0 flex flex-col bg-surface text-fg">
+      {!embedded && (
+        <div className="flex items-center justify-between px-4 py-3 bg-canvas border-b border-line shrink-0">
           <div className="flex items-center gap-2">
-            <FileText className="w-5 h-5 text-cyan-400" aria-hidden="true" />
-            <h3 className="text-sm font-bold text-white tracking-wide uppercase">Case Documentation ({snapshots.length})</h3>
+            <FileText className="w-4 h-4 text-accent" aria-hidden="true" />
+            <h3 className="text-xs font-bold text-fg tracking-wide uppercase">Case Documentation ({snapshots.length})</h3>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close case gallery" className="p-1 rounded-lg text-slate-300 hover:text-white transition focus-visible:ring-2 focus-visible:ring-cyan-400">
-            <X className="w-5 h-5" />
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close case gallery"
+            className="p-1.5 rounded-lg text-fg-muted hover:text-fg hover:bg-elevated transition cursor-pointer"
+          >
+            <X className="w-4 h-4" />
           </button>
         </div>
+      )}
 
-        <div className="flex-1 overflow-y-auto">
-          {/* Case details */}
-          <div className="p-4 bg-slate-950/40 border-b border-slate-800 space-y-2.5">
-            {!persistenceAvailable && (
-              <p role="status" className="flex items-start gap-1.5 text-xs text-amber-300">
-                <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" /> Local storage is unavailable (private window?). This case is lost if you refresh.
-              </p>
-            )}
+      {/* Sub-tabs: Notes | Odontogram | Snapshots */}
+      <div className="px-3 pt-2.5 pb-2 border-b border-line shrink-0 bg-surface">
+        <div role="tablist" aria-label="Case sections" className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-elevated border border-line">
+          {(
+            [
+              { id: 'notes', label: 'Notes' },
+              { id: 'odontogram', label: 'Odontogram' },
+              { id: 'snapshots', label: `Snapshots (${snapshots.length})` },
+            ] as const
+          ).map((t) => {
+            const active = subTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSubTab(t.id)}
+                className={`h-8 px-2 rounded-lg text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer truncate ${
+                  active ? 'bg-surface text-fg shadow-sm border border-line' : 'text-fg-muted hover:text-fg'
+                }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Scrollable Body */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-3.5 pb-6 space-y-3">
+        {!persistenceAvailable && (
+          <p role="status" className="flex items-start gap-1.5 text-xs text-warning bg-warning-soft border border-warning/40 rounded-lg p-2.5">
+            <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" /> Local storage is unavailable (private window?). This case is lost if you refresh.
+          </p>
+        )}
+
+        {subTab === 'notes' && (
+          <div className="space-y-3">
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label htmlFor="case-patientAlias" className={LABEL_CLS}>Patient alias (pseudonym)</label>
+                <label htmlFor="case-patientAlias" className={LABEL_CLS}>
+                  Patient alias
+                </label>
                 <input
                   id="case-patientAlias"
                   type="text"
@@ -257,7 +289,9 @@ export function CaseGalleryDrawer({
                 />
               </div>
               <div>
-                <label htmlFor="case-clinicName" className={LABEL_CLS}>Clinic / unit</label>
+                <label htmlFor="case-clinicName" className={LABEL_CLS}>
+                  Clinic / unit
+                </label>
                 <input
                   id="case-clinicName"
                   type="text"
@@ -268,7 +302,7 @@ export function CaseGalleryDrawer({
                 />
               </div>
             </div>
-            <p id="alias-hint" className={`text-xs ${alias.level === 'error' ? 'text-rose-300' : alias.level === 'warn' ? 'text-amber-300' : 'text-slate-400'}`}>
+            <p id="alias-hint" className={`text-xs ${alias.level === 'error' ? 'text-danger' : alias.level === 'warn' ? 'text-warning' : 'text-fg-subtle'}`}>
               {alias.message || 'Use a pseudonym or case code. Do not enter the patient’s real name, phone or ID.'}
             </p>
 
@@ -278,56 +312,46 @@ export function CaseGalleryDrawer({
             {field('followUp', 'Prescribed follow-up')}
             {field('notes', 'Additional notes', 2)}
 
-            <div className="flex items-center justify-between text-xs text-slate-300 pt-1">
-              <span>Session duration: <strong className="text-slate-100 font-mono">{duration}</strong></span>
+            <div className="flex items-center justify-between text-xs text-fg-muted pt-2 border-t border-line">
+              <span>
+                Duration: <strong className="text-fg font-mono clinical-nums">{duration}</strong>
+              </span>
               <span>Started {new Date(startedAt).toLocaleTimeString()}</span>
             </div>
 
-            <button
-              type="button"
-              onClick={handleExportPdf}
-              disabled={isExporting || snapshots.length === 0}
-              className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-bold text-sm shadow-md transition focus-visible:ring-2 focus-visible:ring-white"
-            >
-              <FileCheck className="w-4 h-4" />
-              {isExporting ? 'Compiling PDF...' : 'Export Case Summary PDF'}
-            </button>
-            {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
+            <div className="pt-2 border-t border-line">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-fg-muted mb-2">Timeline</h4>
+              <ol className="space-y-1">
+                {timeline.map((t, i) => (
+                  <li key={`${t.at}-${i}`} className="flex gap-2 text-xs text-fg-muted">
+                    <time className="font-mono text-fg-subtle shrink-0 clinical-nums" dateTime={new Date(t.at).toISOString()}>
+                      {new Date(t.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                    </time>
+                    <span>{t.label}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
           </div>
+        )}
 
-          {/* Odontogram */}
-          <div className="p-4 border-b border-slate-800">
-            <Odontogram snapshots={snapshots} system={toothSystem} onSystemChange={setToothSystem} />
-          </div>
+        {subTab === 'odontogram' && (
+          <Odontogram snapshots={snapshots} system={toothSystem} onSystemChange={setToothSystem} />
+        )}
 
-          {/* Timeline */}
-          <div className="p-4 border-b border-slate-800">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2">Timeline</h4>
-            <ol className="space-y-1">
-              {timeline.map((t, i) => (
-                <li key={`${t.at}-${i}`} className="flex gap-2 text-xs text-slate-300">
-                  <time className="font-mono text-slate-400 shrink-0" dateTime={new Date(t.at).toISOString()}>
-                    {new Date(t.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                  </time>
-                  <span>{t.label}</span>
-                </li>
-              ))}
-            </ol>
-          </div>
-
-          {/* Snapshots */}
-          <div className="p-4 space-y-3">
+        {subTab === 'snapshots' && (
+          <div className="space-y-3">
             {snapshots.length === 0 ? (
-              <div className="flex flex-col items-center justify-center text-slate-400 text-center p-6">
-                <FileText className="w-12 h-12 mb-2 opacity-30" aria-hidden="true" />
-                <p className="text-xs font-semibold uppercase tracking-wider">No snapshots yet</p>
-                <p className="text-xs text-slate-400 mt-1">
-                  Click &ldquo;Snapshot / Freeze&rdquo; on any video feed or hit Spacebar to capture diagnostic stills.
+              <div className="flex flex-col items-center justify-center text-fg-muted text-center py-10 px-4">
+                <FileText className="w-10 h-10 mb-2 text-fg-subtle" aria-hidden="true" />
+                <p className="text-xs font-semibold uppercase tracking-wider text-fg">No snapshots yet</p>
+                <p className="text-xs text-fg-muted mt-1">
+                  Click &ldquo;Freeze&rdquo; in the bottom dock or press Spacebar to capture diagnostic stills.
                 </p>
               </div>
             ) : (
               snapshots.map((snap, idx) => (
-                <div key={snap.id} className="group relative bg-slate-950 border border-slate-800 rounded-xl overflow-hidden hover:border-cyan-500/50 transition shadow-md">
+                <div key={snap.id} className="group relative bg-elevated border border-line rounded-xl overflow-hidden hover:border-accent/60 transition">
                   <button
                     type="button"
                     className="relative block w-full aspect-video bg-black cursor-pointer"
@@ -335,26 +359,26 @@ export function CaseGalleryDrawer({
                     aria-label={`Open snapshot ${idx + 1} (${snap.feedType}) to annotate`}
                   >
                     <AnnotatedThumb snap={snap} />
-                    <span className="absolute top-2 left-2 bg-slate-900/80 backdrop-blur-md px-2 py-0.5 rounded text-xs font-bold text-cyan-300 border border-slate-700 uppercase">
+                    <span className="absolute top-2 left-2 bg-media-scrim/80 backdrop-blur-md px-2 py-0.5 rounded text-xs font-bold text-media-fg border border-media-border/20 uppercase">
                       {snap.feedType}
                     </span>
-                    <span className="absolute inset-0 bg-cyan-500/10 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 flex items-center justify-center transition">
-                      <span className="bg-slate-900/90 text-white text-xs px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 shadow">
-                        <Maximize2 className="w-3.5 h-3.5 text-cyan-400" /> Annotate / Inspect
+                    <span className="absolute inset-0 bg-accent/10 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 flex items-center justify-center transition">
+                      <span className="bg-media-scrim/90 text-media-fg text-xs px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 shadow">
+                        <Maximize2 className="w-3.5 h-3.5" /> Annotate / Inspect
                       </span>
                     </span>
                   </button>
 
-                  <div className="p-3 flex items-center justify-between text-xs">
+                  <div className="p-2.5 flex items-center justify-between text-xs">
                     <div>
-                      <div className="flex items-center gap-1 text-xs text-slate-300">
+                      <div className="flex items-center gap-1 text-xs text-fg-muted font-mono clinical-nums">
                         <Clock className="w-3 h-3" aria-hidden="true" />
                         <span>{new Date(snap.timestamp).toLocaleTimeString()}</span>
                       </div>
                       {snap.annotations?.badges && snap.annotations.badges.length > 0 && (
                         <div className="flex items-center gap-1 mt-1">
-                          <Tag className="w-3 h-3 text-cyan-400" aria-hidden="true" />
-                          <span className="text-xs text-slate-200 font-mono">
+                          <Tag className="w-3 h-3 text-accent" aria-hidden="true" />
+                          <span className="text-xs text-fg font-mono">
                             {snap.annotations.badges.map((b) => (b.toothNumber.startsWith('#') ? b.toothNumber : `#${b.toothNumber}`)).join(', ')}
                           </span>
                         </div>
@@ -366,18 +390,18 @@ export function CaseGalleryDrawer({
                         onClick={() => void handleDownloadPng(snap)}
                         title="Download annotated PNG"
                         aria-label={`Download annotated PNG of snapshot ${idx + 1}`}
-                        className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 transition border border-slate-700 focus-visible:ring-2 focus-visible:ring-cyan-400"
+                        className="p-2 rounded-lg bg-surface hover:bg-sunken text-fg transition border border-line cursor-pointer"
                       >
-                        <Download className="w-4 h-4" />
+                        <Download className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirm({ kind: 'delete', snap })}
                         title="Delete snapshot"
                         aria-label={`Delete snapshot ${idx + 1}`}
-                        className="p-1.5 rounded-lg bg-rose-950/30 hover:bg-rose-900/60 text-rose-200 transition border border-rose-900/40 focus-visible:ring-2 focus-visible:ring-rose-400"
+                        className="p-2 rounded-lg bg-danger-soft hover:bg-danger/20 text-danger transition border border-danger/40 cursor-pointer"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
@@ -385,42 +409,85 @@ export function CaseGalleryDrawer({
               ))
             )}
           </div>
-        </div>
+        )}
+      </div>
 
-        {onEndAndClearCase && (
-          <div className="p-3 bg-slate-950 border-t border-slate-800">
+      {/* Non-clipping Sticky Footer: Export PDF + Clear Case side-by-side */}
+      <div className="shrink-0 border-t border-line bg-surface p-3 space-y-2">
+        {error && (
+          <p role="alert" className="text-xs font-medium text-danger">
+            {error}
+          </p>
+        )}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleExportPdf}
+            disabled={isExporting || snapshots.length === 0}
+            aria-label="Export Case Summary PDF"
+            className={`flex-1 min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl font-semibold text-xs transition-all duration-150 ${
+              isExporting || snapshots.length === 0
+                ? 'bg-elevated text-fg-muted border border-line cursor-not-allowed'
+                : 'bg-accent hover:bg-accent-hover text-accent-fg active:scale-[0.97] cursor-pointer'
+            }`}
+          >
+            <FileCheck className="w-4 h-4 shrink-0" />
+            <span>{isExporting ? 'Compiling PDF...' : 'Export PDF'}</span>
+          </button>
+
+          {onEndAndClearCase && (
             <button
               type="button"
               onClick={() => setConfirm({ kind: 'clear' })}
-              className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-rose-950/50 hover:bg-rose-900/70 text-rose-100 border border-rose-900/60 font-semibold text-sm transition focus-visible:ring-2 focus-visible:ring-rose-400"
+              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-danger-soft hover:bg-danger/20 text-danger border border-danger/40 font-semibold text-xs transition cursor-pointer shrink-0"
             >
-              <Trash2 className="w-4 h-4" /> End &amp; Clear Case
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear Case</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
+      </div>
 
-        {confirm && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/70 p-4">
-            <div role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-desc" className="w-full max-w-sm bg-slate-900 border border-slate-700 rounded-xl p-4 shadow-2xl">
-              <h4 id="confirm-title" className="text-sm font-bold text-white">
-                {confirm.kind === 'delete' ? 'Delete this snapshot?' : 'End & clear this case?'}
-              </h4>
-              <p id="confirm-desc" className="mt-1.5 text-sm text-slate-300">
-                {confirm.kind === 'delete'
-                  ? 'The image and its annotations are removed from this device. This cannot be undone.'
-                  : 'All snapshots, annotations, chat and notes stored on this device for this case will be permanently deleted. Export the PDF first if you need a record.'}
-              </p>
-              <div className="mt-3 flex justify-end gap-2">
-                <button type="button" autoFocus onClick={() => setConfirm(null)} className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm focus-visible:ring-2 focus-visible:ring-cyan-400">
-                  Cancel
-                </button>
-                <button type="button" onClick={() => void runConfirm()} className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold focus-visible:ring-2 focus-visible:ring-white">
-                  {confirm.kind === 'delete' ? 'Delete' : 'End & Clear'}
-                </button>
-              </div>
+      {confirm && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/70 p-4">
+          <div role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-desc" className="w-full max-w-sm bg-surface border border-line rounded-xl p-4 shadow-2xl">
+            <h4 id="confirm-title" className="text-sm font-bold text-fg">
+              {confirm.kind === 'delete' ? 'Delete this snapshot?' : 'End & clear this case?'}
+            </h4>
+            <p id="confirm-desc" className="mt-1.5 text-xs text-fg-muted leading-relaxed">
+              {confirm.kind === 'delete'
+                ? 'The image and its annotations are removed from this device. This cannot be undone.'
+                : 'All snapshots, annotations, chat and notes stored on this device for this case will be permanently deleted. Export the PDF first if you need a record.'}
+            </p>
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setConfirm(null)}
+                className="px-3 py-1.5 rounded-lg bg-elevated hover:bg-sunken border border-line text-fg text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void runConfirm()}
+                className="px-3 py-1.5 rounded-lg bg-danger text-white text-xs font-semibold cursor-pointer"
+              >
+                {confirm.kind === 'delete' ? 'Delete' : 'End & Clear'}
+              </button>
             </div>
           </div>
-        )}
+        </div>
+      )}
+    </div>
+  );
+
+  if (embedded) return body;
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm animate-fadeIn">
+      <div role="dialog" aria-modal="true" aria-label="Case documentation gallery" className="relative w-full max-w-md h-full flex flex-col shadow-2xl border-l border-line">
+        {body}
       </div>
     </div>
   );

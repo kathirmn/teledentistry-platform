@@ -11,12 +11,13 @@ test('@slow bandwidth monitor shows real metrics under throttling and the forced
   await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 300, downloadThroughput: (300 * 1024) / 8, uploadThroughput: (300 * 1024) / 8 });
 
   await expectPlayingVideo(senior.page, '[data-feed="webcam"] video');
+  await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
   const banner = junior.page.getByText(/^(Optimal connection|Moderate bandwidth|Critical rural tier)$/).first();
   await expect(banner).toBeVisible();
 
   // Real metrics: numeric RTT / uplink appear (not "Measuring…" forever) and are not constant noise.
-  await junior.page.waitForFunction(() => /RTT:\s*\d+ms/.test(document.body.innerText) && /Uplink:\s*\d+\s*kbps/.test(document.body.innerText), undefined, { timeout: 45_000 });
-  const readUplink = () => junior.page.evaluate(() => Number(/Uplink:\s*(\d+)\s*kbps/.exec(document.body.innerText)?.[1] ?? NaN));
+  await junior.page.waitForFunction(() => /RTT\s*\d+ms/.test(document.body.innerText) && /Uplink\s*\d+\s*kbps/.test(document.body.innerText), undefined, { timeout: 45_000 });
+  const readUplink = () => junior.page.evaluate(() => Number(/Uplink\s*(\d+)\s*kbps/.exec(document.body.innerText)?.[1] ?? NaN));
   const samples = new Set<number>();
   for (let i = 0; i < 4; i++) {
     samples.add(await readUplink());
@@ -32,6 +33,7 @@ test('@slow bandwidth monitor shows real metrics under throttling and the forced
   await junior.page.getByRole('button', { name: /close settings/i }).click();
 
   // Forced low-bandwidth tier -> moderate/critical banner
+  await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
   await junior.page.getByRole('button', { name: /low-bw mode/i }).click();
   await expect(junior.page.getByText(/^(Moderate bandwidth|Critical rural tier)$/).first()).toBeVisible({ timeout: 20_000 });
   await expect(junior.page.getByRole('button', { name: /FORCED ON/ })).toBeVisible();

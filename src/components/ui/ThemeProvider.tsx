@@ -2,12 +2,12 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { usePathname } from 'next/navigation';
+import { Contrast, Moon, Sun } from 'lucide-react';
 
 export type Theme = 'operatory-dark' | 'clinical-light' | 'high-contrast';
 export type ThemeSelection = Theme | 'auto';
 
-export const THEMES: ReadonlyArray<{ id: ThemeSelection; label: string }> = [
-  { id: 'auto', label: 'Auto (by screen)' },
+export const THEMES: ReadonlyArray<{ id: Theme; label: string }> = [
   { id: 'clinical-light', label: 'Clinical Light' },
   { id: 'operatory-dark', label: 'Operatory Dark' },
   { id: 'high-contrast', label: 'High Contrast AAA' },
@@ -99,24 +99,41 @@ export function useTheme(): ThemeContextValue {
   return ctx;
 }
 
-/** Accessible theme selector using semantic tokens. */
+const THEME_ICONS: Record<Theme, React.ReactNode> = {
+  'clinical-light': <Sun className="w-3.5 h-3.5" aria-hidden />,
+  'operatory-dark': <Moon className="w-3.5 h-3.5" aria-hidden />,
+  'high-contrast': <Contrast className="w-3.5 h-3.5" aria-hidden />,
+};
+
+/** Compact 3-icon segmented theme toggle (Light / Dark / High Contrast AAA). */
 export function ThemeSwitcher({ className = '' }: { className?: string }) {
-  const { selection, setTheme } = useTheme();
+  const { theme, setTheme } = useTheme();
   return (
-    <label className={`inline-flex items-center gap-1.5 text-xs text-fg-muted ${className}`}>
-      <span className="sr-only">Colour theme</span>
-      <select
-        aria-label="Colour theme"
-        value={selection}
-        onChange={(e) => setTheme(e.target.value as ThemeSelection)}
-        className="min-h-[40px] bg-surface border border-line rounded-lg px-2.5 py-1.5 text-xs font-medium text-fg focus:outline-none focus:border-accent"
-      >
-        {THEMES.map((t) => (
-          <option key={t.id} value={t.id}>
-            {t.label}
-          </option>
-        ))}
-      </select>
-    </label>
+    <div
+      role="group"
+      aria-label="Colour theme"
+      className={`inline-flex items-center p-0.5 rounded-lg bg-elevated border border-line ${className}`}
+    >
+      {THEMES.map((t) => {
+        const active = theme === t.id;
+        return (
+          <button
+            key={t.id}
+            type="button"
+            title={t.label}
+            aria-label={t.label}
+            aria-pressed={active}
+            onClick={() => setTheme(t.id)}
+            className={`inline-flex items-center justify-center w-8 h-8 rounded-md transition cursor-pointer ${
+              active
+                ? 'bg-surface text-fg shadow-sm border border-line/80'
+                : 'text-fg-subtle hover:text-fg'
+            }`}
+          >
+            {THEME_ICONS[t.id]}
+          </button>
+        );
+      })}
+    </div>
   );
 }

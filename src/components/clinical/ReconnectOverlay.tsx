@@ -1,71 +1,78 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Loader2, RefreshCw } from 'lucide-react';
+import { RefreshCw, WifiOff } from 'lucide-react';
 
 interface ReconnectOverlayProps {
   visible: boolean;
-  /** e.g. "Specialist" | "Mobile companion" */
-  target: string;
-  /** 'feed' fills its (relative) parent; 'global' covers the viewport below the header. */
-  scope?: 'feed' | 'global';
-  /** epoch ms when the link dropped; drives the elapsed counter and the force button (default after 5 s). */
+  scope?: 'global' | 'viewport';
+  target?: string;
   disconnectedSince?: number;
-  /** epoch ms of the next automatic retry; shows "Retrying in Ns" when provided. */
-  nextRetryAt?: number;
-  forceAfterSeconds?: number;
   onForceReconnect: () => void;
 }
 
+const SHOW_AFTER_MS = 5000;
+const COUNTDOWN_SECONDS = 15;
+
 export function ReconnectOverlay({
   visible,
-  target,
-  scope = 'feed',
+  scope = 'viewport',
+  target = 'Specialist',
   disconnectedSince,
-  nextRetryAt,
-  forceAfterSeconds = 5,
   onForceReconnect,
 }: ReconnectOverlayProps) {
-  const [now, setNow] = useState(() => Date.now());
-  const [fallbackSince, setFallbackSince] = useState<number>(() => Date.now());
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [reconnecting, setReconnecting] = useState(false);
 
   useEffect(() => {
-    if (!visible) return;
-    setFallbackSince(Date.now());
-    setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 1000);
+    if (!visible) {
+      setElapsedMs(0);
+      setReconnecting(false);
+      return;
+    }
+    const since = disconnectedSince ?? Date.now();
+    const tick = () => setElapsedMs(Date.now() - since);
+    tick();
+    const id = setInterval(tick, 1000);
     return () => clearInterval(id);
-  }, [visible]);
+  }, [visible, disconnectedSince]);
 
-  if (!visible) return null;
+  if (!visible || elapsedMs < SHOW_AFTER_MS) return null;
 
-  const since = disconnectedSince ?? fallbackSince;
-  const elapsed = Math.max(0, Math.floor((now - since) / 1000));
-  const retryIn = nextRetryAt ? Math.max(0, Math.ceil((nextRetryAt - now) / 1000)) : null;
-  const canForce = elapsed >= forceAfterSeconds;
+  const remaining = Math.max(0, COUNTDOWN_SECONDS - Math.floor((elapsedMs - SHOW_AFTER_MS) / 1000));
+  const trigger = () => {
+    setReconnecting(true);
+    onForceReconnect();
+    setTimeout(() => setReconnecting(false), 3000);
+  };
+
+  const pos =
+    scope === 'global'
+      ? 'fixed top-16 left-1/2 -translate-x-1/2 z-40 max-w-md w-[calc(100%-2rem)] rounded-xl shadow-xl'
+      : 'absolute inset-0 z-30 rounded-xl';
 
   return (
     <div
-      role="alert"
-      aria-live="assertive"
-      className={`${
-        scope === 'global' ? 'fixed inset-x-0 bottom-0 top-14 z-[60]' : 'absolute inset-0 z-40'
-      } flex flex-col items-center justify-center gap-2 bg-slate-950/70 backdrop-blur-[2px] text-center p-4`}
+      role="status"
+      aria-live="polite"
+      className={`${pos} bg-surface/95 backdrop-blur-md border border-warning/60 flex flex-col items-center justify-center p-4 text-center`}
     >
-      <Loader2 className="w-8 h-8 text-amber-400 motion-safe:animate-spin" aria-hidden="true" />
-      <p className="text-sm font-semibold text-amber-200">Reconnecting to {target}…</p>
-      <p className="text-xs text-slate-300 font-mono">
-        {retryIn !== null ? `Retrying in ${retryIn}s · ` : ''}disconnected {elapsed}s
+      <div className="flex items-center gap-2 text-warning font-semibold text-sm">
+        <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
+        <span>Reconnecting to {target}...</span>
+      </div>
+      <p className="text-xs text-fg-muted mt-1 font-mono clinical-nums">
+        {remaining > 0 ? `Auto-retrying in ${remaining}s` : 'Network still unreachable — retry manually'}
       </p>
-      {canForce && (
-        <button
-          type="button"
-          onClick={onForceReconnect}
-          className="mt-1 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
-        >
-          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" /> Force reconnect media
-        </button>
-      )}
+      <button
+        type="button"
+        onClick={trigger}
+        disabled={reconnecting}
+        className="mt-2.5 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 text-accent-fg text-xs font-semibold transition cursor-pointer"
+      >
+        <RefreshCw className={`w-3.5 h-3.5 ${reconnecting ? 'animate-spin' : ''}`} aria-hidden="true" />
+        <span>{reconnecting ? 'Reconnecting...' : 'Reconnect media'}</span>
+      </button>
     </div>
   );
 }

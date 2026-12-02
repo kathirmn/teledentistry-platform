@@ -55,6 +55,12 @@ const config: Config = {
           soft: token("danger-soft"),
         },
         focus: token("focus-ring"),
+        media: {
+          scrim: token("media-scrim"),
+          fg: token("media-fg"),
+          muted: token("media-fg-muted"),
+          border: token("media-border"),
+        },
         dental: {
           50: "#f0f9ff",
           100: "#e0f2fe",
