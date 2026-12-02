@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, m } from 'framer-motion';
+import { POPOVER_MOTION } from '@/lib/motion';
 import { ParticipantRole } from '@/lib/webrtc-types';
 import type { AudioDeviceOption } from '@/components/communication/ControlDockTypes';
 import {
@@ -102,7 +104,7 @@ export function ControlDock({
       className="h-[72px] shrink-0 bg-canvas px-3 pb-2 flex items-center justify-center z-30 select-none"
     >
       {/* Unified Floating Glassmorphic Studio Capsule */}
-      <div className="inline-flex items-center gap-1 px-2 py-1.5 rounded-2xl bg-surface/90 backdrop-blur-xl border border-line shadow-lg">
+      <div className="inline-flex items-center gap-1 px-2 py-1.5 rounded-2xl bg-surface/90 glass-specular border border-line shadow-lg">
         {/* Hardware Group: Mic + Cameras + Mobile */}
         <div ref={micRef} className="relative flex items-center">
           <button
@@ -130,8 +132,13 @@ export function ControlDock({
             </button>
           )}
 
-          {micOpen && (
-            <div className="animate-popoverIn absolute bottom-14 left-0 w-64 rounded-xl bg-surface border border-line p-2.5 shadow-xl z-50 text-xs space-y-2">
+          <AnimatePresence>
+            {micOpen && (
+              <m.div
+                {...POPOVER_MOTION}
+                style={{ transformOrigin: 'bottom left' }}
+                className="absolute bottom-14 left-0 w-64 rounded-xl bg-surface/95 glass-specular border border-line p-2.5 shadow-xl z-50 text-xs space-y-2"
+              >
               {micDevices.length > 0 && onSelectMic && (
                 <div>
                   <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-fg-subtle">Microphone</p>
@@ -172,8 +179,9 @@ export function ControlDock({
                   ))}
                 </div>
               )}
-            </div>
-          )}
+              </m.div>
+            )}
+          </AnimatePresence>
         </div>
 
         {isJunior && (

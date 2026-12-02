@@ -2,6 +2,8 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
+import { AnimatePresence, m } from 'framer-motion';
+import { SPRING_PANEL } from '@/lib/motion';
 import { io, Socket } from 'socket.io-client';
 import {
   BatteryLow,
@@ -93,6 +95,7 @@ export default function MobileCompanionPage() {
   const [battery, setBattery] = useState<{ level: number; charging: boolean } | null>(null);
   const [showControls, setShowControls] = useState(false);
   const [micToast, setMicToast] = useState<string | null>(null);
+  const [focusReticle, setFocusReticle] = useState<{ x: number; y: number; key: number } | null>(null);
   const [revokedMsg, setRevokedMsg] = useState('');
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -637,7 +640,13 @@ export default function MobileCompanionPage() {
   };
   const onPointerDown = (e: React.PointerEvent) => {
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.current.size === 2) pinchStart.current = { dist: dist(), zoom };
+    if (pointers.current.size === 2) {
+      pinchStart.current = { dist: dist(), zoom };
+    } else if (pointers.current.size === 1) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      setFocusReticle({ x: e.clientX - rect.left, y: e.clientY - rect.top, key: Date.now() });
+      setTimeout(() => setFocusReticle(null), 1200);
+    }
   };
   const onPointerMove = (e: React.PointerEvent) => {
     if (!pointers.current.has(e.pointerId)) return;
@@ -688,6 +697,7 @@ export default function MobileCompanionPage() {
   const lowBatt = battery && battery.level < LOW_BATTERY && !battery.charging;
 
   const toggleAssistantMic = () => {
+    navigator.vibrate?.(10);
     setIsAssistantAudioEnabled((prev) => {
       const next = !prev;
       setMicToast(next ? 'Assistant audio streaming to clinic PC' : 'Mic muted to prevent echo');
@@ -741,6 +751,20 @@ export default function MobileCompanionPage() {
         onPointerCancel={onPointerUp}
       >
         <video ref={videoRef} autoPlay playsInline muted aria-label="Camera viewfinder" className="w-full h-full object-cover" />
+        <AnimatePresence>
+          {focusReticle && (
+            <m.div
+              key={focusReticle.key}
+              initial={{ opacity: 0.95, scale: 1.35 }}
+              animate={{ opacity: 0, scale: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 1.1, ease: [0.22, 1, 0.36, 1] }}
+              style={{ left: focusReticle.x - 28, top: focusReticle.y - 28 }}
+              className="pointer-events-none absolute z-20 w-14 h-14 rounded-xl border-2 border-amber-400 shadow-[0_0_0_1px_rgba(0,0,0,0.4)]"
+              aria-hidden
+            />
+          )}
+        </AnimatePresence>
         {zc && zoom > zc.min + 0.01 && (
           <div className="absolute top-16 left-1/2 -translate-x-1/2 z-20 pointer-events-none bg-media-scrim/75 backdrop-blur-xl px-2.5 py-1 rounded-full border border-media-border/20 text-xs text-media-fg font-mono clinical-nums">
             {zoom.toFixed(1)}×
@@ -767,8 +791,16 @@ export default function MobileCompanionPage() {
           </div>
         )}
 
-        {showControls && (
-          <div className="w-full max-w-sm rounded-2xl bg-media-scrim/85 backdrop-blur-xl border border-media-border/20 p-3.5 space-y-3 animate-popoverIn" aria-label="Camera controls">
+        <AnimatePresence>
+          {showControls && (
+            <m.div
+              initial={{ opacity: 0, y: 16 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 12 }}
+              transition={SPRING_PANEL}
+              className="w-full max-w-sm rounded-2xl bg-media-scrim/85 glass-specular border border-media-border/20 p-3.5 space-y-3"
+              aria-label="Camera controls"
+            >
             {zc && (
               <label className="block text-xs text-media-fg">
                 <span className="flex items-center gap-1.5 mb-1"><ZoomIn className="w-4 h-4 text-teal-400" aria-hidden /> Zoom <span className="font-mono text-media-fg-muted ml-auto">{zoom.toFixed(1)}×</span></span>
@@ -793,22 +825,27 @@ export default function MobileCompanionPage() {
             {!zc && !ec && !caps.focusMode && (
               <p className="text-xs text-media-fg-muted text-center">Standard auto-exposure &amp; focus active.</p>
             )}
-          </div>
-        )}
+            </m.div>
+          )}
+        </AnimatePresence>
 
         <div className="flex items-center justify-center gap-3.5">
-          <button
-            type="button"
-            onClick={toggleTorch}
-            disabled={!caps.torch}
-            aria-pressed={isTorchOn}
-            aria-label={isTorchOn ? 'Turn torch off' : 'Turn torch on'}
-            className={`w-[52px] h-[52px] rounded-full border backdrop-blur-xl flex items-center justify-center transition active:scale-[0.95] disabled:opacity-35 ${
-              isTorchOn ? 'bg-amber-400 text-slate-950 border-amber-300' : 'bg-media-scrim/80 border-media-border/20 text-media-fg hover:bg-white/15'
-            }`}
-          >
-            {isTorchOn ? <Flashlight className="w-5 h-5" aria-hidden /> : <FlashlightOff className="w-5 h-5" aria-hidden />}
-          </button>
+          {caps.torch && (
+            <button
+              type="button"
+              onClick={() => {
+                navigator.vibrate?.(10);
+                void toggleTorch();
+              }}
+              aria-pressed={isTorchOn}
+              aria-label={isTorchOn ? 'Turn torch off' : 'Turn torch on'}
+              className={`w-[52px] h-[52px] rounded-full border backdrop-blur-xl flex items-center justify-center transition active:scale-[0.95] ${
+                isTorchOn ? 'bg-amber-400 text-slate-950 border-amber-300' : 'bg-media-scrim/80 border-media-border/20 text-media-fg hover:bg-white/15'
+              }`}
+            >
+              {isTorchOn ? <Flashlight className="w-5 h-5" aria-hidden /> : <FlashlightOff className="w-5 h-5" aria-hidden />}
+            </button>
+          )}
 
           <button
             type="button"

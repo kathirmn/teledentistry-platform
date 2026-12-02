@@ -4,6 +4,8 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { createPortal } from 'react-dom';
 import { usePathname } from 'next/navigation';
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
+import { AnimatePresence, m } from 'framer-motion';
+import { SPRING_SNAPPY } from '@/lib/motion';
 
 export type ToastVariant = 'info' | 'success' | 'warning' | 'error';
 
@@ -115,36 +117,43 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       aria-label="Notifications"
     >
       <div aria-live="polite" aria-relevant="additions text" className={`w-full flex flex-col gap-2 ${isRoom ? 'items-start' : 'items-center'}`}>
-        {items.map((t) => (
-          <div
-            key={t.id}
-            role={t.variant === 'error' ? 'alert' : 'status'}
-            className={`pointer-events-auto w-full animate-toastIn flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 shadow-lg ${STYLE[t.variant].box}`}
-          >
-            <span className="mt-0.5 shrink-0">{STYLE[t.variant].icon}</span>
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-semibold leading-snug">{t.title}</p>
-              {t.description && <p className="text-xs text-fg-muted mt-0.5 leading-snug break-words">{t.description}</p>}
-              {t.action && (
-                <button
-                  type="button"
-                  onClick={() => { t.action?.onClick(); dismiss(t.id); }}
-                  className="mt-1.5 text-xs font-bold text-accent underline underline-offset-2"
-                >
-                  {t.action.label}
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              aria-label={`Dismiss notification: ${t.title}`}
-              onClick={() => dismiss(t.id)}
-              className="shrink-0 p-1.5 -m-1 rounded-lg text-fg-subtle hover:text-fg hover:bg-elevated transition"
+        <AnimatePresence initial={false}>
+          {items.map((t) => (
+            <m.div
+              key={t.id}
+              layout
+              initial={{ opacity: 0, y: isRoom ? 12 : -12, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              transition={SPRING_SNAPPY}
+              role={t.variant === 'error' ? 'alert' : 'status'}
+              className={`pointer-events-auto w-full flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 shadow-lg glass-specular ${STYLE[t.variant].box}`}
             >
-              <X className="w-4 h-4" aria-hidden />
-            </button>
-          </div>
-        ))}
+              <span className="mt-0.5 shrink-0">{STYLE[t.variant].icon}</span>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-semibold leading-snug">{t.title}</p>
+                {t.description && <p className="text-xs text-fg-muted mt-0.5 leading-snug break-words">{t.description}</p>}
+                {t.action && (
+                  <button
+                    type="button"
+                    onClick={() => { t.action?.onClick(); dismiss(t.id); }}
+                    className="mt-1.5 text-xs font-bold text-accent underline underline-offset-2"
+                  >
+                    {t.action.label}
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label={`Dismiss notification: ${t.title}`}
+                onClick={() => dismiss(t.id)}
+                className="shrink-0 p-1.5 -m-1 rounded-lg text-fg-subtle hover:text-fg hover:bg-elevated transition"
+              >
+                <X className="w-4 h-4" aria-hidden />
+              </button>
+            </m.div>
+          ))}
+        </AnimatePresence>
       </div>
     </div>
   );

@@ -2,6 +2,8 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { AnimatePresence, m } from 'framer-motion';
+import { POPOVER_MOTION, SPRING_SNAPPY } from '@/lib/motion';
 import { ParticipantRole } from '@/lib/webrtc-types';
 import { useSessionTimer } from '@/hooks/useSessionTimer';
 import type { LowBandwidthStats } from '@/components/clinical/LowBandwidthBanner';
@@ -156,17 +158,27 @@ export function SessionHeader({
         aria-pressed={active}
         className={`relative h-9 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
           active
-            ? 'bg-accent-soft text-accent-soft-fg border-accent/50'
+            ? 'text-accent-soft-fg border-accent/50'
             : 'bg-elevated hover:bg-sunken text-fg-muted hover:text-fg border-line'
         }`}
       >
-        {icon}
-        <span className="hidden md:inline">{label}</span>
-        {typeof badge === 'number' && badge > 0 && (
-          <span className="px-1.5 py-0.5 rounded-full bg-accent text-accent-fg text-[11px] font-mono font-bold leading-none clinical-nums">
-            {badge}
-          </span>
+        {active && (
+          <m.span
+            layoutId="header-dock-pill"
+            transition={SPRING_SNAPPY}
+            className="absolute inset-0 rounded-lg bg-accent-soft"
+            aria-hidden
+          />
         )}
+        <span className="relative z-10 inline-flex items-center gap-1.5">
+          {icon}
+          <span className="hidden md:inline">{label}</span>
+          {typeof badge === 'number' && badge > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full bg-accent text-accent-fg text-[11px] font-mono font-bold leading-none clinical-nums">
+              {badge}
+            </span>
+          )}
+        </span>
       </button>
     );
   };
@@ -259,50 +271,54 @@ export function SessionHeader({
             )}
           </button>
 
-          {netOpen &&
-            typeof document !== 'undefined' &&
+          {typeof document !== 'undefined' &&
             createPortal(
-              <div
-                ref={netPopoverRef}
-                style={{ top: netPos.top, left: netPos.left }}
-                className="fixed w-72 rounded-xl bg-surface border border-line p-3.5 shadow-2xl z-[120] space-y-3 text-xs animate-popoverIn"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-fg flex items-center gap-1.5">
-                    <Activity className="w-3.5 h-3.5 text-accent" aria-hidden />
-                    {tierMeta.full}
-                  </span>
-                </div>
+              <AnimatePresence>
+                {netOpen && (
+                  <m.div
+                    ref={netPopoverRef}
+                    style={{ top: netPos.top, left: netPos.left, transformOrigin: 'top right' }}
+                    {...POPOVER_MOTION}
+                    className="fixed w-72 rounded-xl bg-surface/95 glass-specular border border-line p-3.5 shadow-2xl z-[120] space-y-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-fg flex items-center gap-1.5">
+                        <Activity className="w-3.5 h-3.5 text-accent" aria-hidden />
+                        {tierMeta.full}
+                      </span>
+                    </div>
 
-                <dl className="grid grid-cols-3 gap-2 bg-elevated border border-line rounded-lg p-2 font-mono clinical-nums">
-                  <div>
-                    <dt className="text-[11px] text-fg-subtle">RTT</dt>
-                    <dd className="text-fg font-semibold">{num(networkStats.rttMs) ? `${Math.round(networkStats.rttMs)}ms` : '--'}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-[11px] text-fg-subtle">Loss</dt>
-                    <dd className="text-fg font-semibold">{num(networkStats.packetLossPercent) ? `${networkStats.packetLossPercent.toFixed(1)}%` : '--'}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-[11px] text-fg-subtle">Uplink</dt>
-                    <dd className="text-fg font-semibold">{num(networkStats.currentUplinkKbps) ? `${Math.round(networkStats.currentUplinkKbps)} kbps` : '--'}</dd>
-                  </div>
-                </dl>
+                    <dl className="grid grid-cols-3 gap-2 bg-elevated border border-line rounded-lg p-2 font-mono clinical-nums">
+                      <div>
+                        <dt className="text-[11px] text-fg-subtle">RTT</dt>
+                        <dd className="text-fg font-semibold">{num(networkStats.rttMs) ? `${Math.round(networkStats.rttMs)}ms` : '--'}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-[11px] text-fg-subtle">Loss</dt>
+                        <dd className="text-fg font-semibold">{num(networkStats.packetLossPercent) ? `${networkStats.packetLossPercent.toFixed(1)}%` : '--'}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-[11px] text-fg-subtle">Uplink</dt>
+                        <dd className="text-fg font-semibold">{num(networkStats.currentUplinkKbps) ? `${Math.round(networkStats.currentUplinkKbps)} kbps` : '--'}</dd>
+                      </div>
+                    </dl>
 
-                <button
-                  type="button"
-                  onClick={onToggleForceLowBandwidth}
-                  aria-pressed={networkStats.forcedLowBandwidth}
-                  className={`w-full min-h-[38px] flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
-                    networkStats.forcedLowBandwidth
-                      ? 'bg-accent text-accent-fg border-accent'
-                      : 'bg-elevated hover:bg-sunken text-fg border-line'
-                  }`}
-                >
-                  <Sliders className="w-3.5 h-3.5" aria-hidden />
-                  <span>{networkStats.forcedLowBandwidth ? 'Low-BW mode: FORCED ON' : 'Low-BW mode: AUTO'}</span>
-                </button>
-              </div>,
+                    <button
+                      type="button"
+                      onClick={onToggleForceLowBandwidth}
+                      aria-pressed={networkStats.forcedLowBandwidth}
+                      className={`w-full min-h-[38px] flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                        networkStats.forcedLowBandwidth
+                          ? 'bg-accent text-accent-fg border-accent'
+                          : 'bg-elevated hover:bg-sunken text-fg border-line'
+                      }`}
+                    >
+                      <Sliders className="w-3.5 h-3.5" aria-hidden />
+                      <span>{networkStats.forcedLowBandwidth ? 'Low-BW mode: FORCED ON' : 'Low-BW mode: AUTO'}</span>
+                    </button>
+                  </m.div>
+                )}
+              </AnimatePresence>,
               document.body
             )}
         </div>

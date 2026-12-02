@@ -10,6 +10,7 @@ import '@fontsource/jetbrains-mono/600.css';
 import './globals.css';
 import { ThemeProvider, THEME_INIT_SCRIPT } from '@/components/ui/ThemeProvider';
 import { ToastProvider } from '@/components/ui/Toast';
+import { MotionRoot } from '@/components/ui/MotionRoot';
 import { ServiceWorkerRegistrar } from '@/components/ui/ServiceWorkerRegistrar';
 
 export const metadata: Metadata = {
@@ -36,12 +37,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body className="h-full overflow-hidden bg-canvas text-fg font-sans flex flex-col">
         <a href="#main" className="skip-link">Skip to main content</a>
-        <ThemeProvider>
-          <ToastProvider>
-            {children}
-            <ServiceWorkerRegistrar />
-          </ToastProvider>
-        </ThemeProvider>
+        <MotionRoot>
+          <ThemeProvider>
+            <ToastProvider>
+              {children}
+              <ServiceWorkerRegistrar />
+            </ToastProvider>
+          </ThemeProvider>
+        </MotionRoot>
       </body>
     </html>
   );

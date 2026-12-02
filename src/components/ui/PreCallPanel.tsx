@@ -275,9 +275,9 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
   })();
 
   const barHeights = [
-    Math.max(22, Math.min(100, level * 1.1)),
-    Math.max(22, Math.min(100, level * 1.4)),
-    Math.max(22, Math.min(100, level * 0.9)),
+    Math.max(6, Math.min(16, Math.round(6 + level * 0.12))),
+    Math.max(12, Math.min(20, Math.round(12 + level * 0.14))),
+    Math.max(6, Math.min(16, Math.round(6 + level * 0.12))),
   ];
 
   return (
@@ -485,7 +485,7 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
               <span
                 key={i}
                 className={`w-[3px] rounded-full transition-all duration-75 ${micMuted || mic.status === 'fail' ? 'bg-media-fg/35' : 'bg-emerald-400'}`}
-                style={{ height: micMuted || mic.status === 'fail' ? '4px' : `${Math.max(4, Math.round((h / 100) * 16))}px` }}
+                style={{ height: micMuted || mic.status === 'fail' ? '3px' : `${h}px` }}
               />
             ))}
           </div>

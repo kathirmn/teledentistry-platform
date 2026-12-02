@@ -3,6 +3,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ArrowRight, Check, Copy, Loader2, ShieldCheck } from 'lucide-react';
+import { AnimatePresence, m } from 'framer-motion';
+import { EASE_SURFACE, SPRING_SNAPPY } from '@/lib/motion';
 import type { ParticipantRole } from '@/lib/webrtc-types';
 import {
   ApiError,
@@ -245,13 +247,19 @@ export default function LobbyPage() {
                             setRole(item.id);
                             setFormError(null);
                           }}
-                          className={`px-4 py-1.5 rounded-full text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer disabled:opacity-60 ${
-                            selected
-                              ? 'bg-surface text-fg shadow-sm border border-line-strong'
-                              : 'text-fg-muted hover:text-fg'
+                          className={`relative px-4 py-1.5 rounded-full text-xs font-semibold transition-colors duration-150 active:scale-[0.97] cursor-pointer disabled:opacity-60 ${
+                            selected ? 'text-fg' : 'text-fg-muted hover:text-fg'
                           }`}
                         >
-                          {item.label}
+                          {selected && (
+                            <m.span
+                              layoutId="lobby-role-pill"
+                              transition={SPRING_SNAPPY}
+                              className="absolute inset-0 rounded-full bg-surface shadow-sm border border-line-strong"
+                              aria-hidden
+                            />
+                          )}
+                          <span className="relative z-10">{item.label}</span>
                         </button>
                       );
                     })}
@@ -272,8 +280,17 @@ export default function LobbyPage() {
                   </p>
                 </div>
 
-                {created ? (
-                  <div className="space-y-4 pt-1" aria-live="polite">
+                <AnimatePresence mode="wait">
+                  {created ? (
+                    <m.div
+                      key="ready"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={EASE_SURFACE}
+                      className="space-y-4 pt-1"
+                      aria-live="polite"
+                    >
                     <div className="border-t border-b border-line py-4 space-y-3">
                       <p className="text-sm font-semibold text-success flex items-center gap-2">
                         <Check className="w-4 h-4 shrink-0" aria-hidden />
@@ -310,9 +327,18 @@ export default function LobbyPage() {
                       <span>Enter consultation room</span>
                       <ArrowRight className="w-4 h-4" aria-hidden />
                     </button>
-                  </div>
-                ) : (
-                  <form onSubmit={isJunior ? startConsultation : joinConsultation} className="space-y-4" noValidate>
+                    </m.div>
+                  ) : (
+                    <m.form
+                      key="form"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={EASE_SURFACE}
+                      onSubmit={isJunior ? startConsultation : joinConsultation}
+                      className="space-y-4"
+                      noValidate
+                    >
                     <div>
                       <label htmlFor="name" className="block text-xs font-medium text-fg-muted mb-1.5">
                         Your name &amp; clinic label
@@ -412,8 +438,9 @@ export default function LobbyPage() {
                       <span>{isJunior ? 'Start consultation' : 'Join consultation'}</span>
                       {!busy && <ArrowRight className="w-4 h-4" aria-hidden />}
                     </button>
-                  </form>
-                )}
+                    </m.form>
+                  )}
+                </AnimatePresence>
 
                 <ConsentNotice variant="lobby" className="pt-1" />
               </div>

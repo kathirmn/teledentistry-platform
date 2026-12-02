@@ -3,6 +3,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { usePathname } from 'next/navigation';
 import { Contrast, Moon, Sun } from 'lucide-react';
+import { m } from 'framer-motion';
+import { SPRING_SNAPPY } from '@/lib/motion';
 
 export type Theme = 'operatory-dark' | 'clinical-light' | 'high-contrast';
 export type ThemeSelection = Theme | 'auto';
@@ -124,13 +126,19 @@ export function ThemeSwitcher({ className = '' }: { className?: string }) {
             aria-label={t.label}
             aria-pressed={active}
             onClick={() => setTheme(t.id)}
-            className={`inline-flex items-center justify-center w-8 h-8 rounded-md transition cursor-pointer ${
-              active
-                ? 'bg-surface text-fg shadow-sm border border-line/80'
-                : 'text-fg-subtle hover:text-fg'
+            className={`relative inline-flex items-center justify-center w-8 h-8 rounded-md transition cursor-pointer ${
+              active ? 'text-fg' : 'text-fg-subtle hover:text-fg'
             }`}
           >
-            {THEME_ICONS[t.id]}
+            {active && (
+              <m.span
+                layoutId="theme-switcher-pill"
+                transition={SPRING_SNAPPY}
+                className="absolute inset-0 rounded-md bg-surface shadow-sm border border-line/80"
+                aria-hidden
+              />
+            )}
+            <span className="relative z-10">{THEME_ICONS[t.id]}</span>
           </button>
         );
       })}

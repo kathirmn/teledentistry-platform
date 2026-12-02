@@ -308,10 +308,10 @@ function VideoViewportImpl({
         isCssFullscreen
           ? 'fixed inset-0 z-[9999] w-screen h-screen bg-black rounded-none border-none'
           : isSpeaking && !isAudioMuted
-          ? 'w-full h-full border-accent ring-2 ring-accent/40'
+          ? 'w-full h-full border-accent ring-2 ring-accent/70 shadow-[0_0_0_3px_rgba(20,184,166,0.22)]'
           : isPrimary
-          ? 'w-full h-full border-line'
-          : 'w-full aspect-video border-line hover:border-accent/70 cursor-pointer'
+          ? 'w-full h-full border-line ring-1 ring-inset ring-white/10'
+          : 'w-full aspect-video border-line ring-1 ring-inset ring-white/10 hover:border-accent/70 cursor-pointer'
       }`}
       onClick={!isPrimary && onSwapFocus ? onSwapFocus : undefined}
     >

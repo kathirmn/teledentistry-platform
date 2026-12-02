@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, m } from 'framer-motion';
+import { SPRING_SNAPPY } from '@/lib/motion';
 import { FreezeFramePayload, ChatMessage, Participant } from '@/lib/webrtc-types';
 import { exportCasePdf, downloadBytes, downloadBlob } from '@/lib/pdf-export';
 import { renderAnnotatedImage } from '@/lib/annotation-render';
@@ -249,11 +251,19 @@ export function CaseGalleryDrawer({
                 role="tab"
                 aria-selected={active}
                 onClick={() => setSubTab(t.id)}
-                className={`h-8 px-2 rounded-lg text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer truncate ${
-                  active ? 'bg-surface text-fg shadow-sm border border-line' : 'text-fg-muted hover:text-fg'
+                className={`relative h-8 px-2 rounded-lg text-xs font-semibold transition-colors duration-150 active:scale-[0.97] cursor-pointer truncate ${
+                  active ? 'text-fg' : 'text-fg-muted hover:text-fg'
                 }`}
               >
-                {t.label}
+                {active && (
+                  <m.span
+                    layoutId="case-subtab-pill"
+                    transition={SPRING_SNAPPY}
+                    className="absolute inset-0 rounded-lg bg-surface shadow-sm border border-line"
+                    aria-hidden
+                  />
+                )}
+                <span className="relative z-10">{t.label}</span>
               </button>
             );
           })}

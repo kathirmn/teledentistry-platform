@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useRef, useState, useEffect, useCallback } from 'react';
+import { m } from 'framer-motion';
+import { SPRING_PANEL, SPRING_SNAPPY } from '@/lib/motion';
 import {
   FreezeFramePayload,
   TelestrationStroke,
@@ -382,11 +384,14 @@ export function FreezeAnnotateStudio({
   };
 
   return (
-    <div
+    <m.div
       role="dialog"
       aria-modal="true"
       aria-label="Freeze and annotate studio"
-      className="fixed inset-0 z-50 flex flex-col bg-canvas text-fg animate-fadeIn select-none"
+      initial={{ opacity: 0, scale: 0.97 }}
+      animate={{ opacity: 1, scale: 1 }}
+      transition={SPRING_PANEL}
+      className="fixed inset-0 z-50 flex flex-col bg-canvas text-fg select-none"
     >
       {/* Slim 52px Studio Top Bar */}
       <header className="h-[52px] shrink-0 bg-surface border-b border-line px-3 sm:px-4 flex items-center justify-between gap-2">
@@ -421,11 +426,19 @@ export function FreezeAnnotateStudio({
                 type="button"
                 onClick={() => setZoom(z)}
                 aria-pressed={zoom === z}
-                className={`h-7 px-2 rounded-md text-xs font-mono font-semibold clinical-nums transition cursor-pointer ${
-                  zoom === z ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg'
+                className={`relative h-7 px-2 rounded-md text-xs font-mono font-semibold clinical-nums transition cursor-pointer ${
+                  zoom === z ? 'text-fg' : 'text-fg-muted hover:text-fg'
                 }`}
               >
-                {Math.round(z * 100)}%
+                {zoom === z && (
+                  <m.span
+                    layoutId="studio-zoom-pill"
+                    transition={SPRING_SNAPPY}
+                    className="absolute inset-0 rounded-md bg-surface shadow-sm"
+                    aria-hidden
+                  />
+                )}
+                <span className="relative z-10">{Math.round(z * 100)}%</span>
               </button>
             ))}
           </div>
@@ -571,7 +584,7 @@ export function FreezeAnnotateStudio({
 
           {/* Floating Glassmorphic Bottom Studio Toolbar (strictly centered inside left canvas pane) */}
           <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-1.5rem)] overflow-x-auto">
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-surface/90 backdrop-blur-xl border border-line shadow-lg text-xs">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-surface/90 glass-specular border border-line shadow-lg text-xs">
               <div role="toolbar" aria-label="Annotation tools" className="flex items-center gap-0.5">
                 {toolBtn('pointer', 'Pointer / Pan', <MousePointer2 className="w-4 h-4" />)}
                 {toolBtn('arrow', 'Pointer arrow', <MoveRight className="w-4 h-4" />)}
@@ -717,6 +730,6 @@ export function FreezeAnnotateStudio({
           </aside>
         )}
       </div>
-    </div>
+    </m.div>
   );
 }

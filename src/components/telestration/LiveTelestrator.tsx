@@ -45,7 +45,7 @@ interface LiveStroke {
 const MAX_STROKE_POINTS = 5000;
 /** Normalized distance below which a new sample adds nothing visible (keeps payloads small). */
 const MIN_POINT_DELTA = 0.0004;
-const FADE_DURATION = 2500;
+const FADE_DURATION = 1200;
 const MAX_LIVE_STROKES = 200;
 const roleColor = (role: ParticipantRole) => ROLE_COLORS[role] ?? '#06b6d4';
 
@@ -214,13 +214,24 @@ export function LiveTelestrator({
         ctx.shadowBlur = 8;
 
         let last = { x: 0, y: 0 };
-        stroke.points.forEach((pt, i) => {
-          const p = denormalizeCoordinates(pt, cssW, cssH, vw, vh, mirrored);
-          if (i === 0) ctx.moveTo(p.x, p.y);
-          else ctx.lineTo(p.x, p.y);
-          last = p;
-        });
-        ctx.stroke();
+        const pts = stroke.points.map((pt) => denormalizeCoordinates(pt, cssW, cssH, vw, vh, mirrored));
+        last = pts[pts.length - 1];
+        const baseW = stroke.width || 3.5;
+        for (let i = 1; i < pts.length; i++) {
+          const t = i / (pts.length - 1);
+          ctx.beginPath();
+          ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
+          ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.globalAlpha = opacity * (0.15 + 0.85 * t);
+          ctx.lineWidth = Math.max(1.2, baseW * (0.35 + 0.65 * t));
+          ctx.stroke();
+        }
+        // Crisp pinpoint laser tip
+        ctx.beginPath();
+        ctx.arc(last.x, last.y, Math.max(2.5, baseW * 0.85), 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.globalAlpha = opacity;
+        ctx.fill();
         ctx.restore();
 
         // Author name pill at the stroke head

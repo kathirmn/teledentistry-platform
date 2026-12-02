@@ -24,6 +24,7 @@
     "@socket.io/redis-adapter": "^8.3.0",
     "clsx": "^2.1.1",
     "fix-webm-duration": "^1.0.6",
+    "framer-motion": "^14.14.0",
     "jose": "^6.2.19",
     "jspdf": "^4.2.1",
     "livekit-client": "^2.23.0",

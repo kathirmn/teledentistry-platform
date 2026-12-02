@@ -16,6 +16,8 @@ import {
   Sun,
   Loader2,
 } from 'lucide-react';
+import { AnimatePresence, m } from 'framer-motion';
+import { MODAL_BACKDROP, MODAL_DIALOG } from '@/lib/motion';
 import { formatDuration } from '@/lib/format';
 import { useModalA11y } from '@/hooks/useModalA11y';
 
@@ -116,8 +118,6 @@ export function MobilePairingModal({
     };
   }, [isOpen, selectedUrl]);
 
-  if (!isOpen) return null;
-
   const run = async (kind: 'gen' | 'revoke', fn: () => void | Promise<void>) => {
     setBusy(kind);
     setActionError(null);
@@ -149,18 +149,22 @@ export function MobilePairingModal({
   const loading = isGenerating || busy === 'gen';
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
-    >
-      <div
-        ref={ref}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="pairing-title"
-        tabIndex={-1}
-        className="relative w-full max-w-md max-h-[95vh] overflow-y-auto bg-surface border border-line rounded-2xl shadow-2xl p-6 text-fg animate-popoverIn"
-      >
+    <AnimatePresence>
+      {isOpen && (
+        <m.div
+          {...MODAL_BACKDROP}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+        >
+          <m.div
+            ref={ref}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pairing-title"
+            tabIndex={-1}
+            {...MODAL_DIALOG}
+            className="relative w-full max-w-md max-h-[95vh] overflow-y-auto bg-surface/95 glass-specular border border-line rounded-2xl shadow-2xl p-6 text-fg focus:outline-none"
+          >
         <button
           type="button"
           onClick={onClose}
@@ -322,7 +326,9 @@ export function MobilePairingModal({
             <Unplug className="w-3.5 h-3.5" aria-hidden="true" /> Unpair mobile
           </button>
         </div>
-      </div>
-    </div>
+          </m.div>
+        </m.div>
+      )}
+    </AnimatePresence>
   );
 }

@@ -2,6 +2,8 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { Activity, Keyboard, Settings, SlidersHorizontal, X } from 'lucide-react';
+import { AnimatePresence, m } from 'framer-motion';
+import { MODAL_BACKDROP, MODAL_DIALOG, SPRING_SNAPPY } from '@/lib/motion';
 import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 import { usePreference, type SnapshotBehaviour, type ToothSystem } from '@/lib/persistence/prefs';
 import { useModalA11y } from '@/hooks/useModalA11y';
@@ -92,21 +94,23 @@ export function SettingsPanel({ isOpen, onClose, onOpenShortcuts, links, metrics
     };
   }, [isOpen, getPeerConnections]);
 
-  if (!isOpen) return null;
-
   return (
-    <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
-    >
-      <div
-        ref={ref}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="settings-title"
-        tabIndex={-1}
-        className="w-full max-w-lg max-h-[90vh] flex flex-col rounded-2xl border border-line bg-surface text-fg shadow-2xl overflow-hidden animate-popoverIn"
-      >
+    <AnimatePresence>
+      {isOpen && (
+        <m.div
+          {...MODAL_BACKDROP}
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+        >
+          <m.div
+            ref={ref}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settings-title"
+            tabIndex={-1}
+            {...MODAL_DIALOG}
+            className="w-full max-w-lg max-h-[90vh] flex flex-col rounded-2xl border border-line bg-surface/95 glass-specular text-fg shadow-2xl overflow-hidden focus:outline-none"
+          >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-line shrink-0">
           <h2 id="settings-title" className="flex items-center gap-2 text-sm font-semibold text-fg">
@@ -130,22 +134,32 @@ export function SettingsPanel({ isOpen, onClose, onOpenShortcuts, links, metrics
               role="tab"
               aria-selected={tab === 'general'}
               onClick={() => setTab('general')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
-                tab === 'general' ? 'bg-surface text-fg shadow-sm border border-line' : 'text-fg-muted hover:text-fg border border-transparent'
+              className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                tab === 'general' ? 'text-fg' : 'text-fg-muted hover:text-fg'
               }`}
             >
-              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" /> General
+              {tab === 'general' && (
+                <m.span layoutId="settings-tab-pill" transition={SPRING_SNAPPY} className="absolute inset-0 rounded-lg bg-surface shadow-sm border border-line" aria-hidden />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-1.5">
+                <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" /> General
+              </span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={tab === 'diagnostics'}
               onClick={() => setTab('diagnostics')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
-                tab === 'diagnostics' ? 'bg-surface text-fg shadow-sm border border-line' : 'text-fg-muted hover:text-fg border border-transparent'
+              className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                tab === 'diagnostics' ? 'text-fg' : 'text-fg-muted hover:text-fg'
               }`}
             >
-              <Activity className="w-3.5 h-3.5" aria-hidden="true" /> Diagnostics
+              {tab === 'diagnostics' && (
+                <m.span layoutId="settings-tab-pill" transition={SPRING_SNAPPY} className="absolute inset-0 rounded-lg bg-surface shadow-sm border border-line" aria-hidden />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5" aria-hidden="true" /> Diagnostics
+              </span>
             </button>
           </div>
         </div>
@@ -276,7 +290,9 @@ export function SettingsPanel({ isOpen, onClose, onOpenShortcuts, links, metrics
             </section>
           )}
         </div>
-      </div>
-    </div>
+          </m.div>
+        </m.div>
+      )}
+    </AnimatePresence>
   );
 }
