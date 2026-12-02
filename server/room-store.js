@@ -13,6 +13,8 @@ const crypto = require('crypto');
  *   touch(entries[{roomId,sub}])               -> heartbeat (Redis impl expires un-touched entries)
  *   setRecording / getRecording
  *   getPairingEpoch / bumpPairingEpoch
+ *   getRoomEpoch / endRoom(roomId) -> {epoch,createdAt,endedAt}   (consultation ended: epoch bump invalidates room tokens)
+ *   sweepIdle({idleMs, endedRetentionMs}) -> purged roomIds
  *   consumeJti(roomId, jti, ttlSeconds)        -> true the first time, false afterwards (single-use tokens)
  *   ping() / close()
  */
@@ -120,6 +122,34 @@ function createMemoryStore({ now = Date.now } = {}) {
       r.jtis.set(jti, t + ttlSeconds * 1000);
       return true;
     },
+    async getRoomEpoch(roomId) {
+      const r = get(roomId);
+      return r ? r.room.roomEpoch || 0 : 0;
+    },
+    async endRoom(roomId) {
+      await this.ensureRoom(roomId);
+      const r = get(roomId);
+      r.room.roomEpoch = (r.room.roomEpoch || 0) + 1;
+      r.room.endedAt = now();
+      r.room.recording = null;
+      r.participants.clear();
+      return { epoch: r.room.roomEpoch, createdAt: r.room.createdAt, endedAt: r.room.endedAt };
+    },
+    /** Purge rooms with no participants idle > idleMs; ended rooms are kept for endedRetentionMs (stale-token tombstone). */
+    async sweepIdle({ idleMs, endedRetentionMs = 13 * 3600 * 1000 }) {
+      const t = now();
+      const purged = [];
+      for (const [id, r] of rooms) {
+        if (r.participants.size) continue;
+        const limit = r.room.endedAt ? endedRetentionMs : idleMs;
+        const since = r.room.endedAt || r.room.lastActivity;
+        if (t - since > limit) {
+          rooms.delete(id);
+          purged.push(id);
+        }
+      }
+      return purged;
+    },
     async ping() {
       return true;
     },
@@ -183,6 +213,8 @@ function createRedisStore({ client, now = Date.now, logger }) {
 
   const expire = (roomId) =>
     Promise.all(['', 'p', 'seen', 'epochs'].map((s) => client.expire(k(roomId, s), DAY)));
+  const ACT = 'td:rooms:activity'; // zset roomId -> last activity ms (drives the idle sweeper)
+  const bump = (roomId) => client.zAdd(ACT, { score: now(), value: roomId });
 
   return {
     kind: 'redis',
@@ -191,6 +223,7 @@ function createRedisStore({ client, now = Date.now, logger }) {
       await client.hSetNX(k(roomId), 'createdAt', createdAt);
       await client.hSetNX(k(roomId), 'pairingEpoch', '0');
       await client.expire(k(roomId), DAY);
+      await client.zAdd(ACT, { score: now(), value: roomId }, { NX: true });
       return this.getRoom(roomId);
     },
     async getRoom(roomId) {
@@ -213,7 +246,7 @@ function createRedisStore({ client, now = Date.now, logger }) {
         const participant = { ...p, streamEpoch };
         await client.hSet(k(roomId, 'p'), p.id, JSON.stringify(participant));
         await client.hSet(k(roomId, 'seen'), p.id, String(now()));
-        await expire(roomId);
+        await Promise.all([expire(roomId), bump(roomId)]);
         return { ok: true, participant, replaced: old };
       });
     },
@@ -224,6 +257,7 @@ function createRedisStore({ client, now = Date.now, logger }) {
         await client.hDel(k(roomId, 'p'), sub);
         await client.hDel(k(roomId, 'seen'), sub);
         if ((await client.hLen(k(roomId, 'p'))) === 0) await client.hDel(k(roomId), 'recording');
+        await bump(roomId);
         return cur;
       });
     },
@@ -251,6 +285,39 @@ function createRedisStore({ client, now = Date.now, logger }) {
     async consumeJti(roomId, jti, ttlSeconds) {
       const ok = await client.set(`td:jti:${roomId}:${jti}`, '1', { NX: true, EX: Math.max(1, ttlSeconds) });
       return ok === 'OK';
+    },
+    async getRoomEpoch(roomId) {
+      return Number((await client.hGet(k(roomId), 'roomEpoch')) || 0);
+    },
+    async endRoom(roomId) {
+      await this.ensureRoom(roomId);
+      const epoch = await client.hIncrBy(k(roomId), 'roomEpoch', 1);
+      const endedAt = now();
+      await client.hSet(k(roomId), 'endedAt', String(endedAt));
+      await client.hDel(k(roomId), 'recording');
+      await Promise.all([client.del(k(roomId, 'p')), client.del(k(roomId, 'seen'))]);
+      await client.zAdd(ACT, { score: endedAt, value: roomId });
+      const createdAt = Number(await client.hGet(k(roomId), 'createdAt'));
+      return { epoch, createdAt, endedAt };
+    },
+    async sweepIdle({ idleMs, endedRetentionMs = 13 * 3600 * 1000 }) {
+      const t = now();
+      const ids = await client.zRangeByScore(ACT, 0, t - Math.min(idleMs, endedRetentionMs), { LIMIT: { offset: 0, count: 200 } });
+      const purged = [];
+      for (const id of ids) {
+        const [list, h] = await Promise.all([listFresh(id), client.hGetAll(k(id))]);
+        if (list.length) {
+          await bump(id);
+          continue;
+        }
+        const endedAt = Number(h && h.endedAt) || 0;
+        const limit = endedAt ? endedRetentionMs : idleMs;
+        if (t - (endedAt || Number(await client.zScore(ACT, id)) || 0) <= limit) continue;
+        await Promise.all([k(id), k(id, 'p'), k(id, 'seen'), k(id, 'epochs')].map((key) => client.del(key)));
+        await client.zRem(ACT, id);
+        purged.push(id);
+      }
+      return purged;
     },
     async ping() {
       return (await client.ping()) === 'PONG';

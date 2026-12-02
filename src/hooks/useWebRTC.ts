@@ -20,11 +20,13 @@ import type {
   RecordingStatePayload,
   ParticipantMediaStatePayload,
   MobileDeviceStatusPayload,
+  SessionEndedPayload,
 } from '@/lib/protocol';
 import { SNAPSHOT_SOCKET_MAX_BYTES } from '@/lib/protocol';
 import { getIceServers } from '@/lib/api-client';
+import { PEER_CONNECTION_DEFAULTS, tuneVideoReceiver } from '@/lib/webrtc/rtc-config';
 import { mungeSdpForCodecsAndAudio, sortCodecsByPreference, extractDtlsFingerprint } from '@/lib/webrtc/sdp';
-import { applyTierToSender, setContentHintForFeed, worseTier } from '@/lib/webrtc/sender-params';
+import { applyAudioTierToSender, applyTierToSender, setContentHintForFeed, worseTier, type CpuStep } from '@/lib/webrtc/sender-params';
 import {
   SnapshotAckTracker,
   SnapshotReceiver,
@@ -184,10 +186,14 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const trackMetaRef = useRef<Map<string, { feed: VideoFeedType; peer: string }>>(new Map());
   const streamMetaRef = useRef<Map<string, { feed: VideoFeedType; peer: string }>>(new Map());
   const remoteTiersRef = useRef<Map<string, LowBandwidthTier>>(new Map());
-  const rtcConfigRef = useRef<RTCConfiguration>({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const rtcConfigRef = useRef<RTCConfiguration>({
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+    ...PEER_CONNECTION_DEFAULTS,
+  });
   const iceRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const iceTtlRef = useRef(3600);
   const currentTierRef = useRef<LowBandwidthTier>('optimal');
+  const currentCpuStepRef = useRef<CpuStep>(0);
   const needsResetRef = useRef(false);
   const seenSnapshotsRef = useRef<string[]>([]);
   const ackTrackerRef = useRef(new SnapshotAckTracker());
@@ -250,14 +256,17 @@ export function useWebRTC(options: UseWebRTCOptions) {
   // ---- sender tier ---------------------------------------------------------
   const applyTierToCtx = useCallback((ctx: PeerCtx, tier: LowBandwidthTier, force = false) => {
     const webFeed: VideoFeedType = selfRef.current?.role === 'senior-doctor' ? 'senior-cam' : 'webcam';
-    void applyTierToSender(ctx.senders.intraoral, 'intraoral', tier, { force });
-    void applyTierToSender(ctx.senders.webcam, webFeed, tier, { force });
+    const cpuStep = currentCpuStepRef.current;
+    void applyTierToSender(ctx.senders.intraoral, 'intraoral', tier, { force, cpuStep });
+    void applyTierToSender(ctx.senders.webcam, webFeed, tier, { force, cpuStep });
+    void applyAudioTierToSender(ctx.senders.audio, tier, force);
   }, []);
 
   /** Applies encoder parameters (maxBitrate/maxFramerate/scaleResolutionDownBy/active) for a tier to every outgoing video sender. */
   const applySenderTier = useCallback(
-    (tier: LowBandwidthTier) => {
+    (tier: LowBandwidthTier, cpuStep: CpuStep = 0) => {
       currentTierRef.current = tier;
+      currentCpuStepRef.current = cpuStep;
       peersRef.current.forEach((ctx) => applyTierToCtx(ctx, tier));
     },
     [applyTierToCtx]
@@ -715,6 +724,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
           }
         }
         const feedType = feed;
+        if (feedType === 'intraoral' || feedType === 'mobile') tuneVideoReceiver(e.receiver);
         const key = `${ctx.socketId}-${feedType}`;
         const stream = incoming || new MediaStream([track]);
         setFeeds((m) => {
@@ -1035,6 +1045,17 @@ export function useWebRTC(options: UseWebRTCOptions) {
     }
     setJoinError(null);
 
+    // Fetch TURN credentials in parallel with the socket handshake (room-state also carries them, whichever lands first wins)
+    let iceFetchCancelled = false;
+    getIceServers(roomId)
+      .then((res) => {
+        if (!iceFetchCancelled) {
+          applyIceServers(res.iceServers, false);
+          if (res.ttlSeconds && !iceRefreshTimerRef.current) scheduleIceRefresh(res.ttlSeconds);
+        }
+      })
+      .catch(() => undefined);
+
     const ackTracker = ackTrackerRef.current;
     const s = io({ transports: ['websocket', 'polling'], reconnectionAttempts: Infinity, reconnectionDelay: 1000, reconnectionDelayMax: 8000 });
     socketRef.current = s;
@@ -1093,6 +1114,9 @@ export function useWebRTC(options: UseWebRTCOptions) {
 
     s.on('room-warning', (d: { message: string }) => setConnectionWarning(d?.message ?? null));
     s.on('pairing-revoked', () => optsRef.current.onPairingRevoked?.());
+    s.on('session-ended', (d: SessionEndedPayload) => {
+      setJoinError({ code: 'ENDED', message: d?.endedBy?.name ? `Ended by ${d.endedBy.name}.` : '' });
+    });
     s.on('ice-servers-refreshed', (d: { iceServers?: RTCIceServer[]; ttlSeconds?: number; iceTtlSeconds?: number }) => {
       if (d?.iceServers?.length) applyIceServers(d.iceServers, true);
       const ttl = d?.ttlSeconds ?? d?.iceTtlSeconds;
@@ -1176,7 +1200,12 @@ export function useWebRTC(options: UseWebRTCOptions) {
     });
     s.on('participant-media-state', (d: ParticipantMediaStatePayload) => {
       if (!d?.participantId || d.participantId === selfRef.current?.id) return;
-      setRemoteMediaStates((prev) => ({ ...prev, [d.participantId]: d }));
+      setRemoteMediaStates((prev) => {
+        const cur = prev[d.participantId];
+        // skip no-op updates so identical media-state echoes do not re-render the whole room
+        if (cur && cur.audioMuted === d.audioMuted && cur.videoEnabled === d.videoEnabled && cur.speaking === d.speaking) return prev;
+        return { ...prev, [d.participantId]: d };
+      });
     });
     s.on('request-hardware-snapshot', (d: { feedType: VideoFeedType }) => {
       if (selfRef.current?.role !== 'junior-dentist' || !d?.feedType) return;
@@ -1186,6 +1215,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
     setSocket(s);
 
     return () => {
+      iceFetchCancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (iceRefreshTimerRef.current) clearTimeout(iceRefreshTimerRef.current);
       ackTracker.cancelAll('unmount');

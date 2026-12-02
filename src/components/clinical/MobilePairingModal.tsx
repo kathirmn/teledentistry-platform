@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import QRCode from 'qrcode';
 import {
   QrCode,
   Copy,
@@ -102,7 +101,8 @@ export function MobilePairingModal({
       return;
     }
     let cancelled = false;
-    QRCode.toDataURL(selectedUrl, { width: 260, margin: 2, errorCorrectionLevel: 'M', color: { dark: '#0f172a', light: '#ffffff' } })
+    import('qrcode')
+      .then((mod) => (mod.default ?? mod).toDataURL(selectedUrl, { width: 260, margin: 2, errorCorrectionLevel: 'M', color: { dark: '#0f172a', light: '#ffffff' } }))
       .then((u) => !cancelled && setQrDataUrl(u))
       .catch((e) => console.error('Failed to generate QR code', e));
     return () => {

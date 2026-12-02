@@ -43,6 +43,7 @@ export function NoTokenScreen({ roomId }: { roomId: string }) {
 const COPY: Record<JoinErrorPayload['code'], { title: string; body: string; retryable: boolean }> = {
   UNAUTHORIZED: { title: 'Your access pass is not valid', body: 'It may have expired or belong to a different room. Rejoin from the lobby with a fresh invite.', retryable: false },
   REVOKED: { title: 'This pairing was revoked', body: 'The clinic unpaired this device. Ask for a new invite or pairing code.', retryable: false },
+  ENDED: { title: 'This consultation has ended', body: 'The clinician closed the session. Your snapshots and notes remain saved on this device.', retryable: false },
   ROOM_FULL: { title: 'The room is full', body: 'Another participant already holds this seat. We will keep trying to join automatically.', retryable: true },
   INVALID: { title: 'Could not join the room', body: 'The server rejected the join request. Rejoin from the lobby.', retryable: false },
   RATE_LIMITED: { title: 'Too many attempts', body: 'Please wait a moment. We will retry automatically.', retryable: true },

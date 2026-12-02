@@ -36,6 +36,9 @@ const EnvSchema = z.object({
   TURN_CREDENTIAL: str(),
   TURN_SHARED_SECRET: str(),
   TURN_CREDENTIAL_TTL_SECONDS: int(60, 86400),
+  METRICS_TOKEN: str(),
+  ADMIN_API_KEY: str(),
+  ROOM_IDLE_TTL_MINUTES: int(1, 10080),
   LIVEKIT_URL: str(),
   LIVEKIT_API_KEY: str(),
   LIVEKIT_API_SECRET: str(),
@@ -83,6 +86,9 @@ function loadConfig(env = process.env, overrides = {}) {
     }
   }
 
+  if (e.ADMIN_API_KEY && e.ADMIN_API_KEY.length < 32) problems.push('ADMIN_API_KEY must be at least 32 characters');
+  if (e.METRICS_TOKEN && e.METRICS_TOKEN.length < 16) problems.push('METRICS_TOKEN must be at least 16 characters');
+
   if (problems.length) throw new Error('Configuration error: ' + problems.join('; '));
 
   const explicitOrigins = (e.ALLOWED_ORIGINS || '')
@@ -120,6 +126,7 @@ function loadConfig(env = process.env, overrides = {}) {
   if ((e.TURN_SHARED_SECRET || e.TURN_USERNAME) && !turnUrls.length) warnings.push('TURN credentials set but TURN_URLS is empty; TURN disabled.');
   if (isProd && e.ENABLE_LOCAL_HTTPS) warnings.push('ENABLE_LOCAL_HTTPS is ignored in production (terminate TLS at the proxy).');
   if (isProd && !e.REDIS_URL) warnings.push('REDIS_URL not set: rooms and rate limits are per-process (single instance only).');
+  if (isProd && !e.METRICS_TOKEN) warnings.push('METRICS_TOKEN not set: /metrics is disabled (404) in production.');
   if (isProd && !e.DATABASE_URL) warnings.push('DATABASE_URL not set: audit events go to the log stream only.');
 
   const config = {
@@ -157,6 +164,9 @@ function loadConfig(env = process.env, overrides = {}) {
       ttlSeconds: e.TURN_CREDENTIAL_TTL_SECONDS ?? 3600,
     },
     livekit: livekitComplete ? { url: e.LIVEKIT_URL, apiKey: e.LIVEKIT_API_KEY, apiSecret: e.LIVEKIT_API_SECRET } : null,
+    metricsToken: e.METRICS_TOKEN || null,
+    adminApiKey: e.ADMIN_API_KEY || null,
+    roomIdleTtlMinutes: e.ROOM_IDLE_TTL_MINUTES ?? 30,
     tokenTtlSeconds: { room: 12 * 3600, invite: 24 * 3600, pairing: 5 * 60 },
     localIp: null,
   };

@@ -1,5 +1,6 @@
 'use strict';
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { httpSchemas, ROOM_ID_PATTERN } = require('./validation');
 const { TokenError } = require('./tokens');
 
@@ -24,7 +25,7 @@ class HttpError extends Error {
  * HTTP API (all routes under /api). `hooks.onPairingRevoked(roomId)` is injected by the socket layer.
  * Returns {handle(req,res) -> Promise<boolean>} where true means "handled" (every /api/* request is).
  */
-function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, healthChecks, hooks = {} }) {
+function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, healthChecks, readyChecks, isShuttingDown = () => false, metrics = null, hooks = {} }) {
   const log = logger.child({ component: 'http' });
 
   function clientIp(req) {
@@ -35,15 +36,39 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     return xff[Math.max(0, xff.length - config.trustProxyHops)] || sock || 'unknown';
   }
 
-  function send(res, status, body, extra = {}) {
-    if (res.headersSent) return;
+  const GZIP_MIN = 1024;
+  const START = Symbol('start');
+  const acceptsGzip = (req) => /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+  const timing = (res) => `total;dur=${(Number(process.hrtime.bigint() - (res[START] || process.hrtime.bigint())) / 1e6).toFixed(1)}`;
+
+  /** JSON response; gzip when body > 1KB and the client accepts it; Server-Timing on every API response. */
+  function send(req, res, status, body, extra = {}) {
+    if (res.headersSent) return Promise.resolve();
     const payload = body === undefined ? '' : JSON.stringify(body);
-    res.writeHead(status, {
+    const headers = {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      'Server-Timing': timing(res),
       ...extra,
-    });
+    };
+    if (payload.length > GZIP_MIN && acceptsGzip(req)) {
+      return new Promise((resolve) => {
+        zlib.gzip(payload, { level: 4 }, (err, buf) => {
+          if (res.headersSent) return resolve();
+          if (err) {
+            res.writeHead(status, headers);
+            res.end(payload);
+          } else {
+            res.writeHead(status, { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Content-Length': buf.length });
+            res.end(buf);
+          }
+          resolve();
+        });
+      });
+    }
+    res.writeHead(status, headers);
     res.end(payload);
+    return Promise.resolve();
   }
 
   function readJson(req) {
@@ -54,6 +79,12 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
       let size = 0;
       const chunks = [];
       let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        reject(new HttpError(408, 'REQUEST_TIMEOUT', 'Request body timed out'));
+      }, 30_000);
+      timer.unref();
       req.on('data', (c) => {
         if (done) return;
         size += c.length;
@@ -66,6 +97,7 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
         chunks.push(c);
       });
       req.on('end', () => {
+        clearTimeout(timer);
         if (done) return;
         done = true;
         if (size === 0) return resolve({});
@@ -76,7 +108,10 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
           reject(new HttpError(400, 'INVALID_JSON', 'Malformed JSON'));
         }
       });
-      req.on('error', (e) => !done && ((done = true), reject(e)));
+      req.on('error', (e) => {
+        clearTimeout(timer);
+        if (!done) { done = true; reject(e); }
+      });
     });
   }
 
@@ -96,6 +131,7 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     } catch (e) {
       throw new HttpError(401, 'UNAUTHORIZED', e instanceof TokenError ? e.message : 'Invalid token');
     }
+    if ((claims.re ?? 0) !== (await store.getRoomEpoch(claims.roomId))) throw new HttpError(401, 'ENDED', 'This consultation has ended');
     if (claims.role === 'mobile-cam' && (claims.pe ?? 0) !== (await store.getPairingEpoch(claims.roomId))) {
       throw new HttpError(401, 'REVOKED', 'Mobile pairing was revoked');
     }
@@ -124,7 +160,9 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
 
   // ------------------------------- routes -------------------------------
   const routes = [];
-  const route = (method, pattern, fn) => routes.push({ method, re: new RegExp(`^${pattern}$`), fn });
+  const HANDLED = Symbol('handled'); // route wrote the response itself (streaming)
+  const route = (method, pattern, fn) =>
+    routes.push({ method, re: new RegExp(`^${pattern}$`), fn, label: pattern.replace(/\(\[\^\/\]\+\)/g, ':roomId') });
 
   route('POST', '/api/rooms', async ({ req, res, ip }) => {
     await rateLimit('create', ip, res);
@@ -157,9 +195,11 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
       throw new HttpError(401, 'UNAUTHORIZED', e.message || 'Invalid invite');
     }
     if (claims.roomId !== roomId) throw new HttpError(401, 'UNAUTHORIZED', 'Invite is for a different room');
+    const re = await store.getRoomEpoch(roomId);
+    if (re > 0) throw new HttpError(410, 'ENDED', 'This consultation has ended');
     await store.ensureRoom(roomId);
     const sub = tokens.newParticipantId();
-    const { token, expiresAt } = await tokens.signRoom({ roomId, role: 'senior-doctor', name, sub });
+    const { token, expiresAt } = await tokens.signRoom({ roomId, role: 'senior-doctor', name, sub, re });
     return [200, { token, role: 'senior-doctor', roomId, expiresAt }];
   });
 
@@ -200,8 +240,10 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     if (claims.pe !== epoch) throw new HttpError(401, 'REVOKED', 'Pairing token was revoked');
     const first = await store.consumeJti(roomId, claims.jti, config.tokenTtlSeconds.pairing + 60);
     if (!first) throw new HttpError(401, 'UNAUTHORIZED', 'Pairing token already used');
+    const re = await store.getRoomEpoch(roomId);
+    if (re > 0) throw new HttpError(410, 'ENDED', 'This consultation has ended');
     const sub = `m-${crypto.randomUUID()}`;
-    const { token, expiresAt } = await tokens.signRoom({ roomId, role: 'mobile-cam', name: 'Mobile Camera', sub, pe: epoch });
+    const { token, expiresAt } = await tokens.signRoom({ roomId, role: 'mobile-cam', name: 'Mobile Camera', sub, pe: epoch, re });
     audit.record({ event: 'mobile_paired', roomId, actorId: sub, role: 'mobile-cam', ip });
     return [200, { token, role: 'mobile-cam', roomId, expiresAt }];
   });
@@ -214,6 +256,14 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     if (hooks.onPairingRevoked) await hooks.onPairingRevoked(roomId);
     audit.record({ event: 'pairing_revoked', roomId, actorId: claims.sub, role: claims.role, ip });
     return [200, { ok: true }];
+  });
+
+  route('POST', '/api/rooms/([^/]+)/end', async ({ req, ip, m }) => {
+    const roomId = paramRoom(m[1]);
+    const claims = await authRoom(req);
+    requireJunior(claims, roomId);
+    const summary = hooks.onSessionEnd ? await hooks.onSessionEnd(roomId, claims, ip) : null;
+    return [200, { ok: true, endedAt: summary ? summary.endedAt : Date.now() }];
   });
 
   route('GET', '/api/ice-servers', async ({ req }) => {
@@ -235,6 +285,82 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     const { event, meta } = parseBody(httpSchemas.audit, await readJson(req));
     audit.record({ event, roomId: claims.roomId, actorId: claims.sub, role: claims.role, ip, meta });
     return [204, undefined];
+  });
+
+  // Liveness: cheap, never touches dependencies. Readiness: cached dependency status (503 while draining).
+  route('GET', '/api/health/live', async () => [200, { status: 'ok' }]);
+  route('GET', '/api/health/ready', async () => {
+    if (isShuttingDown()) return [503, { status: 'shutting_down' }];
+    const checks = await readyChecks();
+    const bad = checks.redis === 'down' || checks.postgres === 'down';
+    return [bad ? 503 : 200, { status: bad ? 'unready' : 'ready', checks }];
+  });
+
+  const adminKeyBuf = config.adminApiKey ? crypto.createHash('sha256').update(config.adminApiKey).digest() : null;
+  const csvCell = (v) => {
+    if (v === null || v === undefined) return '';
+    let t = v instanceof Date ? v.toISOString() : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; // neutralise spreadsheet formula injection
+    return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  };
+  const CSV_COLS = ['id', 'ts', 'event', 'room_id', 'actor_id', 'role', 'ip_hash', 'meta'];
+  const EXPORT_LIMIT = 50_000;
+
+  route('GET', '/api/admin/audit', async ({ req, res, ip }) => {
+    if (!adminKeyBuf) throw new HttpError(404, 'NOT_FOUND', 'Not found');
+    await rateLimit('admin', ip, res);
+    const m = /^Bearer (.+)$/i.exec(String(req.headers.authorization || ''));
+    const given = crypto.createHash('sha256').update(m ? m[1] : '').digest();
+    if (!m || !crypto.timingSafeEqual(given, adminKeyBuf)) throw new HttpError(401, 'UNAUTHORIZED', 'Invalid admin key');
+    if (!audit.hasDb || !audit.hasDb()) throw new HttpError(501, 'NOT_IMPLEMENTED', 'Audit export requires DATABASE_URL (Postgres); audit events are only in the log stream.');
+    const q = new URL(req.url, 'http://x').searchParams;
+    const date = (name) => {
+      const raw = q.get(name);
+      if (!raw) return undefined;
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime())) throw new HttpError(400, 'INVALID', `${name} must be an ISO-8601 date`);
+      return d;
+    };
+    const from = date('from');
+    const to = date('to');
+    const roomRaw = q.get('roomId');
+    const roomId = roomRaw ? roomRaw.toUpperCase() : undefined;
+    if (roomId && !ROOM_ID_PATTERN.test(roomId)) throw new HttpError(400, 'INVALID', 'Invalid roomId');
+    const format = (q.get('format') || 'json').toLowerCase();
+    if (format !== 'json' && format !== 'csv') throw new HttpError(400, 'INVALID', 'format must be csv or json');
+
+    const gz = acceptsGzip(req);
+    const headers = {
+      'Content-Type': format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="audit-export.${format}"`,
+      'Cache-Control': 'no-store',
+      'Server-Timing': timing(res),
+      ...(gz ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}),
+    };
+    res.writeHead(200, headers);
+    const out = gz ? zlib.createGzip({ level: 4 }) : res;
+    if (gz) out.pipe(res);
+    const write = async (chunk) => {
+      if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
+    };
+    let count = 0;
+    try {
+      if (format === 'csv') await write(CSV_COLS.join(',') + '\n');
+      else await write('[');
+      for await (const row of audit.exportRows({ from, to, roomId, limit: EXPORT_LIMIT })) {
+        if (format === 'csv') await write(CSV_COLS.map((c) => csvCell(row[c])).join(',') + '\n');
+        else await write((count ? ',' : '') + JSON.stringify(row));
+        count += 1;
+      }
+      if (format === 'json') await write(']');
+    } catch (err) {
+      log.error({ err: err.message }, 'audit export failed mid-stream');
+      res.destroy(err); // truncated body signals failure to the client
+      return HANDLED;
+    }
+    await new Promise((r) => out.end(r));
+    audit.record({ event: 'audit_exported', roomId, role: 'admin', ip, meta: { rows: count, format, truncated: count >= EXPORT_LIMIT } });
+    return HANDLED;
   });
 
   route('GET', '/api/health', async () => {
@@ -261,7 +387,15 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     const pathname = (req.url || '/').split('?')[0];
     if (pathname !== '/api' && !pathname.startsWith('/api/')) return false;
     const started = Date.now();
+    res[START] = process.hrtime.bigint();
     const ip = clientIp(req);
+    let routeLabel = 'unmatched';
+    const finish = () => {
+      if (!metrics) return;
+      metrics.httpRequests.inc([routeLabel, req.method, String(res.statusCode)]);
+      metrics.httpDuration.observe([routeLabel], Number(process.hrtime.bigint() - res[START]) / 1e6);
+    };
+    res.once('close', finish);
     try {
       if (!applyCors(req, res)) throw new HttpError(403, 'FORBIDDEN_ORIGIN', 'Origin not allowed');
       if (req.method === 'OPTIONS') {
@@ -277,19 +411,21 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
         if (!m) continue;
         matched = true;
         if (r.method !== req.method) continue;
-        const [status, body] = await r.fn({ req, res, ip, m });
-        send(res, status, body);
-        log.debug({ method: req.method, path: clean, status, latencyMs: Date.now() - started }, 'http');
+        routeLabel = r.label;
+        const out = await r.fn({ req, res, ip, m });
+        if (out === HANDLED) return true;
+        await send(req, res, out[0], out[1]);
+        log.debug({ method: req.method, path: clean, status: out[0], latencyMs: Date.now() - started }, 'http');
         return true;
       }
       throw matched ? new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed') : new HttpError(404, 'NOT_FOUND', 'Not found');
     } catch (err) {
       if (err instanceof HttpError) {
         if (err.status >= 500) log.error({ err: err.message }, 'http error');
-        send(res, err.status, { error: { code: err.code, message: err.message } });
+        await send(req, res, err.status, { error: { code: err.code, message: err.message } });
       } else {
         log.error({ err: err && err.stack }, 'unhandled http error');
-        send(res, 500, { error: { code: 'INTERNAL', message: 'Internal error' } });
+        await send(req, res, 500, { error: { code: 'INTERNAL', message: 'Internal error' } });
       }
       return true;
     }

@@ -47,6 +47,7 @@ export interface PairingResponse { pairingToken: string; url: string; lanUrls: s
 // POST /api/rooms/:roomId/pairing/redeem  { pairingToken }  -> single use
 export interface RedeemPairingResponse { token: string; role: 'mobile-cam'; roomId: string; expiresAt: number }
 // POST /api/rooms/:roomId/pairing/revoke  (junior Bearer) -> { ok: true }
+// POST /api/rooms/:roomId/end  (junior Bearer) -> { ok: true }; emits session-ended, invalidates every room token
 // GET  /api/ice-servers  (Bearer) -> IceServersResponse
 export interface IceServersResponse { iceServers: RTCIceServer[]; ttlSeconds: number }
 // POST /api/livekit-token (Bearer) -> 404 if SFU not configured
@@ -64,7 +65,7 @@ export type ClientAuditEvent =
 // Socket.IO events
 // ---------------------------------------------------------------------------
 export interface JoinRoomPayload { roomId: string; token: string }
-export interface JoinErrorPayload { code: 'UNAUTHORIZED' | 'ROOM_FULL' | 'INVALID' | 'RATE_LIMITED' | 'REVOKED'; message: string }
+export interface JoinErrorPayload { code: 'UNAUTHORIZED' | 'ROOM_FULL' | 'INVALID' | 'RATE_LIMITED' | 'REVOKED' | 'ENDED'; message: string }
 
 export interface RoomStatePayload {
   self: { id: string; name: string; role: ParticipantRole };
@@ -139,6 +140,7 @@ export const ServerEvents = {
   PEER_LEFT: 'peer-left',
   PAIRING_REVOKED: 'pairing-revoked',
   ICE_SERVERS_REFRESHED: 'ice-servers-refreshed',
+  SESSION_ENDED: 'session-ended',
 } as const;
 
 /** Server-stamped relay envelope for `signal` and `track-metadata`. targetPeerId on emit is the peer's socketId. */
@@ -154,6 +156,9 @@ export interface RelayedSignalPayload {
 }
 
 export interface PeerLeftPayload { socketId: string; participantId: string; role: ParticipantRole; streamEpoch: number }
+
+/** Sent to everyone when the junior clinician ends the consultation. All room tokens become invalid (HTTP 401/410 code ENDED). */
+export interface SessionEndedPayload { endedBy: { id: string; name: string; role: ParticipantRole }; at: number }
 
 export interface IceServersRefreshedPayload { iceServers: RTCIceServer[]; iceTtlSeconds: number }
 
