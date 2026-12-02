@@ -391,7 +391,7 @@ export function FreezeAnnotateStudio({
       initial={{ opacity: 0, scale: 0.97 }}
       animate={{ opacity: 1, scale: 1 }}
       transition={SPRING_PANEL}
-      className="fixed inset-0 z-50 flex flex-col bg-canvas text-fg select-none"
+      className="fixed inset-0 z-[90] flex flex-col bg-canvas text-fg select-none"
     >
       {/* Slim 52px Studio Top Bar */}
       <header className="h-[52px] shrink-0 bg-surface border-b border-line px-3 sm:px-4 flex items-center justify-between gap-2">

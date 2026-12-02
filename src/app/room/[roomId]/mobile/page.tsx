@@ -94,6 +94,7 @@ export default function MobileCompanionPage() {
   const [wakeLockSupported, setWakeLockSupported] = useState(true);
   const [battery, setBattery] = useState<{ level: number; charging: boolean } | null>(null);
   const [showControls, setShowControls] = useState(false);
+  const [showPrivacy, setShowPrivacy] = useState(false);
   const [micToast, setMicToast] = useState<string | null>(null);
   const [focusReticle, setFocusReticle] = useState<{ x: number; y: number; key: number } | null>(null);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -898,12 +899,39 @@ export default function MobileCompanionPage() {
           </button>
         </div>
 
-        <details className="text-[11px] text-media-fg-muted text-center">
-          <summary className="cursor-pointer inline-flex items-center gap-1 hover:text-media-fg transition">
-            <Camera className="w-3 h-3" aria-hidden /> Privacy
-          </summary>
-          <ConsentNotice variant="mobile" className="mt-2 text-left" />
-        </details>
+        <button
+          type="button"
+          onClick={() => setShowPrivacy((v) => !v)}
+          aria-expanded={showPrivacy}
+          className="inline-flex items-center gap-1 text-[11px] text-media-fg-muted hover:text-media-fg transition cursor-pointer"
+        >
+          <Camera className="w-3 h-3" aria-hidden /> Privacy
+        </button>
+
+        <AnimatePresence>
+          {showPrivacy && (
+            <m.div
+              initial={{ opacity: 0, y: 24 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 16 }}
+              transition={SPRING_PANEL}
+              className="w-full max-w-sm rounded-2xl bg-media-scrim/90 glass-specular border border-media-border/20 p-3.5 text-left"
+            >
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-semibold text-media-fg">Consent &amp; Privacy</span>
+                <button
+                  type="button"
+                  onClick={() => setShowPrivacy(false)}
+                  aria-label="Close privacy details"
+                  className="p-1 rounded-lg text-media-fg-muted hover:text-media-fg"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden />
+                </button>
+              </div>
+              <ConsentNotice variant="mobile" />
+            </m.div>
+          )}
+        </AnimatePresence>
       </div>
     </main>
   );

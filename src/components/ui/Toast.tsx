@@ -110,8 +110,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     <div
       className={
         isRoom
-          ? 'fixed z-[200] bottom-[88px] left-5 w-[calc(100vw-2.5rem)] max-w-sm flex flex-col items-start gap-2 pointer-events-none'
-          : 'fixed z-[200] top-[64px] left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-md flex flex-col items-center gap-2 pointer-events-none'
+          ? 'fixed z-[100] bottom-[88px] left-5 w-[calc(100vw-2.5rem)] max-w-sm flex flex-col items-start gap-2 pointer-events-none'
+          : 'fixed z-[100] top-[64px] left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-md flex flex-col items-center gap-2 pointer-events-none'
       }
       role="region"
       aria-label="Notifications"

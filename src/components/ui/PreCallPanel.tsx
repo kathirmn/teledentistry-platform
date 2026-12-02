@@ -481,13 +481,17 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
             aria-valuenow={micMuted ? 0 : level}
             className="pointer-events-auto h-9 px-3 rounded-full bg-media-scrim/80 backdrop-blur-md border border-media-border/20 flex items-center gap-[3px]"
           >
-            {barHeights.map((h, i) => (
-              <span
-                key={i}
-                className={`w-[3px] rounded-full transition-all duration-75 ${micMuted || mic.status === 'fail' ? 'bg-media-fg/35' : 'bg-emerald-400'}`}
-                style={{ height: micMuted || mic.status === 'fail' ? '3px' : `${h}px` }}
-              />
-            ))}
+            {micMuted || mic.status === 'fail' ? (
+              <MicOff className="w-3.5 h-3.5 text-media-fg/60" aria-hidden />
+            ) : (
+              barHeights.map((h, i) => (
+                <span
+                  key={i}
+                  className="w-[3px] rounded-full transition-all duration-75 bg-emerald-400"
+                  style={{ height: `${h}px` }}
+                />
+              ))
+            )}
           </div>
         </div>
       </div>

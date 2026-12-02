@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useRef, useEffect, useCallback, useLayoutEffect } from 'react';
+import { m as motion } from 'framer-motion';
 import { ChatMessage, ParticipantRole } from '@/lib/webrtc-types';
 import { MessageSquare, Send, X, ArrowDown } from 'lucide-react';
 
@@ -142,7 +143,13 @@ export function InCallChat({
               const badge = ROLE_BADGES[m.senderRole] ?? ROLE_BADGES['mobile-cam'];
               const mine = !!currentUserId && m.senderId === currentUserId;
               return (
-                <div key={m.id} className="space-y-1">
+                <motion.div
+                  key={m.id}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                  className="space-y-1"
+                >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span className={`font-semibold text-xs truncate ${mine ? 'text-accent' : 'text-fg'}`}>{m.senderName}</span>
@@ -157,7 +164,7 @@ export function InCallChat({
                   <div className="p-2.5 rounded-xl bg-elevated border border-line text-fg text-xs break-words leading-relaxed">
                     {m.text}
                   </div>
-                </div>
+                </motion.div>
               );
             })
           )}

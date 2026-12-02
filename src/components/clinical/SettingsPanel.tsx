@@ -99,7 +99,7 @@ export function SettingsPanel({ isOpen, onClose, onOpenShortcuts, links, metrics
       {isOpen && (
         <m.div
           {...MODAL_BACKDROP}
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
           onMouseDown={(e) => e.target === e.currentTarget && onClose()}
         >
           <m.div
