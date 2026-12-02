@@ -17,6 +17,8 @@ export interface PeerStatsSample {
   sentKbps: number;
   fps: number | null;
   qualityLimitationReason: string;
+  /** true when any outbound video stream reports qualityLimitationReason === 'cpu' (not masked by 'bandwidth') */
+  cpuLimited?: boolean;
   jitterMs: number | null;
   timestamp: number;
 }
@@ -76,6 +78,7 @@ export function parseStatsReport(
   let fps: number | null = null;
   let primaryArea = -1;
   let limitation = 'none';
+  let cpuLimited = false;
   let lossPercent = 0;
   let jitterMs: number | null = null;
   let remoteRtt: number | null = null;
@@ -96,6 +99,7 @@ export function parseStatsReport(
           fps = s.framesPerSecond;
         }
         const reason = typeof s.qualityLimitationReason === 'string' ? s.qualityLimitationReason : 'none';
+        if (reason === 'cpu') cpuLimited = true;
         if ((LIMIT_RANK[reason] ?? 1) > (LIMIT_RANK[limitation] ?? 0)) limitation = reason;
       }
     } else if (s.type === 'remote-inbound-rtp') {
@@ -131,6 +135,7 @@ export function parseStatsReport(
       sentKbps: Math.round(sentKbps),
       fps: fps !== null ? Math.round(fps) : null,
       qualityLimitationReason: limitation,
+      cpuLimited,
       jitterMs: jitterMs !== null ? Math.round(jitterMs * 10) / 10 : null,
       timestamp,
     },
@@ -154,6 +159,7 @@ export function mergeSamples(samples: PeerStatsSample[]): PeerStatsSample | null
     sentKbps: samples.reduce((a, s) => a + s.sentKbps, 0),
     fps: fpsVals.length ? Math.min(...fpsVals) : null,
     qualityLimitationReason: limitation,
+    cpuLimited: samples.some((s) => s.cpuLimited),
     jitterMs: jit.length ? Math.max(...jit) : null,
     timestamp: Math.max(...samples.map((s) => s.timestamp)),
   };

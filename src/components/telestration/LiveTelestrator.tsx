@@ -41,6 +41,10 @@ interface LiveStroke {
   active?: boolean;
 }
 
+/** Server validation caps a stroke at 5000 points (server/validation.js). */
+const MAX_STROKE_POINTS = 5000;
+/** Normalized distance below which a new sample adds nothing visible (keeps payloads small). */
+const MIN_POINT_DELTA = 0.0004;
 const FADE_DURATION = 2500;
 const MAX_LIVE_STROKES = 200;
 const roleColor = (role: ParticipantRole) => ROLE_COLORS[role] ?? '#06b6d4';
@@ -66,6 +70,8 @@ export function LiveTelestrator({
   const strokesRef = useRef<LiveStroke[]>([]);
   const processedIdsRef = useRef<Set<string>>(new Set());
   const dirtyRef = useRef(false);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const dprRef = useRef(1);
 
   // Latest props for the rAF loop / handlers (avoids stale closures and loop restarts)
   const live = useRef({ isMirrored, currentUserRole, currentUserId, currentUserName, onBroadcastStroke, feedType, canDraw });
@@ -85,11 +91,13 @@ export function LiveTelestrator({
     const container = containerRef.current;
     if (!canvas || !container) return;
     const rect = container.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width));
-    const h = Math.max(1, Math.round(rect.height));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h || dprRef.current !== dpr) {
+      canvas.width = w; // resizing resets the context state
       canvas.height = h;
+      dprRef.current = dpr;
       dirtyRef.current = true;
     }
   }, [containerRef]);
@@ -174,15 +182,21 @@ export function LiveTelestrator({
       const hasLive = strokesRef.current.length > 0;
       if (!hasLive && !dirtyRef.current && !wasDrawing) return;
 
-      const ctx = canvas.getContext('2d');
+      // desynchronized: lower-latency presentation where supported (must be requested on the first getContext call)
+      const ctx = ctxRef.current ?? (ctxRef.current = canvas.getContext('2d', { desynchronized: true } as CanvasRenderingContext2DSettings));
       if (!ctx) return;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const dpr = dprRef.current;
+      ctx.scale(dpr, dpr);
+      const cssW = canvas.width / dpr;
+      const cssH = canvas.height / dpr;
       dirtyRef.current = false;
       wasDrawing = hasLive;
       if (!hasLive) return;
 
-      const vw = video?.videoWidth || canvas.width;
-      const vh = video?.videoHeight || canvas.height;
+      const vw = video?.videoWidth || cssW;
+      const vh = video?.videoHeight || cssH;
       const mirrored = live.current.isMirrored;
 
       for (const stroke of strokesRef.current) {
@@ -201,7 +215,7 @@ export function LiveTelestrator({
 
         let last = { x: 0, y: 0 };
         stroke.points.forEach((pt, i) => {
-          const p = denormalizeCoordinates(pt, canvas.width, canvas.height, vw, vh, mirrored);
+          const p = denormalizeCoordinates(pt, cssW, cssH, vw, vh, mirrored);
           if (i === 0) ctx.moveTo(p.x, p.y);
           else ctx.lineTo(p.x, p.y);
           last = p;
@@ -218,8 +232,8 @@ export function LiveTelestrator({
           const label = stroke.authorName.length > 22 ? `${stroke.authorName.slice(0, 21)}…` : stroke.authorName;
           const w = ctx.measureText(label).width + 14;
           const h = 18;
-          const x = Math.min(Math.max(2, last.x + 8), Math.max(2, canvas.width - w - 2));
-          const y = Math.min(Math.max(2, last.y - h - 8), Math.max(2, canvas.height - h - 2));
+          const x = Math.min(Math.max(2, last.x + 8), Math.max(2, cssW - w - 2));
+          const y = Math.min(Math.max(2, last.y - h - 8), Math.max(2, cssH - h - 2));
           ctx.fillStyle = 'rgba(15,23,42,0.9)';
           ctx.strokeStyle = color;
           ctx.lineWidth = 1.5;
@@ -241,7 +255,7 @@ export function LiveTelestrator({
 
   const localStrokeId = useRef<string | null>(null);
 
-  const toNormalized = (e: React.PointerEvent): NormalizedPoint | null => {
+  const toNormalized = (e: { clientX: number; clientY: number }): NormalizedPoint | null => {
     const container = containerRef.current;
     const video = videoRef.current;
     if (!container || !video) return null;
@@ -261,11 +275,12 @@ export function LiveTelestrator({
     if (!pt) return;
     isDrawingRef.current = true;
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-    currentPointsRef.current = [pt];
+    const pts: NormalizedPoint[] = [pt];
+    currentPointsRef.current = pts;
     localStrokeId.current = `stroke-${live.current.currentUserId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     strokesRef.current.push({
       id: localStrokeId.current,
-      points: [pt],
+      points: pts,
       color: roleColor(live.current.currentUserRole),
       width: 4,
       createdAt: Date.now(),
@@ -277,14 +292,22 @@ export function LiveTelestrator({
 
   const handlePointerMove = (e: React.PointerEvent) => {
     if (!isDrawingRef.current) return;
-    const pt = toNormalized(e);
-    if (!pt) return;
-    currentPointsRef.current.push(pt);
-    const mine = strokesRef.current.find((s) => s.id === localStrokeId.current);
-    if (mine) {
-      mine.points = [...currentPointsRef.current];
-      dirtyRef.current = true;
+    // getCoalescedEvents() gives every sample the browser merged into this event: smooth curves on fast strokes
+    const native = e.nativeEvent as PointerEvent;
+    const samples = typeof native.getCoalescedEvents === 'function' ? native.getCoalescedEvents() : [];
+    const pts = currentPointsRef.current;
+    const list = samples.length > 0 ? samples : [native];
+    let added = false;
+    for (const ev of list) {
+      if (pts.length >= MAX_STROKE_POINTS) break;
+      const pt = toNormalized(ev);
+      if (!pt) continue;
+      const prev = pts[pts.length - 1];
+      if (prev && Math.abs(pt.x - prev.x) < MIN_POINT_DELTA && Math.abs(pt.y - prev.y) < MIN_POINT_DELTA) continue;
+      pts.push(pt);
+      added = true;
     }
+    if (added) dirtyRef.current = true; // the rAF loop redraws once per frame; the stroke shares the points array
   };
 
   const handlePointerUp = () => {
@@ -324,7 +347,7 @@ export function LiveTelestrator({
       ref={setCanvas}
       style={{ touchAction: 'none' }}
       aria-hidden="true"
-      className={`absolute inset-0 z-20 touch-none ${canDraw ? 'pointer-events-auto cursor-crosshair' : 'pointer-events-none'}`}
+      className={`absolute inset-0 w-full h-full z-20 touch-none ${canDraw ? 'pointer-events-auto cursor-crosshair' : 'pointer-events-none'}`}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}

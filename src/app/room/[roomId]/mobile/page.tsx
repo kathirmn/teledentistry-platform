@@ -26,7 +26,9 @@ import { classifyMediaError, type MediaErrorInfo } from '@/lib/media-errors';
 import { HardwareFixCard } from '@/components/ui/HardwareFixCard';
 import { ConsentNotice } from '@/components/ui/ConsentNotice';
 import { useToast } from '@/components/ui/Toast';
-import { applyTierToSender } from '@/lib/webrtc/sender-params';
+import { applyTierToSender, nextCpuState, INITIAL_CPU_STATE, type CpuState, type CpuStep } from '@/lib/webrtc/sender-params';
+import { mungeSdpForCodecsAndAudio } from '@/lib/webrtc/sdp';
+import { PEER_CONNECTION_DEFAULTS } from '@/lib/webrtc/rtc-config';
 import type { LowBandwidthTier } from '@/lib/webrtc-types';
 
 type Phase = 'init' | 'unpaired' | 'ready' | 'revoked';
@@ -61,7 +63,7 @@ export default function MobileCompanionPage() {
   const joinedRef = useRef(false); // per-connection: reset on every (re)connect/disconnect
   const peerConnections = useRef<Map<string, RTCPeerConnection>>(new Map());
   const iceCandidatesQueue = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
-  const rtcConfigRef = useRef<RTCConfiguration>({ iceServers: FALLBACK_ICE });
+  const rtcConfigRef = useRef<RTCConfiguration>({ iceServers: FALLBACK_ICE, ...PEER_CONNECTION_DEFAULTS });
   const iceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const batteryRef = useRef<BatteryManagerLike | null>(null);
@@ -69,6 +71,8 @@ export default function MobileCompanionPage() {
   const lowBatteryWarned = useRef(false);
   const camSeq = useRef(0);
   const tierRef = useRef<LowBandwidthTier>('optimal');
+  const cpuStepRef = useRef<CpuStep>(0);
+  const cpuStateRef = useRef<CpuState>({ ...INITIAL_CPU_STATE });
   const pointers = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStart = useRef<{ dist: number; zoom: number } | null>(null);
 
@@ -250,9 +254,40 @@ export default function MobileCompanionPage() {
   /** Applies the clinic's low-bandwidth tier (bitrate / fps / resolution) to this phone's outgoing video. */
   const applyTierToPeer = useCallback((pc: RTCPeerConnection, force = false) => {
     pc.getSenders().forEach((sender) => {
-      if (sender.track?.kind === 'video') void applyTierToSender(sender, 'mobile', tierRef.current, { force });
+      if (sender.track?.kind === 'video') void applyTierToSender(sender, 'mobile', tierRef.current, { force, cpuStep: cpuStepRef.current });
     });
   }, []);
+
+  // CPU-adaptive step-down: 3 consecutive 'cpu' limitation samples reduce fps/resolution, 10 s of 'none' recovers.
+  useEffect(() => {
+    const id = setInterval(async () => {
+      const pcs = Array.from(peerConnections.current.values()).filter((pc) => pc.connectionState === 'connected');
+      if (pcs.length === 0) return;
+      let cpu = false;
+      let limited = false;
+      await Promise.all(
+        pcs.map(async (pc) => {
+          try {
+            (await pc.getStats()).forEach((r) => {
+              if (r.type === 'outbound-rtp' && (r.kind ?? r.mediaType) === 'video') {
+                if (r.qualityLimitationReason === 'cpu') cpu = true;
+                else if (r.qualityLimitationReason && r.qualityLimitationReason !== 'none') limited = true;
+              }
+            });
+          } catch {
+            /* closed */
+          }
+        })
+      );
+      const next = nextCpuState(cpuStateRef.current, cpu ? 'cpu' : limited ? 'other' : 'none', Date.now());
+      cpuStateRef.current = next;
+      if (next.step !== cpuStepRef.current) {
+        cpuStepRef.current = next.step;
+        peerConnections.current.forEach((pc) => applyTierToPeer(pc));
+      }
+    }, 2000);
+    return () => clearInterval(id);
+  }, [applyTierToPeer]);
 
   const getOrCreatePeerConnection = useCallback((targetPeerId: string) => {
     const existing = peerConnections.current.get(targetPeerId);
@@ -314,8 +349,10 @@ export default function MobileCompanionPage() {
     setIsTorchOn(false);
     setVideoStatus('Requesting camera permissions...');
 
-    const audio = isAssistantAudioEnabled ? { echoCancellation: true, noiseSuppression: true } : false;
-    const size = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    const audio = isAssistantAudioEnabled
+      ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: { ideal: 1 }, sampleRate: { ideal: 48000 } }
+      : false;
+    const size = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
     try {
       let stream: MediaStream;
       if (mode === 'environment') {
@@ -470,6 +507,7 @@ export default function MobileCompanionPage() {
 
     s.on('join-error', (e: JoinErrorPayload) => {
       joinedRef.current = false;
+      if (e?.code === 'ENDED') { handleRevoked('The consultation has ended.'); return; }
       if (e?.code === 'REVOKED') { handleRevoked('The clinic PC unpaired this phone.'); return; }
       if (e?.code === 'UNAUTHORIZED' || e?.code === 'INVALID') {
         handleRevoked('Your pairing expired or is no longer valid.');
@@ -478,6 +516,7 @@ export default function MobileCompanionPage() {
       toast.toast({ id: 'join-error', variant: 'error', title: e?.code === 'ROOM_FULL' ? 'Room is full' : e?.code === 'RATE_LIMITED' ? 'Too many attempts' : 'Could not join', description: e?.message });
     });
     s.on('pairing-revoked', () => handleRevoked('The clinic PC unpaired this phone.'));
+    s.on('session-ended', () => handleRevoked('The consultation has ended.'));
 
     s.on('signal', async ({ senderPeerId, signal }: { senderPeerId: string; signal: RTCSessionDescriptionInit & RTCIceCandidateInit }) => {
       const pc = getOrCreatePeerConnection(senderPeerId);
@@ -494,7 +533,8 @@ export default function MobileCompanionPage() {
             for (const cand of queued) await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(console.warn);
             iceCandidatesQueue.current.delete(senderPeerId);
 
-            const answer = await pc.createAnswer();
+            const rawAnswer = await pc.createAnswer();
+            const answer: RTCSessionDescriptionInit = { type: rawAnswer.type, sdp: mungeSdpForCodecsAndAudio(rawAnswer.sdp || '') };
             await pc.setLocalDescription(answer);
             applyTierToPeer(pc, true);
 

@@ -132,6 +132,9 @@ export async function redeemPairing(roomId: string, pairingToken: string, signal
 export const revokePairing = (roomId: string, signal?: AbortSignal) =>
   request<{ ok: true }>(`${room(roomId)}/pairing/revoke`, { method: 'POST', body: {}, authRoomId: roomId, signal });
 
+export const endRoom = (roomId: string, signal?: AbortSignal) =>
+  request<{ ok: true }>(`${room(roomId)}/end`, { method: 'POST', body: {}, authRoomId: roomId, signal });
+
 export const getIceServers = (roomId: string, signal?: AbortSignal) =>
   request<IceServersResponse>('/api/ice-servers', { authRoomId: roomId, signal });
 

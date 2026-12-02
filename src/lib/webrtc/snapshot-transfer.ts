@@ -309,7 +309,46 @@ export interface CapturedFrame {
   height: number;
 }
 
-export async function captureTrackFrame(track: MediaStreamTrack, quality = 0.98): Promise<CapturedFrame | null> {
+/** JPEG quality for snapshots: visually lossless for clinical detail at a fraction of the 0.98 payload size. */
+export const SNAPSHOT_JPEG_QUALITY = 0.92;
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result));
+    fr.onerror = () => reject(fr.error ?? new Error('read failed'));
+    fr.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Encodes a bitmap/video frame to a JPEG data URL at native resolution. Uses OffscreenCanvas.convertToBlob when available
+ * (the JPEG encode runs off the main thread), otherwise falls back to a regular canvas.
+ */
+async function encodeJpeg(source: ImageBitmap | HTMLVideoElement, width: number, height: number, quality: number): Promise<string | null> {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    try {
+      const oc = new OffscreenCanvas(width, height);
+      const octx = oc.getContext('2d');
+      if (octx) {
+        octx.drawImage(source, 0, 0, width, height);
+        const blob = await oc.convertToBlob({ type: 'image/jpeg', quality });
+        return await blobToDataUrl(blob);
+      }
+    } catch (e) {
+      console.warn('[Snapshot] OffscreenCanvas encode failed, using canvas:', e);
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(source, 0, 0, width, height);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
+export async function captureTrackFrame(track: MediaStreamTrack, quality = SNAPSHOT_JPEG_QUALITY): Promise<CapturedFrame | null> {
   const settings = track.getSettings();
   const fallbackW = settings.width || 1920;
   const fallbackH = settings.height || 1080;
@@ -318,14 +357,13 @@ export async function captureTrackFrame(track: MediaStreamTrack, quality = 0.98)
   if (ImageCaptureCtor) {
     try {
       const bitmap = await new ImageCaptureCtor(track).grabFrame();
-      const canvas = document.createElement('canvas');
-      canvas.width = bitmap.width || fallbackW;
-      canvas.height = bitmap.height || fallbackH;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const width = bitmap.width || fallbackW;
+      const height = bitmap.height || fallbackH;
+      try {
+        const dataUrl = await encodeJpeg(bitmap, width, height, quality);
+        if (dataUrl) return { dataUrl, width, height };
+      } finally {
         bitmap.close?.();
-        return { dataUrl: canvas.toDataURL('image/jpeg', quality), width: canvas.width, height: canvas.height };
       }
     } catch (e) {
       console.warn('[Snapshot] ImageCapture failed, falling back to <video>:', e);
@@ -339,13 +377,10 @@ export async function captureTrackFrame(track: MediaStreamTrack, quality = 0.98)
   try {
     await video.play();
     if (!video.videoWidth) await new Promise((r) => setTimeout(r, 120));
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || fallbackW;
-    canvas.height = video.videoHeight || fallbackH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return { dataUrl: canvas.toDataURL('image/jpeg', quality), width: canvas.width, height: canvas.height };
+    const width = video.videoWidth || fallbackW;
+    const height = video.videoHeight || fallbackH;
+    const dataUrl = await encodeJpeg(video, width, height, quality);
+    return dataUrl ? { dataUrl, width, height } : null;
   } finally {
     video.pause();
     video.srcObject = null;

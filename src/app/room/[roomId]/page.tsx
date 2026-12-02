@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useParams, useRouter } from 'next/navigation';
 import { Eraser, Volume2, VolumeX } from 'lucide-react';
 import type {
@@ -13,7 +14,7 @@ import type {
   VideoFeedType,
 } from '@/lib/webrtc-types';
 import type { RecordingStatePayload } from '@/lib/protocol';
-import { clearStoredRoomToken, createInvite, createPairing, getStoredRoomToken, postAudit, revokePairing } from '@/lib/api-client';
+import { clearStoredRoomToken, createInvite, createPairing, endRoom, getStoredRoomToken, postAudit, revokePairing } from '@/lib/api-client';
 import { useWebRTC } from '@/hooks/useWebRTC';
 import { useDeviceEnumeration } from '@/hooks/useDeviceEnumeration';
 import { useBandwidthMonitor } from '@/hooks/useBandwidthMonitor';
@@ -21,35 +22,42 @@ import { useAudioOutput } from '@/hooks/useAudioOutput';
 import { useScreenShare } from '@/hooks/useScreenShare';
 import { useCasePersistence } from '@/hooks/useCasePersistence';
 import { useLocalRecorder } from '@/hooks/useLocalRecorder';
-import { useLiveKitTransport } from '@/hooks/useLiveKitTransport';
 import { useSessionTimer } from '@/hooks/useSessionTimer';
 import { usePreference } from '@/lib/persistence/prefs';
-import { exportCasePdf, downloadBytes } from '@/lib/pdf-export';
 import { captureTrackFrame } from '@/lib/webrtc/snapshot-transfer';
 import { SessionHeader, type PeerLink, type PeerLinkState } from '@/components/communication/SessionHeader';
-import { InCallChat } from '@/components/communication/InCallChat';
 import { LowBandwidthBanner } from '@/components/clinical/LowBandwidthBanner';
 import { MultiFeedDashboard } from '@/components/clinical/MultiFeedDashboard';
 import type { FeedPauseReason, ViewportFeedType } from '@/components/clinical/VideoViewport';
-import { MobilePairingModal, type PairingInfo } from '@/components/clinical/MobilePairingModal';
-import { IntraoralCamManager } from '@/components/clinical/IntraoralCamManager';
-import { CaseGalleryDrawer } from '@/components/clinical/CaseGalleryDrawer';
-import { WrapUpModal } from '@/components/clinical/WrapUpModal';
 import { ReconnectOverlay } from '@/components/clinical/ReconnectOverlay';
 import { ShutterFlash } from '@/components/clinical/ShutterFlash';
-import { SettingsPanel } from '@/components/clinical/SettingsPanel';
-import { FreezeAnnotateStudio } from '@/components/telestration/FreezeAnnotateStudio';
-import { RecordingControls } from '@/components/recording/RecordingControls';
 import { RecordingHud } from '@/components/recording/RecordingHud';
 import { RecoveryBanner } from '@/components/recording/RecoveryBanner';
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { HardwareFixCard } from '@/components/ui/HardwareFixCard';
 import { ShortcutsLegend } from '@/components/ui/ShortcutsLegend';
 import { useToast } from '@/components/ui/Toast';
+import type { PairingInfo } from '@/components/clinical/MobilePairingModal';
+import type { LiveKitSlice } from '@/components/clinical/LiveKitBridge';
+import { EMPTY_LIVEKIT } from '@/components/clinical/livekit-empty';
+import {
+  LazyCaseGalleryDrawer,
+  LazyFreezeAnnotateStudio,
+  LazyInCallChat,
+  LazyIntraoralCamManager,
+  LazyMobilePairingModal,
+  LazyRecordingControls,
+  LazySettingsPanel,
+  LazyWrapUpModal,
+  loadPdfExport,
+  preloadRoomPanels,
+  useEverTrue,
+} from './_components/lazy-panels';
 import { JoinErrorScreen, NoTokenScreen, RoomLoading } from './_components/RoomGate';
 import { useLocalHardware } from './_hooks/useLocalHardware';
 
 const FEEDS: VideoFeedType[] = ['intraoral', 'webcam', 'mobile', 'senior-cam'];
+const LiveKitBridge = dynamic(() => import('@/components/clinical/LiveKitBridge'), { ssr: false });
 const SFU_REQUESTED = process.env.NEXT_PUBLIC_MEDIA_TRANSPORT === 'sfu';
 const toPeerState = (l: LinkState): PeerLinkState => (l === 'none' ? 'absent' : l);
 const isTyping = (t: EventTarget | null) => {
@@ -113,6 +121,14 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [retryingDevice, setRetryingDevice] = useState(false);
+  const mountMobile = useEverTrue(isMobileModalOpen);
+  const mountDevices = useEverTrue(isDeviceModalOpen);
+  const mountGallery = useEverTrue(isGalleryOpen);
+  const mountChat = useEverTrue(isChatOpen);
+  const mountSettings = useEverTrue(isSettingsOpen);
+  const mountRecording = useEverTrue(isRecordingOpen);
+  const mountWrapUp = useEverTrue(isWrapUpOpen);
+  useEffect(() => preloadRoomPanels(), []);
 
   // Safari audio autoplay unlock
   const [isAudioUnlocked, setIsAudioUnlocked] = useState(true);
@@ -239,19 +255,12 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     setSfuAvailable(isLiveKitAvailable);
   }, [isLiveKitAvailable]);
 
-  const livekit = useLiveKitTransport({
-    enabled: useSfu && !!self,
-    roomId,
-    isLiveKitAvailable,
-    selfRole: role,
-    webcamStream,
-    intraoralStream,
-    audioStream,
-    onFatalError: (message) => {
-      setSfuFailed(true);
-      toastRef.current.warning('Switched to direct connection', message);
-    },
-  });
+  const [livekit, setLivekit] = useState<LiveKitSlice>(EMPTY_LIVEKIT);
+  const handleLivekit = useCallback((slice: LiveKitSlice) => setLivekit(slice), []);
+  const handleSfuFatal = useCallback((message: string) => {
+    setSfuFailed(true);
+    toastRef.current.warning('Switched to direct connection', message);
+  }, []);
   const sfuActive = useSfu && livekit.isActive;
 
   // ---- hardware -------------------------------------------------------------
@@ -563,6 +572,8 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     void shareSnapshot(payload);
   }, [handleSnapshotReceived, shareSnapshot]);
 
+  const triggerScreenSnapshot = useCallback(() => void handleScreenSnapshot(), [handleScreenSnapshot]);
+
   const handleImportImage = useCallback(
     (payload: FreezeFramePayload) => {
       persistence.upsertSnapshot(payload);
@@ -609,6 +620,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   const snapshotCount = persistence.snapshots.length;
 
   const handleExportPdf = useCallback(async () => {
+    const { exportCasePdf, downloadBytes } = await loadPdfExport();
     const { fileName, bytes } = await exportCasePdf({
       roomId,
       caseDetails: persistence.caseDetails,
@@ -627,12 +639,14 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
       if (recorder.status === 'recording' || recorder.status === 'paused') await recorder.stop().catch(() => undefined);
       if (clearData) await persistence.clear().catch(() => undefined);
       void postAudit(roomId, 'session_wrapup', { durationSeconds: timer.elapsedSeconds, snapshots: snapshotCount, cleared: clearData });
+      // The junior clinician hosts the room: ending it closes the consultation for everyone and invalidates all tokens.
+      if (role === 'junior-dentist') await endRoom(roomId).catch(() => undefined);
       clearStoredRoomToken(roomId);
       releaseAll();
       [webcamStream, intraoralStream, audioStream, localScreenStream].forEach((s) => s?.getTracks().forEach((t) => t.stop()));
       router.push('/');
     },
-    [recorder, persistence, roomId, timer.elapsedSeconds, snapshotCount, releaseAll, webcamStream, intraoralStream, audioStream, localScreenStream, router]
+    [recorder, persistence, roomId, role, timer.elapsedSeconds, snapshotCount, releaseAll, webcamStream, intraoralStream, audioStream, localScreenStream, router]
   );
 
   const swapCameras = useCallback(() => {
@@ -761,7 +775,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
           onBroadcastStroke={broadcastStroke}
           externalStrokes={externalStrokes}
           onTriggerSnapshot={triggerSnapshot}
-          onTriggerScreenSnapshot={() => void handleScreenSnapshot()}
+          onTriggerScreenSnapshot={triggerScreenSnapshot}
           networkStats={networkStats}
           isMobileBackgrounded={isMobileBackgrounded}
           pausedFeeds={pausedFeeds}
@@ -784,11 +798,25 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
         />
       )}
 
+      {useSfu && (
+        <LiveKitBridge
+          enabled={!!self}
+          roomId={roomId}
+          isLiveKitAvailable={isLiveKitAvailable}
+          selfRole={role}
+          webcamStream={webcamStream}
+          intraoralStream={intraoralStream}
+          audioStream={audioStream}
+          onFatalError={handleSfuFatal}
+          onChange={handleLivekit}
+        />
+      )}
+
       <ShutterFlash trigger={shutterCount} soundEnabled={shutterSound} announcement="Snapshot captured" />
 
       {activeFreezeSnapshot && (
         <ErrorBoundary label="annotation studio" onReset={() => setActiveFreezeSnapshot(null)}>
-          <FreezeAnnotateStudio
+          <LazyFreezeAnnotateStudio
             key={activeFreezeSnapshot.id}
             snapshot={activeFreezeSnapshot}
             currentUserRole={role}
@@ -803,107 +831,121 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
         </ErrorBoundary>
       )}
 
-      <MobilePairingModal
-        isOpen={isMobileModalOpen}
-        onClose={() => setIsMobileModalOpen(false)}
-        pairing={pairing}
-        onGenerate={handleGeneratePairing}
-        onRevoke={handleRevokePairing}
-        isGenerating={pairingBusy}
-        error={pairingError}
-        isMobileConnected={mobileLinkState === 'connected'}
-        mobileStatus={mobileDeviceStatus}
-      />
+      {mountMobile && (
+        <LazyMobilePairingModal
+          isOpen={isMobileModalOpen}
+          onClose={() => setIsMobileModalOpen(false)}
+          pairing={pairing}
+          onGenerate={handleGeneratePairing}
+          onRevoke={handleRevokePairing}
+          isGenerating={pairingBusy}
+          error={pairingError}
+          isMobileConnected={mobileLinkState === 'connected'}
+          mobileStatus={mobileDeviceStatus}
+        />
+      )}
 
-      <IntraoralCamManager
-        videoDevices={devices.videoDevices}
-        audioDevices={devices.audioDevices}
-        speakerDevices={audioOut.speakers}
-        selectedWebcamId={devices.selectedWebcamId}
-        selectedIntraoralId={devices.selectedIntraoralId}
-        selectedAudioId={devices.selectedAudioId}
-        selectedSpeakerId={audioOut.selectedSpeakerId}
-        onSelectWebcam={devices.setSelectedWebcamId}
-        onSelectIntraoral={devices.setSelectedIntraoralId}
-        onSelectAudio={devices.setSelectedAudioId}
-        onSelectSpeaker={audioOut.setSelectedSpeakerId}
-        speakerSelectionSupported={audioOut.isSupported}
-        onPlayTestChime={audioOut.playTestChime}
-        onSwapCameras={swapCameras}
-        onRefreshDevices={devices.refreshDevices}
-        usbContentionWarning={devices.usbContentionWarning}
-        activeIntraoralStream={hardware.activeIntraoralStream}
-        activeWebcamStream={hardware.activeWebcamStream}
-        activeAudioStream={audioStream}
-        isOpen={isDeviceModalOpen}
-        onClose={() => setIsDeviceModalOpen(false)}
-      />
+      {mountDevices && (
+        <LazyIntraoralCamManager
+          videoDevices={devices.videoDevices}
+          audioDevices={devices.audioDevices}
+          speakerDevices={audioOut.speakers}
+          selectedWebcamId={devices.selectedWebcamId}
+          selectedIntraoralId={devices.selectedIntraoralId}
+          selectedAudioId={devices.selectedAudioId}
+          selectedSpeakerId={audioOut.selectedSpeakerId}
+          onSelectWebcam={devices.setSelectedWebcamId}
+          onSelectIntraoral={devices.setSelectedIntraoralId}
+          onSelectAudio={devices.setSelectedAudioId}
+          onSelectSpeaker={audioOut.setSelectedSpeakerId}
+          speakerSelectionSupported={audioOut.isSupported}
+          onPlayTestChime={audioOut.playTestChime}
+          onSwapCameras={swapCameras}
+          onRefreshDevices={devices.refreshDevices}
+          usbContentionWarning={devices.usbContentionWarning}
+          activeIntraoralStream={hardware.activeIntraoralStream}
+          activeWebcamStream={hardware.activeWebcamStream}
+          activeAudioStream={audioStream}
+          isOpen={isDeviceModalOpen}
+          onClose={() => setIsDeviceModalOpen(false)}
+        />
+      )}
 
-      <CaseGalleryDrawer
-        isOpen={isGalleryOpen}
-        onClose={() => setIsGalleryOpen(false)}
-        snapshots={persistence.snapshots}
-        onDeleteSnapshot={persistence.removeSnapshot}
-        onSelectSnapshotToAnnotate={(snap) => {
-          setActiveFreezeSnapshot(snap);
-          setIsGalleryOpen(false);
-        }}
-        roomId={roomId}
-        dentistName={self.name}
-        consultants={participants.filter((p) => p.role === 'senior-doctor')}
-        chatMessages={persistence.chatMessages}
-        caseDetails={persistence.caseDetails}
-        onCaseDetailsChange={persistence.updateCaseDetails}
-        sessionStartedAt={persistence.sessionStartedAt}
-        onEndAndClearCase={async () => {
-          await persistence.clear();
-          toastRef.current.info('Case data cleared', 'Snapshots, chat and notes were removed from this device.');
-        }}
-        onPdfExported={({ bytes }) => {
-          setPdfExported(true);
-          void postAudit(roomId, 'pdf_exported', { bytes });
-        }}
-        persistenceAvailable={persistence.persistenceAvailable}
-      />
+      {mountGallery && (
+        <LazyCaseGalleryDrawer
+          isOpen={isGalleryOpen}
+          onClose={() => setIsGalleryOpen(false)}
+          snapshots={persistence.snapshots}
+          onDeleteSnapshot={persistence.removeSnapshot}
+          onSelectSnapshotToAnnotate={(snap) => {
+            setActiveFreezeSnapshot(snap);
+            setIsGalleryOpen(false);
+          }}
+          roomId={roomId}
+          dentistName={self.name}
+          consultants={participants.filter((p) => p.role === 'senior-doctor')}
+          chatMessages={persistence.chatMessages}
+          caseDetails={persistence.caseDetails}
+          onCaseDetailsChange={persistence.updateCaseDetails}
+          sessionStartedAt={persistence.sessionStartedAt}
+          onEndAndClearCase={async () => {
+            await persistence.clear();
+            toastRef.current.info('Case data cleared', 'Snapshots, chat and notes were removed from this device.');
+          }}
+          onPdfExported={({ bytes }) => {
+            setPdfExported(true);
+            void postAudit(roomId, 'pdf_exported', { bytes });
+          }}
+          persistenceAvailable={persistence.persistenceAvailable}
+        />
+      )}
 
-      <InCallChat
-        messages={persistence.chatMessages}
-        onSendMessage={sendChatMessage}
-        isOpen={isChatOpen}
-        onClose={() => setIsChatOpen(false)}
-        currentUserRole={role}
-        currentUserId={self.id}
-      />
+      {mountChat && (
+        <LazyInCallChat
+          messages={persistence.chatMessages}
+          onSendMessage={sendChatMessage}
+          isOpen={isChatOpen}
+          onClose={() => setIsChatOpen(false)}
+          currentUserRole={role}
+          currentUserId={self.id}
+        />
+      )}
 
-      <RecordingControls isOpen={isRecordingOpen} onClose={() => setIsRecordingOpen(false)} recorder={recorder} participantName={self.name} />
+      {mountRecording && (
+        <LazyRecordingControls isOpen={isRecordingOpen} onClose={() => setIsRecordingOpen(false)} recorder={recorder} participantName={self.name} />
+      )}
 
-      <SettingsPanel
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        onOpenShortcuts={() => setIsShortcutsOpen(true)}
-        links={links.map((l) => ({ label: l.label, state: l.state === 'absent' ? 'none' : l.state }))}
-        metrics={monitor.metrics}
-        activeTier={monitor.effectiveTier}
-        transport={sfuActive ? 'sfu' : 'p2p'}
-        getPeerConnections={getPeerConnections}
-      />
+      {mountSettings && (
+        <LazySettingsPanel
+          isOpen={isSettingsOpen}
+          onClose={() => setIsSettingsOpen(false)}
+          onOpenShortcuts={() => setIsShortcutsOpen(true)}
+          links={links.map((l) => ({ label: l.label, state: l.state === 'absent' ? 'none' : l.state }))}
+          metrics={monitor.metrics}
+          activeTier={monitor.effectiveTier}
+          transport={sfuActive ? 'sfu' : 'p2p'}
+          getPeerConnections={getPeerConnections}
+        />
+      )}
       <ShortcutsLegend open={isShortcutsOpen} onOpenChange={setIsShortcutsOpen} showTrigger={false} />
 
-      <WrapUpModal
-        isOpen={isWrapUpOpen}
-        sessionDurationSeconds={timer.elapsedSeconds}
-        snapshotCount={snapshotCount}
-        unexportedSnapshotCount={pdfExported ? 0 : snapshotCount}
-        isRecording={recorder.status === 'recording' || recorder.status === 'paused'}
-        recordingElapsedSeconds={Math.floor(recorder.elapsedMs / 1000)}
-        hasUnsavedRecording={recorder.status === 'finalizing'}
-        recordingBytes={recorder.bytesWritten}
-        pdfExported={pdfExported}
-        onExportPdf={handleExportPdf}
-        onStopRecording={() => recorder.stop()}
-        onConfirmEnd={handleConfirmEnd}
-        onCancel={() => setIsWrapUpOpen(false)}
-      />
+      {mountWrapUp && (
+        <LazyWrapUpModal
+          isOpen={isWrapUpOpen}
+          sessionDurationSeconds={timer.elapsedSeconds}
+          snapshotCount={snapshotCount}
+          unexportedSnapshotCount={pdfExported ? 0 : snapshotCount}
+          isRecording={recorder.status === 'recording' || recorder.status === 'paused'}
+          recordingElapsedSeconds={Math.floor(recorder.elapsedMs / 1000)}
+          hasUnsavedRecording={recorder.status === 'finalizing'}
+          recordingBytes={recorder.bytesWritten}
+          pdfExported={pdfExported}
+          onExportPdf={handleExportPdf}
+          onStopRecording={() => recorder.stop()}
+          onConfirmEnd={handleConfirmEnd}
+          onCancel={() => setIsWrapUpOpen(false)}
+        />
+      )}
     </div>
   );
 }

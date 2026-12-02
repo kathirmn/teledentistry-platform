@@ -1,4 +1,3 @@
-import { jsPDF } from 'jspdf';
 import type { ChatMessage, FreezeFramePayload, Participant } from './webrtc-types';
 import { CaseDetails, formatDuration } from './persistence/case-details';
 import { renderAnnotatedImageToDataUrl } from './annotation-render';
@@ -36,6 +35,7 @@ export async function exportCasePdf(input: ExportCasePdfInput): Promise<ExportCa
   const chat = input.chatMessages ?? [];
   const endedAt = input.sessionEndedAt ?? Date.now();
 
+  const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageW = doc.internal.pageSize.getWidth();
   const pageH = doc.internal.pageSize.getHeight();

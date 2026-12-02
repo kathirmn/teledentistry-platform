@@ -86,7 +86,7 @@ async function main() {
     const force = setTimeout(() => {
       logger.error('shutdown timed out, forcing exit');
       process.exit(1);
-    }, 10_000);
+    }, 15_000); // 8s socket drain + http/redis/pg close
     force.unref();
     try {
       await app.close();

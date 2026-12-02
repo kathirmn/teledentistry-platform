@@ -75,7 +75,9 @@ type RvfcVideo = HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => voi
 const ACTION_BTN =
   'p-1.5 [@media_(hover:none)]:p-2.5 rounded transition focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400';
 
-export function VideoViewport({
+const NO_STROKES: TelestrationStroke[] = [];
+
+function VideoViewportImpl({
   stream,
   feedType,
   label,
@@ -85,7 +87,7 @@ export function VideoViewport({
   currentUserName,
   onSwapFocus,
   onBroadcastStroke,
-  externalStrokes = [],
+  externalStrokes = NO_STROKES,
   pausedReason = null,
   isPausedForBandwidth = false,
   isPausedByOS = false,
@@ -476,3 +478,6 @@ export function VideoViewport({
     </div>
   );
 }
+
+/** Memoized: re-renders only when its own feed's props change (callbacks from the dashboard are stable). */
+export const VideoViewport = React.memo(VideoViewportImpl);
