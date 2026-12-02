@@ -235,8 +235,9 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
      */
     async function admit(c, { recovered = false } = {}) {
       const roomId = c.roomId;
-      if ((c.re ?? 0) !== (await store.getRoomEpoch(roomId))) return joinError('ENDED', 'This consultation has ended');
-      if (c.role === 'mobile-cam' && (c.pe ?? 0) !== (await store.getPairingEpoch(roomId))) {
+      const epochs = await store.getEpochs(roomId); // one round trip for both revocation checks
+      if ((c.re ?? 0) !== epochs.roomEpoch) return joinError('ENDED', 'This consultation has ended');
+      if (c.role === 'mobile-cam' && (c.pe ?? 0) !== epochs.pairingEpoch) {
         return joinError('REVOKED', 'Mobile pairing was revoked');
       }
 

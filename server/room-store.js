@@ -126,6 +126,11 @@ function createMemoryStore({ now = Date.now } = {}) {
       const r = get(roomId);
       return r ? r.room.roomEpoch || 0 : 0;
     },
+    /** Both revocation epochs in one call (join hot path). */
+    async getEpochs(roomId) {
+      const r = get(roomId);
+      return r ? { roomEpoch: r.room.roomEpoch || 0, pairingEpoch: r.room.pairingEpoch || 0 } : { roomEpoch: 0, pairingEpoch: 0 };
+    },
     async endRoom(roomId) {
       await this.ensureRoom(roomId);
       const r = get(roomId);
@@ -288,6 +293,11 @@ function createRedisStore({ client, now = Date.now, logger }) {
     },
     async getRoomEpoch(roomId) {
       return Number((await client.hGet(k(roomId), 'roomEpoch')) || 0);
+    },
+    /** Both revocation epochs in a single HMGET round trip (join hot path). */
+    async getEpochs(roomId) {
+      const [re, pe] = await client.hmGet(k(roomId), ['roomEpoch', 'pairingEpoch']);
+      return { roomEpoch: Number(re || 0), pairingEpoch: Number(pe || 0) };
     },
     async endRoom(roomId) {
       await this.ensureRoom(roomId);

@@ -139,6 +139,7 @@ This branch implements the production-readiness roadmap: security, real telemetr
 - Snapshots go over the DataChannel with checksums and ACKs. Socket.IO is used only as a fallback.
 - An optional LiveKit SFU with simulcast is enabled by `NEXT_PUBLIC_MEDIA_TRANSPORT=sfu` plus the `LIVEKIT_*` env vars.
 - Redis (`REDIS_URL`) enables multi-instance Socket.IO and a shared room store.
+- In production, `/_next/static/*` assets are served precompressed (brotli/gzip, written by `postbuild`) from memory with immutable caching and ETag/304. This needs no compression CPU per request and falls back to Next automatically.
 
 **Local-first clinical recording (zero cloud)**
 - Three modes: follow-focus, PiP, and raw intraoral. Both clinicians' audio is mixed in, and telestration and a watermark can be burned in.
