@@ -131,8 +131,9 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     } catch (e) {
       throw new HttpError(401, 'UNAUTHORIZED', e instanceof TokenError ? e.message : 'Invalid token');
     }
-    if ((claims.re ?? 0) !== (await store.getRoomEpoch(claims.roomId))) throw new HttpError(401, 'ENDED', 'This consultation has ended');
-    if (claims.role === 'mobile-cam' && (claims.pe ?? 0) !== (await store.getPairingEpoch(claims.roomId))) {
+    const epochs = await store.getEpochs(claims.roomId); // one store round trip per authenticated request
+    if ((claims.re ?? 0) !== epochs.roomEpoch) throw new HttpError(401, 'ENDED', 'This consultation has ended');
+    if (claims.role === 'mobile-cam' && (claims.pe ?? 0) !== epochs.pairingEpoch) {
       throw new HttpError(401, 'REVOKED', 'Mobile pairing was revoked');
     }
     return claims;
@@ -236,12 +237,12 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
       throw new HttpError(401, 'UNAUTHORIZED', e.message || 'Invalid pairing token');
     }
     if (claims.roomId !== roomId) throw new HttpError(401, 'UNAUTHORIZED', 'Pairing token is for a different room');
-    const epoch = await store.getPairingEpoch(roomId);
+    const { pairingEpoch: epoch, roomEpoch: re } = await store.getEpochs(roomId);
     if (claims.pe !== epoch) throw new HttpError(401, 'REVOKED', 'Pairing token was revoked');
+    // Ended rooms are rejected before the single-use jti is consumed.
+    if (re > 0) throw new HttpError(410, 'ENDED', 'This consultation has ended');
     const first = await store.consumeJti(roomId, claims.jti, config.tokenTtlSeconds.pairing + 60);
     if (!first) throw new HttpError(401, 'UNAUTHORIZED', 'Pairing token already used');
-    const re = await store.getRoomEpoch(roomId);
-    if (re > 0) throw new HttpError(410, 'ENDED', 'This consultation has ended');
     const sub = `m-${crypto.randomUUID()}`;
     const { token, expiresAt } = await tokens.signRoom({ roomId, role: 'mobile-cam', name: 'Mobile Camera', sub, pe: epoch, re });
     audit.record({ event: 'mobile_paired', roomId, actorId: sub, role: 'mobile-cam', ip });

@@ -13,6 +13,7 @@ const { buildSecurityHeaders } = require('./security-headers');
 const { createAppMetrics } = require('./metrics');
 const { createQosAggregator } = require('./qos-summary');
 const { createSweeper } = require('./sweeper');
+const { createStaticAssets } = require('./static-assets');
 
 const LIMIT_SPECS = {
   general: { points: 120, duration: 60 },
@@ -75,9 +76,10 @@ async function connectRedis(config, logger) {
  * @param {object} [opts.store]       room store override (default: memory, or Redis when config.redisUrl)
  * @param {object} [opts.audit]       audit override
  * @param {object} [opts.ice]         ice service override
+ * @param {string|null} [opts.staticDir] absolute `.next/static` dir to serve precompressed (production)
  * @returns {Promise<{httpHandler, io, store, config, tokens, listen(port?,host?), attach(server), close()}>}
  */
-async function createApp({ config, nextHandler = null, logger, store, audit, ice, redis, drainMs, sweepIntervalMs = 60_000 } = {}) {
+async function createApp({ config, nextHandler = null, logger, store, audit, ice, redis, drainMs, sweepIntervalMs = 60_000, staticDir = null } = {}) {
   logger = logger || createLogger({ level: config.logLevel, pretty: !config.isProd && config.env !== 'test' });
   const ownsRedis = !redis && !store && Boolean(config.redisUrl);
   if (ownsRedis) redis = await connectRedis(config, logger);
@@ -89,7 +91,9 @@ async function createApp({ config, nextHandler = null, logger, store, audit, ice
   const qos = createQosAggregator();
   ice = ice || createIceService({ config, logger, metrics });
   const limiters = createHttpLimiters({ redis, logger, specs: LIMIT_SPECS });
-  const securityHeaders = buildSecurityHeaders(config);
+  // Precompressed, in-memory serving of immutable `/_next/static/*` build assets (production only; see static-assets.js).
+  const staticAssets = staticDir ? createStaticAssets({ dir: staticDir, logger }) : null;
+  const securityHeaderEntries = Object.entries(buildSecurityHeaders(config)); // built once, applied per request
 
   const healthChecks = async () => {
     let redisCheck = 'disabled';
@@ -139,8 +143,9 @@ async function createApp({ config, nextHandler = null, logger, store, audit, ice
   }
 
   async function httpHandler(req, res) {
-    for (const [k, v] of Object.entries(securityHeaders)) res.setHeader(k, v);
+    for (const [k, v] of securityHeaderEntries) res.setHeader(k, v);
     try {
+      if (staticAssets && (await staticAssets.handle(req, res))) return;
       if (req.url === '/metrics' || (req.url || '').startsWith('/metrics?')) return serveMetrics(req, res);
       if (await api.handle(req, res)) return;
       if (nextHandler) return nextHandler(req, res);
@@ -186,7 +191,7 @@ async function createApp({ config, nextHandler = null, logger, store, audit, ice
     if (ownsRedis && redis) await redis.quit().catch(() => {});
   }
 
-  return { httpHandler, io, store, config, tokens, api, listen, attach, close, logger, metrics, qos, sweeper, sockets };
+  return { httpHandler, io, store, config, tokens, api, listen, attach, close, logger, metrics, qos, sweeper, sockets, staticAssets };
 }
 
 module.exports = { createApp, tuneServer };

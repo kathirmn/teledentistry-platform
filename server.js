@@ -39,6 +39,8 @@ async function main() {
     config,
     logger,
     nextHandler: (req, res) => nextHandle(req, res, parse(req.url, true)),
+    // Production: serve hashed build assets precompressed from memory (falls back to Next per request when it can't).
+    staticDir: config.isProd ? require('path').join(__dirname, '.next', 'static') : null,
   });
 
   const http = require('http');
