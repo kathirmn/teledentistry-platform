@@ -96,6 +96,13 @@ export default function MobileCompanionPage() {
   const [showControls, setShowControls] = useState(false);
   const [micToast, setMicToast] = useState<string | null>(null);
   const [focusReticle, setFocusReticle] = useState<{ x: number; y: number; key: number } | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    };
+  }, []);
   const [revokedMsg, setRevokedMsg] = useState('');
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -645,7 +652,8 @@ export default function MobileCompanionPage() {
     } else if (pointers.current.size === 1) {
       const rect = e.currentTarget.getBoundingClientRect();
       setFocusReticle({ x: e.clientX - rect.left, y: e.clientY - rect.top, key: Date.now() });
-      setTimeout(() => setFocusReticle(null), 1200);
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = setTimeout(() => setFocusReticle(null), 1200);
     }
   };
   const onPointerMove = (e: React.PointerEvent) => {
@@ -665,7 +673,7 @@ export default function MobileCompanionPage() {
   // ---------------------------------------------------------------------
   if (phase === 'init') {
     return (
-      <main id="main" className="flex-1 min-h-screen flex items-center justify-center bg-canvas text-fg">
+      <main id="main" className="flex-1 min-h-[100dvh] flex items-center justify-center bg-canvas text-fg">
         <p className="text-sm text-fg-muted" role="status">Connecting to clinic...</p>
       </main>
     );
@@ -673,7 +681,7 @@ export default function MobileCompanionPage() {
 
   if (phase === 'unpaired' || phase === 'revoked') {
     return (
-      <main id="main" className="flex-1 min-h-screen flex items-center justify-center p-5 bg-canvas text-fg overflow-y-auto">
+      <main id="main" className="flex-1 min-h-[100dvh] flex items-center justify-center p-5 bg-canvas text-fg overflow-y-auto">
         <div className="w-full max-w-sm rounded-2xl border border-line bg-surface p-6 text-center shadow-xl space-y-4 animate-popoverIn">
           <div className={`w-12 h-12 mx-auto rounded-2xl flex items-center justify-center border ${
             phase === 'revoked' ? 'bg-warning-soft border-warning/30 text-warning' : 'bg-accent-soft border-accent/25 text-accent'
@@ -707,7 +715,7 @@ export default function MobileCompanionPage() {
   };
 
   return (
-    <main id="main" className="relative w-full h-full min-h-screen bg-black flex flex-col justify-between overflow-hidden text-media-fg select-none">
+    <main id="main" className="fixed inset-0 w-full h-[100dvh] bg-black flex flex-col justify-between overflow-hidden text-media-fg select-none">
       {/* Compact Frosted Top Bar (1 row) */}
       <div className="relative z-20 flex items-center justify-between px-4 pt-4 pb-6 bg-gradient-to-b from-black/70 to-transparent">
         <div className="flex items-center gap-2 bg-media-scrim/75 backdrop-blur-xl border border-media-border/20 px-3 py-1.5 rounded-full">
@@ -778,7 +786,7 @@ export default function MobileCompanionPage() {
       </div>
 
       {/* Bottom Frosted Apple-Style Control Dock */}
-      <div className="relative z-20 px-4 pb-5 pt-8 bg-gradient-to-t from-black/85 via-black/40 to-transparent flex flex-col items-center gap-3">
+      <div className="relative z-20 px-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-8 bg-gradient-to-t from-black/85 via-black/40 to-transparent flex flex-col items-center gap-3">
         {lowBatt && (
           <p role="alert" className="w-full text-xs text-amber-200 bg-amber-950/80 backdrop-blur-md border border-amber-700/60 rounded-xl px-3 py-2 text-center">
             Battery under 20% — plug in to keep streaming.

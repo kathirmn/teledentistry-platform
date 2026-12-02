@@ -136,34 +136,46 @@ function MultiFeedDashboardImpl({
 
   const isCriticalTier = networkStats.activeTier === 'critical';
 
-  const reasonFor = (type: VideoFeedType, bandwidthPausable: boolean, osBackgroundable = false): FeedPauseReason | null =>
-    pausedFeeds[type] ?? (osBackgroundable && isMobileBackgrounded ? 'os-background' : bandwidthPausable && isCriticalTier ? 'bandwidth' : null);
-
-  const feeds: FeedSlot[] = [
-    { id: 'intraoral', type: 'intraoral', label: 'USB Intraoral Camera', stream: intraoralStream, pausedReason: reasonFor('intraoral', false) },
-    { id: 'webcam', type: 'webcam', label: 'Clinician / Face Webcam', stream: webcamStream, pausedReason: reasonFor('webcam', true) },
-    { id: 'mobile', type: 'mobile', label: 'Mobile Companion', stream: mobileStream, pausedReason: reasonFor('mobile', true, true) },
-    { id: 'senior-cam', type: 'senior-cam', label: 'Senior Specialist', stream: seniorStream, pausedReason: isLiveStream(seniorStream) ? reasonFor('senior-cam', false) : null },
+  const baseFeeds: FeedSlot[] = [
+    { id: 'intraoral', type: 'intraoral', label: 'USB Intraoral Camera', stream: intraoralStream, pausedReason: pausedFeeds.intraoral ?? null },
+    { id: 'webcam', type: 'webcam', label: 'Clinician / Face Webcam', stream: webcamStream, pausedReason: pausedFeeds.webcam ?? null },
+    {
+      id: 'mobile',
+      type: 'mobile',
+      label: 'Mobile Companion',
+      stream: mobileStream,
+      pausedReason: pausedFeeds.mobile ?? (isMobileBackgrounded ? 'os-background' : null),
+    },
+    { id: 'senior-cam', type: 'senior-cam', label: 'Senior Specialist', stream: seniorStream, pausedReason: pausedFeeds['senior-cam'] ?? null },
   ];
   if (hasScreen) {
-    feeds.push({ id: 'screen', type: 'screen', label: screenLabel, stream: screenStream, pausedReason: null });
+    baseFeeds.push({ id: 'screen', type: 'screen', label: screenLabel, stream: screenStream, pausedReason: null });
   }
 
   // Smart Auto-Stage: use pinnedFeed if its stream is live (or if no other stream is live);
   // otherwise auto-promote the highest-priority active stream.
   const effectivePrimary: ViewportFeedType = (() => {
     if (pinnedFeed) {
-      const pinnedSlot = feeds.find((f) => f.type === pinnedFeed);
-      if (pinnedSlot && (isLiveStream(pinnedSlot.stream) || !feeds.some((f) => isLiveStream(f.stream)))) {
+      const pinnedSlot = baseFeeds.find((f) => f.type === pinnedFeed);
+      if (pinnedSlot && (isLiveStream(pinnedSlot.stream) || !baseFeeds.some((f) => isLiveStream(f.stream)))) {
         return pinnedFeed;
       }
     }
     for (const candidate of AUTO_PRIORITY) {
-      const slot = feeds.find((f) => f.type === candidate);
+      const slot = baseFeeds.find((f) => f.type === candidate);
       if (slot && isLiveStream(slot.stream)) return candidate;
     }
     return 'intraoral';
   })();
+
+  // Never bandwidth-pause the currently focused primary feed, and only bandwidth-pause secondary feeds when intraoral is live
+  const feeds: FeedSlot[] = baseFeeds.map((f) => {
+    if (f.pausedReason) return f;
+    if (isCriticalTier && hasIntraoral && f.type !== effectivePrimary && (f.type === 'webcam' || f.type === 'mobile')) {
+      return { ...f, pausedReason: 'bandwidth' };
+    }
+    return f;
+  });
 
   useEffect(() => {
     onFocusChange?.(effectivePrimary);
