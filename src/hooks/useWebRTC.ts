@@ -645,6 +645,11 @@ export function useWebRTC(options: UseWebRTCOptions) {
       applyCodecPreferences(pc);
 
       pc.onnegotiationneeded = () => void negotiate(ctx);
+      // Senders added by a later renegotiation (camera switched on mid-call) get their profile + priority as soon as
+      // the offer/answer settles; senders that already carry the current profile are skipped (no setParameters churn).
+      pc.addEventListener('signalingstatechange', () => {
+        if (!ctx.closed && pc.signalingState === 'stable') applyTierToCtx(ctx, currentTierRef.current);
+      });
 
       const onStateChange = () => {
         if (ctx.closed) return;

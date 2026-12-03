@@ -19,6 +19,13 @@ export interface PeerStatsSample {
   qualityLimitationReason: string;
   /** true when any outbound video stream reports qualityLimitationReason === 'cpu' (not masked by 'bandwidth') */
   cpuLimited?: boolean;
+  /** true when any outbound video stream is held back by the bandwidth estimator right now */
+  bandwidthLimited?: boolean;
+  /**
+   * Loss on OUR outgoing media as reported back by the receiver (remote-inbound-rtp). This is what our uplink tier
+   * must react to. `lossPercent` additionally includes inbound loss (the remote's uplink) and is for display only.
+   */
+  sendLossPercent?: number;
   jitterMs: number | null;
   timestamp: number;
 }
@@ -79,6 +86,7 @@ export function parseStatsReport(
   let primaryArea = -1;
   let limitation = 'none';
   let cpuLimited = false;
+  let bandwidthLimited = false;
   let lossPercent = 0;
   let jitterMs: number | null = null;
   let remoteRtt: number | null = null;
@@ -100,6 +108,7 @@ export function parseStatsReport(
         }
         const reason = typeof s.qualityLimitationReason === 'string' ? s.qualityLimitationReason : 'none';
         if (reason === 'cpu') cpuLimited = true;
+        if (reason === 'bandwidth') bandwidthLimited = true;
         if ((LIMIT_RANK[reason] ?? 1) > (LIMIT_RANK[limitation] ?? 0)) limitation = reason;
       }
     } else if (s.type === 'remote-inbound-rtp') {
@@ -122,6 +131,7 @@ export function parseStatsReport(
     }
   });
 
+  const sendLossPercent = lossPercent; // remote-inbound only (our uplink)
   if (dLost + dRecv > 0) lossPercent = Math.max(lossPercent, (dLost / (dLost + dRecv)) * 100);
   if (rttMs === null) rttMs = remoteRtt;
 
@@ -136,6 +146,8 @@ export function parseStatsReport(
       fps: fps !== null ? Math.round(fps) : null,
       qualityLimitationReason: limitation,
       cpuLimited,
+      bandwidthLimited,
+      sendLossPercent: Math.round(sendLossPercent * 10) / 10,
       jitterMs: jitterMs !== null ? Math.round(jitterMs * 10) / 10 : null,
       timestamp,
     },
@@ -160,40 +172,66 @@ export function mergeSamples(samples: PeerStatsSample[]): PeerStatsSample | null
     fps: fpsVals.length ? Math.min(...fpsVals) : null,
     qualityLimitationReason: limitation,
     cpuLimited: samples.some((s) => s.cpuLimited),
+    bandwidthLimited: samples.some((s) => s.bandwidthLimited),
+    sendLossPercent: Math.max(...samples.map((s) => s.sendLossPercent ?? s.lossPercent)),
     jitterMs: jit.length ? Math.max(...jit) : null,
     timestamp: Math.max(...samples.map((s) => s.timestamp)),
   };
 }
 
 // ---------------------------------------------------------------------------
-// Tier computation with moving average + hysteresis
+// Tier computation: moving average + hysteresis + recovery back-off
+//
+// Why the estimate is gated on `bandwidthLimited`: availableOutgoingBitrate (GCC) only grows as far as we actually try
+// to send. Once a weak tier caps the encoders, the estimate settles near the cap, so "estimate < threshold" stays
+// true forever on a 100 Mbps link: the tier locks itself in. The estimate is therefore only trusted as a congestion
+// signal while an encoder reports qualityLimitationReason === 'bandwidth' (we want more than the link gives us).
+// Loss and RTT on our own outgoing media are always trusted.
 // ---------------------------------------------------------------------------
 
 export interface TierState {
   tier: LowBandwidthTier;
   degradeStreak: number;
   recoverStreak: number;
+  /** Ticks of healthy samples needed before stepping up (grows after an upgrade that immediately failed). */
+  recoverNeeded?: number;
+  /** Ticks since the last upgrade (to detect a bounce back down). */
+  sinceUpgrade?: number;
 }
 
-export const INITIAL_TIER_STATE: TierState = { tier: 'optimal', degradeStreak: 0, recoverStreak: 0 };
+export const INITIAL_TIER_STATE: TierState = { tier: 'optimal', degradeStreak: 0, recoverStreak: 0, recoverNeeded: 4, sinceUpgrade: 1e9 };
 
 export const TIER_HISTORY_SIZE = 4;
 export const DEGRADE_TICKS = 3; // ~6 s at 2 s polling
 export const RECOVER_TICKS = 4; // ~8 s
+/** Back-off ceiling after repeated failed upgrades (~2 min at 2 s polling). */
+export const RECOVER_TICKS_MAX = 60;
+/** An upgrade followed by a downgrade within this many ticks counts as a bounce (~20 s). */
+const BOUNCE_WINDOW_TICKS = 10;
+/** After this many ticks at a stable tier the back-off is forgotten (~1 min). */
+const BACKOFF_RESET_TICKS = 30;
+
+/** Uplink (kbps) below which the encoders are starved, when they report being bandwidth-limited. */
+export const UPLINK_CRITICAL_KBPS = 500;
+export const UPLINK_MODERATE_KBPS = 1500;
 
 export interface AveragedMetrics {
   rttMs: number | null;
   lossPercent: number;
   uplinkKbps: number | null;
+  /** Share of the window in which an encoder was bandwidth-limited (0..1). Undefined = treat as limited (legacy). */
+  bandwidthLimitedShare?: number;
 }
 
 const RANK: Record<LowBandwidthTier, number> = { optimal: 0, moderate: 1, critical: 2 };
 
 export function classifyMetrics(m: AveragedMetrics): LowBandwidthTier {
-  const up = m.uplinkKbps;
   const rtt = m.rttMs;
-  if ((up !== null && up < 800) || m.lossPercent > 8 || (rtt !== null && rtt > 250)) return 'critical';
-  if ((up !== null && up < 1800) || m.lossPercent > 3 || (rtt !== null && rtt > 120)) return 'moderate';
+  // The estimate only counts while the encoders are actually being held back by it (see the note above).
+  const starved = m.bandwidthLimitedShare === undefined || m.bandwidthLimitedShare >= 0.5;
+  const up = starved ? m.uplinkKbps : null;
+  if ((up !== null && up < UPLINK_CRITICAL_KBPS) || m.lossPercent > 12 || (rtt !== null && rtt > 600)) return 'critical';
+  if ((up !== null && up < UPLINK_MODERATE_KBPS) || m.lossPercent > 5 || (rtt !== null && rtt > 300)) return 'moderate';
   return 'optimal';
 }
 
@@ -206,10 +244,13 @@ export function averageHistory(history: PeerStatsSample[]): AveragedMetrics | nu
   if (history.length === 0) return null;
   const rtt = averageOf(history.map((s) => s.rttMs));
   const up = averageOf(history.map((s) => s.availableUplinkKbps));
+  const loss = history.reduce((a, s) => a + (s.sendLossPercent ?? s.lossPercent), 0) / history.length;
+  const known = history.filter((s) => s.bandwidthLimited !== undefined);
   return {
     rttMs: rtt !== null ? Math.round(rtt) : null,
-    lossPercent: Math.round((history.reduce((a, s) => a + s.lossPercent, 0) / history.length) * 10) / 10,
+    lossPercent: Math.round(loss * 10) / 10,
     uplinkKbps: up !== null ? Math.round(up) : null,
+    ...(known.length ? { bandwidthLimitedShare: known.filter((s) => s.bandwidthLimited).length / known.length } : {}),
   };
 }
 
@@ -232,24 +273,31 @@ export function computeTier(
   const sampleTier = classifyMetrics(averaged);
 
   let { tier, degradeStreak, recoverStreak } = prev;
+  let recoverNeeded = prev.recoverNeeded ?? RECOVER_TICKS;
+  let sinceUpgrade = (prev.sinceUpgrade ?? 1e9) + 1;
+
   if (RANK[sampleTier] > RANK[tier]) {
     degradeStreak += 1;
     recoverStreak = 0;
     if (degradeStreak >= DEGRADE_TICKS) {
+      // Bounced straight back down after an upgrade: wait twice as long before trying again.
+      if (sinceUpgrade <= BOUNCE_WINDOW_TICKS) recoverNeeded = Math.min(RECOVER_TICKS_MAX, recoverNeeded * 2);
       tier = sampleTier;
       degradeStreak = 0;
     }
   } else if (RANK[sampleTier] < RANK[tier]) {
     recoverStreak += 1;
     degradeStreak = 0;
-    if (recoverStreak >= RECOVER_TICKS) {
-      // step down one level at a time is too slow for a recovered link; jump to the measured tier
+    if (recoverStreak >= recoverNeeded) {
+      // jump straight to the measured tier: a recovered link should not crawl back one level at a time
       tier = sampleTier;
       recoverStreak = 0;
+      sinceUpgrade = 0;
     }
   } else {
     degradeStreak = 0;
     recoverStreak = 0;
+    if (sinceUpgrade >= BACKOFF_RESET_TICKS) recoverNeeded = RECOVER_TICKS;
   }
-  return { state: { tier, degradeStreak, recoverStreak }, history: nextHistory, averaged, sampleTier };
+  return { state: { tier, degradeStreak, recoverStreak, recoverNeeded, sinceUpgrade }, history: nextHistory, averaged, sampleTier };
 }

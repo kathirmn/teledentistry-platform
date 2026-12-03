@@ -46,21 +46,32 @@ export function sortCodecsByPreference<T extends { mimeType: string }>(codecs: r
 
 export interface SdpMungeOptions {
   opusFec?: boolean;
+  /** DTX saves bandwidth in silence but can clip word onsets; off by default for crisp speech. */
   opusDtx?: boolean;
   opusMaxAverageBitrate?: number;
   reorderVideoCodecs?: boolean;
+  /**
+   * Initial video send rate (kbps) via Chrome's `x-google-start-bitrate` fmtp hint, so a call does not start at the
+   * ~300 kbps default and spend several seconds blurry while the congestion controller ramps up. 0 = leave as is.
+   * Other browsers ignore the parameter.
+   */
+  videoStartBitrateKbps?: number;
 }
 
 const DEFAULTS: Required<SdpMungeOptions> = {
   opusFec: true,
-  opusDtx: true,
-  opusMaxAverageBitrate: 40000,
+  opusDtx: false,
+  opusMaxAverageBitrate: 64000,
   reorderVideoCodecs: true,
+  videoStartBitrateKbps: 1500,
 };
 
+const MEDIA_VIDEO_CODECS = new Set(['h264', 'vp8', 'vp9', 'av1']);
+
 /**
- * - Forces Opus in-band FEC, DTX and a max average bitrate (adds an fmtp line if the SDP has none).
+ * - Forces Opus in-band FEC, DTX off (crisp speech) and a 64 kbps max average bitrate (adds an fmtp line if missing).
  * - Re-orders the m=video payload types so the preferred codecs (H.264 / VP9 / AV1 / VP8 by default) come first (stable; rtx etc. trail).
+ * - Hints a 1.5 Mbps initial video send rate (Chrome `x-google-start-bitrate`) so calls start sharp.
  * Idempotent. Returns the input untouched when it is empty.
  */
 export function mungeSdpForCodecsAndAudio(sdp: string, options: SdpMungeOptions = {}): string {
@@ -80,7 +91,7 @@ export function mungeSdpForCodecsAndAudio(sdp: string, options: SdpMungeOptions 
     if (!opusPt) return;
     const wanted: string[] = [];
     if (opts.opusFec) wanted.push('useinbandfec=1');
-    if (opts.opusDtx) wanted.push('usedtx=1');
+    wanted.push(opts.opusDtx ? 'usedtx=1' : 'usedtx=0');
     if (opts.opusMaxAverageBitrate > 0) wanted.push(`maxaveragebitrate=${opts.opusMaxAverageBitrate}`);
     if (opusFmtpIdx >= 0) {
       let fmtp = lines[opusFmtpIdx];
@@ -139,7 +150,52 @@ export function mungeSdpForCodecsAndAudio(sdp: string, options: SdpMungeOptions 
     if (idx >= 0) lines[idx] = reorderVideoMLine(lines[idx], videoPt);
   }
 
-  return lines.join(eol);
+  return (opts.videoStartBitrateKbps > 0 ? addVideoStartBitrate(lines, opts.videoStartBitrateKbps) : lines).join(eol);
+}
+
+/** Adds `x-google-start-bitrate` to every real video codec (H.264/VP8/VP9/AV1) in every m=video section. Idempotent. */
+function addVideoStartBitrate(lines: string[], kbps: number): string[] {
+  const param = `x-google-start-bitrate=${Math.round(kbps)}`;
+  const out: string[] = [];
+  let inVideo = false;
+  let section: { rtpmap: Map<string, number>; fmtp: Map<string, number> } | null = null;
+  const flush = () => {
+    if (!section) return;
+    // Walk payload types in reverse index order so insertions don't shift pending positions.
+    const edits: Array<{ at: number; insert?: string; replace?: string }> = [];
+    section.rtpmap.forEach((rtpIdx, pt) => {
+      const fIdx = section!.fmtp.get(pt);
+      if (fIdx !== undefined) {
+        if (!/x-google-start-bitrate=/.test(out[fIdx])) edits.push({ at: fIdx, replace: `${out[fIdx]};${param}` });
+      } else {
+        edits.push({ at: rtpIdx + 1, insert: `a=fmtp:${pt} ${param}` });
+      }
+    });
+    edits.sort((a, b) => b.at - a.at);
+    for (const e of edits) {
+      if (e.replace !== undefined) out[e.at] = e.replace;
+      else out.splice(e.at, 0, e.insert!);
+    }
+    section = null;
+  };
+  for (const line of lines) {
+    if (line.startsWith('m=')) {
+      flush();
+      inVideo = line.startsWith('m=video');
+      if (inVideo) section = { rtpmap: new Map(), fmtp: new Map() };
+      out.push(line);
+      continue;
+    }
+    if (inVideo && section) {
+      const r = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
+      if (r && MEDIA_VIDEO_CODECS.has(r[2].toLowerCase())) section.rtpmap.set(r[1], out.length);
+      const f = line.match(/^a=fmtp:(\d+)\s/);
+      if (f) section.fmtp.set(f[1], out.length);
+    }
+    out.push(line);
+  }
+  flush();
+  return out;
 }
 
 function reorderVideoMLine(mLine: string, ptNames: Map<string, string>): string {

@@ -1,8 +1,19 @@
 /**
- * RTCRtpSender tuning per bandwidth tier (report 5.1 #3). Uses sender.setParameters() instead of
- * track.applyConstraints()/track.enabled so USB UVC hardware is never reset.
+ * RTCRtpSender tuning per bandwidth tier. Uses sender.setParameters() instead of track.applyConstraints()/track.enabled
+ * so USB UVC hardware is never reset.
+ *
+ * Policy: CRISP IMAGES OVER SMOOTH MOTION, and NO FEED IS EVER SWITCHED OFF.
+ * - The browser's congestion controller (GCC) does the real-time rate adaptation *inside* these caps. The caps are
+ *   generous ceilings, not targets, so a fast link is actually used.
+ * - Encoder `priority` steers how Chrome splits the available bitrate across streams on one connection:
+ *   audio + intraoral get the largest share, the phone camera next, faces last.
+ * - Clinical feeds (intraoral, mobile) use degradationPreference 'maintain-resolution': under pressure the encoder
+ *   drops frame rate, never pixels. Faces use 'balanced'.
+ * - Weak tiers shrink face cameras to a small thumbnail instead of pausing them, so every participant stays visible.
  */
 import type { LowBandwidthTier, VideoFeedType } from '@/lib/webrtc-types';
+
+export type EncoderPriority = 'very-low' | 'low' | 'medium' | 'high';
 
 export interface EncodingProfile {
   active: boolean;
@@ -15,26 +26,39 @@ type FeedProfiles = Record<LowBandwidthTier, EncodingProfile>;
 
 export const ENCODING_PROFILES: Record<VideoFeedType, FeedProfiles> = {
   intraoral: {
-    optimal: { active: true, maxBitrate: 2_500_000, maxFramerate: 24, scaleResolutionDownBy: 1 },
-    moderate: { active: true, maxBitrate: 1_000_000, maxFramerate: 15, scaleResolutionDownBy: 1 },
-    critical: { active: true, maxBitrate: 450_000, maxFramerate: 8, scaleResolutionDownBy: 1 },
+    optimal: { active: true, maxBitrate: 8_000_000, maxFramerate: 30, scaleResolutionDownBy: 1 },
+    moderate: { active: true, maxBitrate: 3_500_000, maxFramerate: 15, scaleResolutionDownBy: 1 },
+    critical: { active: true, maxBitrate: 1_200_000, maxFramerate: 8, scaleResolutionDownBy: 1 },
   },
   webcam: {
-    optimal: { active: true, maxBitrate: 900_000, maxFramerate: 24, scaleResolutionDownBy: 1 },
-    moderate: { active: true, maxBitrate: 300_000, maxFramerate: 15, scaleResolutionDownBy: 2 },
-    critical: { active: false },
+    optimal: { active: true, maxBitrate: 1_500_000, maxFramerate: 30, scaleResolutionDownBy: 1 },
+    moderate: { active: true, maxBitrate: 450_000, maxFramerate: 15, scaleResolutionDownBy: 2 },
+    critical: { active: true, maxBitrate: 120_000, maxFramerate: 8, scaleResolutionDownBy: 4 },
   },
   'senior-cam': {
-    optimal: { active: true, maxBitrate: 900_000, maxFramerate: 24, scaleResolutionDownBy: 1 },
-    moderate: { active: true, maxBitrate: 300_000, maxFramerate: 15, scaleResolutionDownBy: 2 },
-    critical: { active: false },
+    optimal: { active: true, maxBitrate: 1_500_000, maxFramerate: 30, scaleResolutionDownBy: 1 },
+    moderate: { active: true, maxBitrate: 450_000, maxFramerate: 15, scaleResolutionDownBy: 2 },
+    critical: { active: true, maxBitrate: 120_000, maxFramerate: 8, scaleResolutionDownBy: 4 },
   },
   mobile: {
-    optimal: { active: true, maxBitrate: 1_500_000, maxFramerate: 24, scaleResolutionDownBy: 1 },
-    moderate: { active: true, maxBitrate: 600_000, maxFramerate: 15, scaleResolutionDownBy: 1.5 },
-    critical: { active: false },
+    optimal: { active: true, maxBitrate: 5_000_000, maxFramerate: 30, scaleResolutionDownBy: 1 },
+    moderate: { active: true, maxBitrate: 2_000_000, maxFramerate: 15, scaleResolutionDownBy: 1 },
+    critical: { active: true, maxBitrate: 700_000, maxFramerate: 10, scaleResolutionDownBy: 1.5 },
   },
 };
+
+/** Bitrate-allocation priority per feed (Chrome maps it to bitrate_priority and DSCP via networkPriority). */
+export const FEED_PRIORITY: Record<VideoFeedType, EncoderPriority> = {
+  intraoral: 'high',
+  mobile: 'medium',
+  webcam: 'low',
+  'senior-cam': 'low',
+};
+
+/** Clinical feeds keep every pixel and give up frame rate first; faces balance both. */
+export function degradationPreferenceFor(feed: VideoFeedType): 'maintain-resolution' | 'balanced' {
+  return feed === 'intraoral' || feed === 'mobile' ? 'maintain-resolution' : 'balanced';
+}
 
 export function getEncodingProfile(feed: VideoFeedType, tier: LowBandwidthTier): EncodingProfile {
   return ENCODING_PROFILES[feed][tier];
@@ -51,13 +75,16 @@ export const CPU_RECOVERY_MS = 10_000;
 const CPU_FRAMERATE = 15;
 const CPU_SCALE_DOWN = 2;
 
-/** Bandwidth-tier profile further reduced by the CPU step. Intraoral resolution is never reduced by the CPU step. */
+/** Bandwidth-tier profile further reduced by the CPU step. Intraoral/mobile resolution is never reduced by the CPU step. */
 export function composeProfile(feed: VideoFeedType, tier: LowBandwidthTier, cpuStep: CpuStep = 0): EncodingProfile {
   const base = getEncodingProfile(feed, tier);
   if (!base.active || cpuStep === 0) return base;
   const out: EncodingProfile = { ...base };
   if (feed === 'intraoral') {
     if (cpuStep >= 2) out.maxFramerate = Math.min(base.maxFramerate ?? CPU_FRAMERATE, CPU_FRAMERATE);
+  } else if (feed === 'mobile') {
+    // the phone is a clinical camera too: CPU pressure costs frame rate, not resolution
+    out.maxFramerate = Math.min(base.maxFramerate ?? CPU_FRAMERATE, CPU_FRAMERATE);
   } else {
     out.maxFramerate = Math.min(base.maxFramerate ?? CPU_FRAMERATE, CPU_FRAMERATE);
     out.scaleResolutionDownBy = Math.max(base.scaleResolutionDownBy ?? 1, CPU_SCALE_DOWN);
@@ -120,9 +147,9 @@ export function negotiatedVideoMime(codecs: ReadonlyArray<{ mimeType: string }> 
   return codecs?.find((c) => !NON_MEDIA_CODECS.test(c.mimeType))?.mimeType;
 }
 
-/** Opus target bitrate per tier: voice clarity when healthy, leaner when the link is critical (FEC+DTX stay on). */
+/** Opus target bitrate per tier: full-band speech (64 kbps) unless the link is critical (32 kbps, FEC stays on). */
 export function audioMaxBitrateForTier(tier: LowBandwidthTier): number {
-  return tier === 'critical' ? 24_000 : 40_000;
+  return tier === 'critical' ? 32_000 : 64_000;
 }
 
 /** Feeds whose RTP emission is halted (encodings[].active=false) at a tier. */
@@ -159,7 +186,19 @@ export function setContentHintForFeed(track: MediaStreamTrack | null | undefined
 }
 
 type SenderWithDegradation = RTCRtpSendParameters & { degradationPreference?: string };
-type EncodingWithScalability = RTCRtpEncodingParameters & { scalabilityMode?: string };
+type EncodingWithScalability = RTCRtpEncodingParameters & { scalabilityMode?: string; priority?: string; networkPriority?: string };
+
+/** Writes the profile + priority onto one encoding (scalabilityMode handled by the caller). */
+function writeEncoding(enc: RTCRtpEncodingParameters, profile: EncodingProfile, priority: EncoderPriority): void {
+  const e = enc as EncodingWithScalability;
+  e.active = profile.active;
+  e.priority = priority;
+  e.networkPriority = priority;
+  if (!profile.active) return;
+  if (profile.maxBitrate !== undefined) e.maxBitrate = profile.maxBitrate;
+  if (profile.maxFramerate !== undefined) e.maxFramerate = profile.maxFramerate;
+  if (profile.scaleResolutionDownBy !== undefined) e.scaleResolutionDownBy = profile.scaleResolutionDownBy;
+}
 
 const lastApplied = new WeakMap<RTCRtpSender, string>();
 const scalabilityRejected = new WeakSet<RTCRtpSender>();
@@ -195,16 +234,14 @@ export async function applyTierToSender(
       return false;
     }
     const profile = composeProfile(feed, tier, cpuStep);
+    const priority = FEED_PRIORITY[feed];
+    const degradation = degradationPreferenceFor(feed);
     const tryScalability = profile.active && wantsTemporalLayers(sender, params);
     params.encodings.forEach((enc) => {
-      enc.active = profile.active;
-      if (!profile.active) return;
-      if (profile.maxBitrate !== undefined) enc.maxBitrate = profile.maxBitrate;
-      if (profile.maxFramerate !== undefined) enc.maxFramerate = profile.maxFramerate;
-      if (profile.scaleResolutionDownBy !== undefined) enc.scaleResolutionDownBy = profile.scaleResolutionDownBy;
+      writeEncoding(enc, profile, priority);
       if (tryScalability && !(enc as EncodingWithScalability).scalabilityMode) (enc as EncodingWithScalability).scalabilityMode = TEMPORAL_SCALABILITY_MODE;
     });
-    if (feed === 'intraoral') params.degradationPreference = 'maintain-resolution';
+    params.degradationPreference = degradation;
     try {
       await sender.setParameters(params);
     } catch (err) {
@@ -212,13 +249,8 @@ export async function applyTierToSender(
       // scalabilityMode may not be changeable after negotiation in this browser: retry without it
       scalabilityRejected.add(sender);
       const fresh = sender.getParameters() as SenderWithDegradation;
-      fresh.encodings?.forEach((enc) => {
-        enc.active = profile.active;
-        if (profile.maxBitrate !== undefined) enc.maxBitrate = profile.maxBitrate;
-        if (profile.maxFramerate !== undefined) enc.maxFramerate = profile.maxFramerate;
-        if (profile.scaleResolutionDownBy !== undefined) enc.scaleResolutionDownBy = profile.scaleResolutionDownBy;
-      });
-      if (feed === 'intraoral') fresh.degradationPreference = 'maintain-resolution';
+      fresh.encodings?.forEach((enc) => writeEncoding(enc, profile, priority));
+      fresh.degradationPreference = degradation;
       await sender.setParameters(fresh);
     }
     lastApplied.set(sender, key);
@@ -233,7 +265,7 @@ export async function applyTierToSender(
 
 const lastAudioApplied = new WeakMap<RTCRtpSender, number>();
 
-/** Caps the Opus encoder bitrate for the tier (24 kbps critical, 40 kbps otherwise). */
+/** Caps the Opus encoder bitrate for the tier (32 kbps critical, 64 kbps otherwise) and gives audio top priority. */
 export async function applyAudioTierToSender(sender: RTCRtpSender | null | undefined, tier: LowBandwidthTier, force = false): Promise<boolean> {
   if (!sender || sender.track?.kind === 'video') return false;
   const target = audioMaxBitrateForTier(tier);
@@ -243,6 +275,9 @@ export async function applyAudioTierToSender(sender: RTCRtpSender | null | undef
     if (!params.encodings || params.encodings.length === 0) return false;
     params.encodings.forEach((enc) => {
       enc.maxBitrate = target;
+      // Voice is the most important stream in the call: first claim on bitrate and highest DSCP class.
+      (enc as EncodingWithScalability).priority = 'high';
+      (enc as EncodingWithScalability).networkPriority = 'high';
     });
     await sender.setParameters(params);
     lastAudioApplied.set(sender, target);
