@@ -13,7 +13,7 @@ import {
   type StatsSnapshot,
   type TierState,
 } from '@/lib/webrtc/stats';
-import { INITIAL_CPU_STATE, nextCpuState, pausedFeedsForTier, worseTier, type CpuState, type CpuStep } from '@/lib/webrtc/sender-params';
+import { INITIAL_CPU_STATE, nextCpuState, pausedFeedsForTier, type CpuState, type CpuStep } from '@/lib/webrtc/sender-params';
 
 // Pure helpers re-exported for unit tests / other modules
 export { computeTier, parseStatsReport, mergeSamples } from '@/lib/webrtc/stats';
@@ -37,7 +37,11 @@ export interface UseBandwidthMonitorProps {
   getPeerConnections: () => MonitorPeerSource[];
   /** From useWebRTC().applySenderTier: called whenever the effective tier changes. */
   applySenderTier?: (tier: LowBandwidthTier, cpuStep?: CpuStep) => void;
-  /** Tier reported by the remote side (useWebRTC().remoteTier); the sender follows the worse of both. */
+  /**
+   * Tier reported by the remote side (useWebRTC().remoteTier). Informational only: a peer's tier describes ITS uplink.
+   * Our encoders follow our own uplink; a slow receiver is already handled by our congestion controller (transport-cc
+   * feedback covers the whole path), so mirroring the remote tier would only drag a healthy side down with it.
+   */
   remoteTier?: LowBandwidthTier;
   /** Called with the LOCAL measured/forced tier only (wire to broadcastTier). */
   onTierChange?: (tier: LowBandwidthTier) => void;
@@ -99,7 +103,9 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
   const lastTelemetryRef = useRef(0);
   const polling = useRef(false);
 
-  const effectiveTier = useMemo(() => worseTier(forcedTier ?? localTier, remoteTier), [forcedTier, localTier, remoteTier]);
+  // What our encoders run at: the manual override, else our own measured uplink tier.
+  const effectiveTier: LowBandwidthTier = forcedTier ?? localTier;
+  void remoteTier;
 
   // Apply encoder parameters whenever the effective tier changes (also covers remote + manual overrides)
   useEffect(() => {
@@ -239,7 +245,7 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
     [metrics, forcedTier, localTier]
   );
 
-  /** Per-feed "Paused for bandwidth" flags (webcam, senior-cam and mobile are halted in the critical tier). */
+  /** Per-feed "Paused for bandwidth" flags. No profile pauses a feed any more (weak tiers shrink faces instead). */
   const pausedFeeds: Record<VideoFeedType, boolean> = useMemo(() => pausedFeedsForTier(effectiveTier), [effectiveTier]);
 
   return {
@@ -249,7 +255,7 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
     metrics,
     /** Tier measured/forced on this side */
     activeTier: forcedTier ?? localTier,
-    /** Worse of local and remote tier: what the encoders actually run at */
+    /** What the encoders actually run at (forced override, else the locally measured tier) */
     effectiveTier,
     /** CPU-adaptive step currently applied on top of the tier (0 = none) */
     cpuStep,

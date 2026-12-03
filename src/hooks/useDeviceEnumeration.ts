@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { upgradeToMaxResolution } from '@/lib/webrtc/capture';
 import { getPref, setPref } from '@/lib/persistence/prefs';
 
 export interface MediaDeviceInfoSummary {
@@ -282,12 +283,20 @@ export function useDeviceEnumeration() {
             );
           }
 
-          console.log(`[Hardware] Successfully acquired ${isIntraoral ? 'intraoral' : 'webcam'} camera on step ${i + 1} (${settings.width}x${settings.height})`);
+          // Intraoral: run the sensor at its largest supported resolution (crisp detail beats frame rate). Only from
+          // the first ladder step: if the USB bus already forced a step-down, pushing more pixels would just fail.
+          let finalSettings: MediaTrackSettings = settings;
+          if (isIntraoral && !fallbackUsed) {
+            const up = await upgradeToMaxResolution(track);
+            finalSettings = { ...settings, ...up };
+          }
+
+          console.log(`[Hardware] Successfully acquired ${isIntraoral ? 'intraoral' : 'webcam'} camera on step ${i + 1} (${finalSettings.width}x${finalSettings.height})`);
 
           return {
             stream,
-            actualWidth: settings.width || (isIntraoral ? 1280 : 640),
-            actualHeight: settings.height || (isIntraoral ? 720 : 480),
+            actualWidth: finalSettings.width || (isIntraoral ? 1280 : 640),
+            actualHeight: finalSettings.height || (isIntraoral ? 720 : 480),
             fallbackUsed,
           };
         } catch (err: unknown) {
