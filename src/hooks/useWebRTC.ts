@@ -715,7 +715,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
       // Senders added by a later renegotiation (camera switched on mid-call) get their profile + priority as soon as
       // the offer/answer settles; senders that already carry the current profile are skipped (no setParameters churn).
       pc.addEventListener('signalingstatechange', () => {
-        if (!ctx.closed && pc.signalingState === 'stable') applyTierToCtx(ctx, currentTierRef.current);
+        if (!ctx.closed && pc.signalingState === 'stable') applyTierToCtx(ctx, currentStageRef.current);
       });
 
       const onStateChange = () => {

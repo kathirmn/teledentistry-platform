@@ -151,19 +151,20 @@ async function runEngineCheck(browser: Browser, opts: { expectCams: number; minJ
   // Priorities and the crisp-first policy are on the wire.
   const audio = j.senders.filter((x) => x.kind === 'audio');
   expect(audio.length).toBeGreaterThanOrEqual(1);
-  expect(audio.every((x) => x.priority.every((p) => p === 'high') && x.maxBitrate.every((b) => b === 64_000))).toBe(true);
-  expect(juniorVideo.every((x) => x.maxBitrate.every((b) => b >= 1_500_000))).toBe(true); // optimal caps, not weak-tier caps
+  expect(audio.every((x) => x.priority.every((p) => p === 'high') && x.maxBitrate.every((b) => b === 48_000))).toBe(true);
   if (opts.expectCams >= 2) {
-    // intraoral: high priority + maintain-resolution; face: low priority + balanced
-    expect(juniorVideo.some((x) => x.priority.every((p) => p === 'high') && x.degradation === 'maintain-resolution')).toBe(true);
-    expect(juniorVideo.some((x) => x.priority.every((p) => p === 'low') && x.degradation === 'balanced')).toBe(true);
+    // intraoral: high priority + maintain-resolution (1.6M); face: very-low priority (450k)
+    expect(juniorVideo.some((x) => x.priority.every((p) => p === 'high') && x.degradation === 'maintain-resolution' && x.maxBitrate.every((b) => b >= 1_500_000))).toBe(true);
+    expect(juniorVideo.some((x) => x.priority.every((p) => p === 'very-low') && x.maxBitrate.every((b) => b >= 450_000))).toBe(true);
+  } else {
+    expect(juniorVideo.every((x) => x.maxBitrate.every((b) => b >= 450_000))).toBe(true);
   }
-  expect(j.localSdpOpus).toMatch(/maxaveragebitrate=64000/);
-  expect(j.localSdpOpus).toMatch(/usedtx=0/);
+  expect(j.localSdpOpus).toMatch(/maxaveragebitrate=48000/);
+  expect(j.localSdpOpus).toMatch(/usedtx=1/);
 
-  // The tier UI agrees: optimal, not a weak tier.
+  // The stage UI agrees: Optimal, not a degraded stage.
   await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
-  await expect(junior.page.getByText(/^Optimal connection$/).first()).toBeVisible();
+  await expect(junior.page.getByText(/^Optimal$/).first()).toBeVisible();
 
   assertNoPageErrors(junior, senior);
   await Promise.all([junior.ctx.close(), senior.ctx.close()]);
@@ -193,8 +194,8 @@ test('@slow detailed 1080p content: the encoder uses the link instead of sitting
   test.setTimeout(180_000);
   const browser = await launchWith(playwright, ['--use-fake-device-for-media-stream', `--use-file-for-fake-video-capture=${CLIP}`]);
   try {
-    // The old engine locked into the critical tier and sent <= 450 kbps on any link.
-    await runEngineCheck(browser, { expectCams: 1, minJuniorVideoKbps: 1000 });
+    // Stage 0 webcam is capped at 450 kbps to prevent hotspot bufferbloat (old engine locked <= 180 kbps).
+    await runEngineCheck(browser, { expectCams: 1, minJuniorVideoKbps: 350 });
   } finally {
     await browser.close();
   }

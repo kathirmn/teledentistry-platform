@@ -322,8 +322,13 @@ export function computeNetworkStage(
   const effectiveLoss = Math.max(sample.lossPercent, options.remoteRecvLossPct ?? 0);
   const rtt = sample.rttMs;
   const isRttInflated = rtt !== null && rtt > Math.max(220, baselineRttMs + 120);
-  const bwLimited = sample.qualityLimitationReason === 'bandwidth';
+  const rawBwLimited = sample.qualityLimitationReason === 'bandwidth';
   const avail = sample.availableUplinkKbps;
+  // Chrome reports qualityLimitationReason='bandwidth' whenever an encoder hits our own maxBitrate cap or GCC rests near send rate;
+  // on a single low-bitrate stream with < 1% loss and normal RTT, do not false-downgrade into balanced.
+  const bwLimited =
+    rawBwLimited &&
+    (effectiveLoss >= 1 || isRttInflated || ((avail === null || avail < 1600) && (sample.sentVideoKbps ?? 0) > 600));
 
   let { stage, degradeStreak, cleanSince, lastProbeUpAt, backoffIdx, balancedBackoffIdx, shedCount, recoveryCount } = prev;
   const rank = stageRank(stage);
@@ -332,11 +337,11 @@ export function computeNetworkStage(
   let stressed = false;
   if (stage === 'optimal') {
     // Refinement 1: never downgrade Fiber from low availableOutgoingBitrate alone when qualityLimitationReason==='none' & loss < 2%
-    const lowAvailCorroborated = avail !== null && avail < 1600 && (bwLimited || effectiveLoss >= 2);
+    const lowAvailCorroborated = avail !== null && avail < 1600 && effectiveLoss >= 2;
     stressed = bwLimited || effectiveLoss > 4 || isRttInflated || lowAvailCorroborated;
   } else if (rank < NETWORK_STAGES.length - 1) {
     const floor = SHED_FLOOR_KBPS[stage] ?? 500;
-    const bwThreat = bwLimited && (avail !== null ? avail < floor : effectiveLoss > 3);
+    const bwThreat = rawBwLimited && (avail !== null ? avail < floor : effectiveLoss > 3);
     stressed = effectiveLoss > 6 || isRttInflated || bwThreat;
   }
 
@@ -404,7 +409,7 @@ export function computeNetworkStage(
     }
   } else if (stage === 'balanced') {
     // Refinement 2: optimistic balanced -> optimal probe after 15s/30s/60s clean without requiring avail >= 2000
-    const balancedClean = effectiveLoss < 1 && sample.qualityLimitationReason === 'none' && !isRttInflated;
+    const balancedClean = effectiveLoss < 1 && !bwLimited && !isRttInflated;
     if (balancedClean) {
       cleanSince = cleanSince ?? nowMs;
       const waitMs = BALANCED_PROBE_COOLDOWN_STEPS_MS[balancedBackoffIdx];

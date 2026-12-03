@@ -37,7 +37,7 @@ test('@slow bandwidth monitor shows real metrics under throttling and the forced
   await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
   await junior.page.getByRole('button', { name: /low-bw mode/i }).click();
   await expect(junior.page.getByText(/^(Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first()).toBeVisible({ timeout: 20_000 });
-  await expect(junior.page.getByText('Audio + Intraoral Protected')).toBeVisible();
+  await expect(junior.page.getByText('Audio + Intraoral Protected').first()).toBeVisible();
   await expect(junior.page.getByRole('button', { name: /FORCED ON/ })).toBeVisible();
 
   await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
