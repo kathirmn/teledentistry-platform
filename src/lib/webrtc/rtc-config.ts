@@ -27,3 +27,22 @@ export function tuneVideoReceiver(receiver: RTCRtpReceiver | null | undefined, t
   }
   return false;
 }
+
+/** Tunes audio receiver jitter buffer under wireless burst loss (60 ms when stressed, null/default when optimal). */
+export function tuneAudioReceiver(receiver: RTCRtpReceiver | null | undefined, stressed: boolean): boolean {
+  if (!receiver || receiver.track?.kind !== 'audio') return false;
+  const r = receiver as unknown as Record<string, unknown>;
+  try {
+    if ('jitterBufferTarget' in r) {
+      r.jitterBufferTarget = stressed ? 60 : null;
+      return true;
+    }
+    if ('playoutDelayHint' in r) {
+      r.playoutDelayHint = stressed ? 0.06 : null;
+      return true;
+    }
+  } catch {
+    /* unsupported value / browser */
+  }
+  return false;
+}

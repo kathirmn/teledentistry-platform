@@ -7,6 +7,33 @@ const GOOGLE_STUN = [
   { urls: 'stun:stun2.l.google.com:19302' },
 ];
 
+function urlPriority(u) {
+  const s = String(u || '').toLowerCase();
+  if (s.startsWith('stun:')) return 0;
+  if (s.startsWith('turn:') && !s.includes('transport=tcp')) return s.includes(':3478') ? 1 : 2;
+  if (s.startsWith('turn:') && s.includes('transport=tcp')) return 3;
+  if (s.startsWith('turns:')) return 4;
+  return 5;
+}
+
+/**
+ * Orders ICE URLs so low-latency STUN and UDP:3478 TURN precede TCP/TLS:443 TURN,
+ * while preserving turns:...:443?transport=tcp for strict firewalls and ensuring STUN is present.
+ */
+function prioritizeIceServers(servers) {
+  if (!Array.isArray(servers) || servers.length === 0) return GOOGLE_STUN;
+  let hasStun = false;
+  const mapped = servers.map((entry) => {
+    const raw = entry.urls ?? entry.url;
+    const list = Array.isArray(raw) ? [...raw] : raw ? [raw] : [];
+    list.sort((a, b) => urlPriority(a) - urlPriority(b));
+    if (list.some((u) => String(u).toLowerCase().startsWith('stun:'))) hasStun = true;
+    const { url: _drop, ...rest } = entry;
+    return { ...rest, urls: Array.isArray(raw) ? list : list[0] ?? raw };
+  });
+  return hasStun ? mapped : [...mapped, GOOGLE_STUN[0]];
+}
+
 /**
  * ICE server provider. Order: Xirsys (TLS verified) -> coturn REST shared secret -> static TURN -> Google STUN.
  * Xirsys: single-flight fetch (concurrent callers share one promise), stale-while-revalidate cache
@@ -68,13 +95,18 @@ function createIceService({ config, logger, fetchImpl = globalThis.fetch, metric
 
   async function getXirsys() {
     const t = now();
-    if (cache && t - cache.fetchedAt < cacheMs) return cache;
-    if (cache) {
+    const credTtlSec = (config.xirsys && config.xirsys.credentialTtlSeconds) || 3600;
+    const freshMs = Math.min(cacheMs, Math.max(30_000, Math.floor(credTtlSec * 0.5) * 1000));
+    const minRemainingSec = Math.min(120, Math.floor(credTtlSec * 0.25));
+    const remainingSec = cache ? credTtlSec - Math.floor((t - cache.fetchedAt) / 1000) : 0;
+
+    if (cache && t - cache.fetchedAt < freshMs) return cache;
+    if (cache && remainingSec >= minRemainingSec) {
       // stale-while-revalidate: answer immediately, refresh in the background (single flight)
       if (!inflight && t - lastFailAt >= failBackoffMs) refresh();
       return cache;
     }
-    if (!inflight && lastXirsysOk === false && t - lastFailAt < failBackoffMs) return null; // recently failed, no cache: use fallback
+    if (!inflight && lastXirsysOk === false && t - lastFailAt < failBackoffMs) return cache; // recently failed: use stale if any, else fallback
     return refresh();
   }
 
@@ -99,11 +131,11 @@ function createIceService({ config, logger, fetchImpl = globalThis.fetch, metric
       const c = await getXirsys();
       if (c) {
         const age = Math.floor((now() - c.fetchedAt) / 1000);
-        return { iceServers: c.servers, ttlSeconds: Math.max(60, config.xirsys.credentialTtlSeconds - age) };
+        return { iceServers: prioritizeIceServers(c.servers), ttlSeconds: Math.max(60, config.xirsys.credentialTtlSeconds - age) };
       }
     }
     const t = coturn(label);
-    if (t) return { iceServers: [...t.servers, GOOGLE_STUN[0]], ttlSeconds: t.ttlSeconds };
+    if (t) return { iceServers: prioritizeIceServers([...t.servers, GOOGLE_STUN[0]]), ttlSeconds: t.ttlSeconds };
     return { iceServers: GOOGLE_STUN, ttlSeconds: 3600 };
   }
 
@@ -114,4 +146,4 @@ function createIceService({ config, logger, fetchImpl = globalThis.fetch, metric
   };
 }
 
-module.exports = { createIceService, GOOGLE_STUN };
+module.exports = { createIceService, GOOGLE_STUN, prioritizeIceServers };

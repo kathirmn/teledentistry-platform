@@ -10,12 +10,14 @@ import type {
   ChatMessage,
   TelestrationStroke,
   LowBandwidthTier,
+  NetworkStage,
   RemoteFeed,
   PeerConnectionInfo,
   LinkState,
 } from '@/lib/webrtc-types';
 import type {
   JoinErrorPayload,
+  LowBandwidthStatePayload,
   RoomStatePayload,
   RecordingStatePayload,
   ParticipantMediaStatePayload,
@@ -24,9 +26,20 @@ import type {
 } from '@/lib/protocol';
 import { SNAPSHOT_SOCKET_MAX_BYTES } from '@/lib/protocol';
 import { getIceServers } from '@/lib/api-client';
-import { PEER_CONNECTION_DEFAULTS, tuneVideoReceiver } from '@/lib/webrtc/rtc-config';
-import { mungeSdpForCodecsAndAudio, sortCodecsByPreference, extractDtlsFingerprint } from '@/lib/webrtc/sdp';
-import { applyAudioTierToSender, applyTierToSender, setContentHintForFeed, worseTier, type CpuStep } from '@/lib/webrtc/sender-params';
+import { PEER_CONNECTION_DEFAULTS, tuneAudioReceiver, tuneVideoReceiver } from '@/lib/webrtc/rtc-config';
+import { mungeSdpForCodecsAndAudio, sortAudioCodecsByPreference, sortCodecsByPreference, extractDtlsFingerprint } from '@/lib/webrtc/sdp';
+import {
+  applyAudioTierToSender,
+  applyScreenSenderParams,
+  applyTierToSender,
+  legacyTierToStage,
+  normalizeStage,
+  setContentHintForFeed,
+  stageToLegacyTier,
+  worseTier,
+  type CpuStep,
+} from '@/lib/webrtc/sender-params';
+import type { SenderApplyOptions } from '@/hooks/useBandwidthMonitor';
 import {
   SnapshotAckTracker,
   SnapshotReceiver,
@@ -54,6 +67,8 @@ export interface UseWebRTCOptions {
   onChatMessageReceived?: (msg: ChatMessage) => void;
   /** Tier broadcast by the remote side (low-bandwidth-state). */
   onTierChanged?: (tier: LowBandwidthTier) => void;
+  onRemoteResumeFeed?: (feed: VideoFeedType) => void;
+  onNetworkHandover?: () => void;
   onRecordingStateChanged?: (state: RecordingStatePayload | null) => void;
   onPairingRevoked?: () => void;
   /**
@@ -106,7 +121,7 @@ interface PeerCtx {
   closed: boolean;
 }
 
-const DISCONNECT_RESTART_MS = 5000;
+const DISCONNECT_RESTART_MS = 2500;
 const MAX_ICE_RESTARTS_BEFORE_REBUILD = 3;
 const SPEAKING_RMS_THRESHOLD = 0.015;
 const SPEAKING_HOLD_MS = 600;
@@ -163,6 +178,9 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const [speakingPeers, setSpeakingPeers] = useState<Set<string>>(new Set());
   const [peerConnectionStates, setPeerConnectionStates] = useState<Record<string, PeerConnectionInfo>>({});
   const [remoteTier, setRemoteTier] = useState<LowBandwidthTier>('optimal');
+  const [remotePausedFeeds, setRemotePausedFeeds] = useState<Partial<Record<VideoFeedType, boolean>>>({});
+  const [remoteRequestedPauses, setRemoteRequestedPauses] = useState<VideoFeedType[]>([]);
+  const [remoteRecvLossPct, setRemoteRecvLossPct] = useState<number>(0);
 
   // Local media
   const [webcamStream, setWebcamStream] = useState<MediaStream | null>(null);
@@ -192,8 +210,17 @@ export function useWebRTC(options: UseWebRTCOptions) {
   });
   const iceRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const iceTtlRef = useRef(3600);
-  const currentTierRef = useRef<LowBandwidthTier>('optimal');
+  const currentStageRef = useRef<NetworkStage>('optimal');
   const currentCpuStepRef = useRef<CpuStep>(0);
+  const senderOptsRef = useRef<SenderApplyOptions>({
+    coreFeed: 'intraoral',
+    hasDedicatedExamCam: true,
+    resumedFeeds: new Set(),
+    requestedPauses: [],
+  });
+  const remotePausedMapRef = useRef<Map<string, Partial<Record<VideoFeedType, boolean>>>>(new Map());
+  const remoteReqPausesMapRef = useRef<Map<string, VideoFeedType[]>>(new Map());
+  const remoteRecvLossMapRef = useRef<Map<string, number>>(new Map());
   const needsResetRef = useRef(false);
   const seenSnapshotsRef = useRef<string[]>([]);
   const ackTrackerRef = useRef(new SnapshotAckTracker());
@@ -254,20 +281,41 @@ export function useWebRTC(options: UseWebRTCOptions) {
   }, []);
 
   // ---- sender tier ---------------------------------------------------------
-  const applyTierToCtx = useCallback((ctx: PeerCtx, tier: LowBandwidthTier, force = false) => {
+  const applyTierToCtx = useCallback((ctx: PeerCtx, stageOrTier: NetworkStage | LowBandwidthTier, force = false) => {
+    const stage = normalizeStage(stageOrTier);
     const webFeed: VideoFeedType = selfRef.current?.role === 'senior-doctor' ? 'senior-cam' : 'webcam';
     const cpuStep = currentCpuStepRef.current;
-    void applyTierToSender(ctx.senders.intraoral, 'intraoral', tier, { force, cpuStep });
-    void applyTierToSender(ctx.senders.webcam, webFeed, tier, { force, cpuStep });
-    void applyAudioTierToSender(ctx.senders.audio, tier, force);
+    const opts = senderOptsRef.current;
+    if (ctx.senders.intraoral?.track) setContentHintForFeed(ctx.senders.intraoral.track, 'intraoral', opts.coreFeed);
+    if (ctx.senders.webcam?.track) setContentHintForFeed(ctx.senders.webcam.track, webFeed, opts.coreFeed);
+    void applyTierToSender(ctx.senders.intraoral, 'intraoral', stage, {
+      force,
+      cpuStep,
+      coreFeed: opts.coreFeed,
+      hasDedicatedExamCam: opts.hasDedicatedExamCam,
+      manuallyResumed: opts.resumedFeeds.has('intraoral'),
+      forcePaused: opts.requestedPauses.includes('intraoral'),
+    });
+    void applyTierToSender(ctx.senders.webcam, webFeed, stage, {
+      force,
+      cpuStep,
+      coreFeed: opts.coreFeed,
+      hasDedicatedExamCam: opts.hasDedicatedExamCam,
+      manuallyResumed: opts.resumedFeeds.has(webFeed),
+      forcePaused: opts.requestedPauses.includes(webFeed),
+    });
+    void applyAudioTierToSender(ctx.senders.audio, stage, force);
+    void applyScreenSenderParams(ctx.senders.screen);
   }, []);
 
-  /** Applies encoder parameters (maxBitrate/maxFramerate/scaleResolutionDownBy/active) for a tier to every outgoing video sender. */
+  /** Applies encoder parameters (maxBitrate/maxFramerate/scaleResolutionDownBy/priority/active) for a stage to every outgoing sender. */
   const applySenderTier = useCallback(
-    (tier: LowBandwidthTier, cpuStep: CpuStep = 0) => {
-      currentTierRef.current = tier;
+    (stageOrTier: NetworkStage | LowBandwidthTier, cpuStep: CpuStep = 0, options?: SenderApplyOptions) => {
+      const stage = normalizeStage(stageOrTier);
+      currentStageRef.current = stage;
       currentCpuStepRef.current = cpuStep;
-      peersRef.current.forEach((ctx) => applyTierToCtx(ctx, tier));
+      if (options) senderOptsRef.current = options;
+      peersRef.current.forEach((ctx) => applyTierToCtx(ctx, stage));
     },
     [applyTierToCtx]
   );
@@ -276,16 +324,18 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const applyCodecPreferences = useCallback((pc: RTCPeerConnection) => {
     if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') return;
     try {
-      const caps = RTCRtpSender.getCapabilities('video');
-      if (!caps?.codecs) return;
-      const sorted = sortCodecsByPreference(caps.codecs);
+      const videoCaps = RTCRtpSender.getCapabilities('video')?.codecs;
+      const audioCaps = RTCRtpSender.getCapabilities('audio')?.codecs;
+      const sortedVideo = videoCaps ? sortCodecsByPreference(videoCaps) : null;
+      const sortedAudio = audioCaps ? sortAudioCodecsByPreference(audioCaps) : null;
       pc.getTransceivers().forEach((tc) => {
-        if (tc.receiver.track?.kind === 'video' && typeof tc.setCodecPreferences === 'function') {
-          try {
-            tc.setCodecPreferences(sorted);
-          } catch {
-            /* transceiver does not support it */
-          }
+        if (typeof tc.setCodecPreferences !== 'function') return;
+        const kind = tc.receiver.track?.kind ?? tc.sender.track?.kind;
+        try {
+          if (kind === 'video' && sortedVideo) tc.setCodecPreferences(sortedVideo);
+          else if (kind === 'audio' && sortedAudio) tc.setCodecPreferences(sortedAudio);
+        } catch {
+          /* transceiver does not support it */
         }
       });
     } catch (e) {
@@ -327,7 +377,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
         attach('audio', audio, 'audio');
         if (selfRole === 'junior-dentist') attach('intraoral', intraoral, 'video', 'intraoral');
         attach('webcam', webcam, 'video', selfRole === 'senior-doctor' ? 'senior-cam' : 'webcam');
-        applyTierToCtx(ctx, currentTierRef.current);
+        applyTierToCtx(ctx, currentStageRef.current);
       } else {
         // SFU took over media: silence anything the P2P connection was already sending
         (['audio', 'intraoral', 'webcam'] as const).forEach((k) => {
@@ -468,6 +518,23 @@ export function useWebRTC(options: UseWebRTCOptions) {
         let worst: LowBandwidthTier = 'optimal';
         remoteTiersRef.current.forEach((t) => (worst = worseTier(worst, t)));
         setRemoteTier(worst);
+      }
+      if (remotePausedMapRef.current.delete(socketId)) {
+        const merged: Partial<Record<VideoFeedType, boolean>> = {};
+        remotePausedMapRef.current.forEach((pf) => {
+          (['intraoral', 'webcam', 'senior-cam', 'mobile'] as const).forEach((f) => {
+            if (pf[f]) merged[f] = true;
+          });
+        });
+        setRemotePausedFeeds(merged);
+      }
+      if (remoteReqPausesMapRef.current.delete(socketId)) {
+        const all = new Set<VideoFeedType>();
+        remoteReqPausesMapRef.current.forEach((arr) => arr.forEach((f) => all.add(f)));
+        setRemoteRequestedPauses(Array.from(all));
+      }
+      if (remoteRecvLossMapRef.current.delete(socketId)) {
+        setRemoteRecvLossPct(Math.max(0, ...Array.from(remoteRecvLossMapRef.current.values())));
       }
       publishPeerStates();
     },
@@ -659,7 +726,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
           if (ctx.disconnectTimer) clearTimeout(ctx.disconnectTimer);
           ctx.disconnectTimer = null;
           ctx.restartAttempts = 0;
-          applyTierToCtx(ctx, currentTierRef.current, true);
+          applyTierToCtx(ctx, currentStageRef.current, true);
         } else if (ice === 'disconnected') {
           if (!ctx.disconnectTimer) {
             ctx.disconnectTimer = setTimeout(() => {
@@ -690,6 +757,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
         const incoming = e.streams[0];
 
         if (track.kind === 'audio') {
+          tuneAudioReceiver(e.receiver, currentStageRef.current !== 'optimal');
           const stream = incoming || new MediaStream([track]);
           if (typeof document !== 'undefined') {
             let el = document.getElementById(`audio-peer-${ctx.socketId}`) as HTMLAudioElement | null;
@@ -912,7 +980,25 @@ export function useWebRTC(options: UseWebRTCOptions) {
     peersRef.current.forEach((ctx) => {
       try {
         ctx.pc.setConfiguration({ ...ctx.pc.getConfiguration(), iceServers: servers });
-        ctx.pc.restartIce();
+        const st = ctx.pc.iceConnectionState;
+        if (st === 'disconnected' || st === 'failed') {
+          ctx.pc.restartIce();
+          return;
+        }
+        // Only restart healthy connections when actively relayed via TURN (credentials may expire)
+        void ctx.pc.getStats().then((report) => {
+          let isRelay = false;
+          const byId = new Map<string, any>();
+          report.forEach((v) => byId.set(v.id, v));
+          report.forEach((v) => {
+            if (v.type === 'transport' && v.selectedCandidatePairId) {
+              const pair = byId.get(v.selectedCandidatePairId);
+              const local = pair?.localCandidateId ? byId.get(pair.localCandidateId) : null;
+              if (local?.candidateType === 'relay') isRelay = true;
+            }
+          });
+          if (isRelay && !ctx.closed) ctx.pc.restartIce();
+        }).catch(() => undefined);
       } catch (e) {
         console.warn('[WebRTC] setConfiguration/restartIce failed:', e);
       }
@@ -1188,13 +1274,39 @@ export function useWebRTC(options: UseWebRTCOptions) {
     s.on('telestration-clear', () => optsRef.current.onClearStrokes?.());
     s.on('snapshot-captured', (payload: FreezeFramePayload) => deliverSnapshotRef.current(payload));
     s.on('chat-message', (msg: ChatMessage) => optsRef.current.onChatMessageReceived?.(msg));
-    s.on('low-bandwidth-state', (d: { tier: LowBandwidthTier; senderId?: string; senderPeerId?: string }) => {
+    s.on('low-bandwidth-state', (d: LowBandwidthStatePayload & { senderId?: string; senderPeerId?: string }) => {
       if (!d?.tier) return;
       const from = d.senderPeerId ?? d.senderId;
-      remoteTiersRef.current.set(from ? resolvePeerKey(from) : '*', d.tier);
+      const key = from ? resolvePeerKey(from) : '*';
+      if (d.resumeFeed) {
+        optsRef.current.onRemoteResumeFeed?.(d.resumeFeed);
+      }
+      remoteTiersRef.current.set(key, d.tier);
       let worst: LowBandwidthTier = 'optimal';
       remoteTiersRef.current.forEach((t) => (worst = worseTier(worst, t)));
       setRemoteTier(worst);
+
+      if (d.pausedFeeds) {
+        remotePausedMapRef.current.set(key, d.pausedFeeds);
+        const merged: Partial<Record<VideoFeedType, boolean>> = {};
+        remotePausedMapRef.current.forEach((pf) => {
+          (['intraoral', 'webcam', 'senior-cam', 'mobile'] as const).forEach((f) => {
+            if (pf[f]) merged[f] = true;
+          });
+        });
+        setRemotePausedFeeds(merged);
+      }
+      if (Array.isArray(d.requestedPauses)) {
+        remoteReqPausesMapRef.current.set(key, d.requestedPauses);
+        const all = new Set<VideoFeedType>();
+        remoteReqPausesMapRef.current.forEach((arr) => arr.forEach((f) => all.add(f)));
+        setRemoteRequestedPauses(Array.from(all));
+      }
+      if (d.recvLoss) {
+        const maxLoss = Math.max(0, ...Object.values(d.recvLoss));
+        remoteRecvLossMapRef.current.set(key, maxLoss);
+        setRemoteRecvLossPct(Math.max(0, ...Array.from(remoteRecvLossMapRef.current.values())));
+      }
       optsRef.current.onTierChanged?.(d.tier);
     });
     s.on('mobile-visibility-change', (d: { isBackgrounded: boolean }) => setIsMobileBackgrounded(Boolean(d?.isBackgrounded)));
@@ -1219,8 +1331,31 @@ export function useWebRTC(options: UseWebRTCOptions) {
 
     setSocket(s);
 
+    // Seamless Wi-Fi <-> 4G/5G handover: debounced ICE refresh + restartIce without tearing down tracks
+    let handoverTimer: ReturnType<typeof setTimeout> | null = null;
+    const onNetChange = () => {
+      if (handoverTimer) clearTimeout(handoverTimer);
+      handoverTimer = setTimeout(async () => {
+        handoverTimer = null;
+        optsRef.current.onNetworkHandover?.();
+        try {
+          const res = await getIceServers(roomId);
+          applyIceServers(res.iceServers, false);
+        } catch {
+          /* keep existing ICE */
+        }
+        peersRef.current.forEach((ctx) => restartIceFor(ctx));
+      }, 1200);
+    };
+    const navConn = typeof navigator !== 'undefined' ? (navigator as unknown as { connection?: EventTarget }).connection : undefined;
+    if (typeof window !== 'undefined') window.addEventListener('online', onNetChange);
+    navConn?.addEventListener?.('change', onNetChange);
+
     return () => {
       iceFetchCancelled = true;
+      if (handoverTimer) clearTimeout(handoverTimer);
+      if (typeof window !== 'undefined') window.removeEventListener('online', onNetChange);
+      navConn?.removeEventListener?.('change', onNetChange);
       if (retryTimer) clearTimeout(retryTimer);
       if (iceRefreshTimerRef.current) clearTimeout(iceRefreshTimerRef.current);
       ackTracker.cancelAll('unmount');
@@ -1359,6 +1494,8 @@ export function useWebRTC(options: UseWebRTCOptions) {
 
   const broadcastTier = useCallback((tier: LowBandwidthTier) => emit('low-bandwidth-state', { tier }), [emit]);
 
+  const broadcastStageState = useCallback((payload: LowBandwidthStatePayload) => emit('low-bandwidth-state', payload), [emit]);
+
   /** Announces OUR recording state to the room. `recordingState` only ever reflects what the server reports (others' recordings). */
   const emitRecordingState = useCallback((payload: RecordingStatePayload) => {
     emit('recording-state-changed', payload);
@@ -1427,7 +1564,11 @@ export function useWebRTC(options: UseWebRTCOptions) {
     broadcastClear,
     sendChatMessage,
     broadcastTier,
+    broadcastStageState,
     remoteTier,
+    remotePausedFeeds,
+    remoteRequestedPauses,
+    remoteRecvLossPct,
     applySenderTier,
     getPeerConnections,
     peerConnectionStates,

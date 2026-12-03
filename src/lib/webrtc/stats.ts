@@ -1,7 +1,8 @@
 /**
- * Pure getStats() parsing + tier computation (unit-testable, no DOM access).
+ * Pure getStats() parsing + 5-stage clinical network adaptation engine (unit-testable, no DOM access).
  */
-import type { LowBandwidthTier } from '@/lib/webrtc-types';
+import type { LowBandwidthTier, NetworkStage } from '@/lib/webrtc-types';
+import { NETWORK_STAGES, stageRank, stageToLegacyTier } from '@/lib/webrtc/sender-params';
 
 export interface StatsReportLike {
   forEach(cb: (value: any, key?: any) => void): void;
@@ -11,28 +12,33 @@ export interface StatsReportLike {
 export interface PeerStatsSample {
   rttMs: number | null;
   lossPercent: number;
+  /** Outbound loss from remote-inbound-rtp (if reported). */
+  outboundLossPercent?: number;
+  /** Inbound loss delta from inbound-rtp (packets lost receiving from this peer). */
+  inboundLossPercent?: number;
   /** candidate-pair availableOutgoingBitrate (kbps), null when the PC is not sending */
   availableUplinkKbps: number | null;
-  /** actual bytesSent delta (kbps) */
+  /** actual total bytesSent delta (kbps) */
   sentKbps: number;
+  /** actual video outbound-rtp bytesSent delta (kbps) */
+  sentVideoKbps?: number;
+  /** true when any outbound-rtp video stream is actively sending frames/bytes */
+  hasActiveOutboundVideo?: boolean;
   fps: number | null;
   qualityLimitationReason: string;
   /** true when any outbound video stream reports qualityLimitationReason === 'cpu' (not masked by 'bandwidth') */
   cpuLimited?: boolean;
-  /** true when any outbound video stream is held back by the bandwidth estimator right now */
-  bandwidthLimited?: boolean;
-  /**
-   * Loss on OUR outgoing media as reported back by the receiver (remote-inbound-rtp). This is what our uplink tier
-   * must react to. `lossPercent` additionally includes inbound loss (the remote's uplink) and is for display only.
-   */
-  sendLossPercent?: number;
   jitterMs: number | null;
+  selectedCandidatePairId?: string | null;
+  candidateType?: string | null;
+  maxInboundLossPercent?: number;
   timestamp: number;
 }
 
 export interface StatsSnapshot {
   timestamp: number;
   bytesSent: Record<string, number>;
+  videoBytesSent: Record<string, number>;
   inbound: Record<string, { lost: number; received: number }>;
 }
 
@@ -76,18 +82,23 @@ export function parseStatsReport(
     pair && typeof pair.availableOutgoingBitrate === 'number' && pair.availableOutgoingBitrate > 0
       ? pair.availableOutgoingBitrate / 1000
       : null;
+  const selectedCandidatePairId = pair?.id ? String(pair.id) : null;
+  const localCand = pair && typeof pair.localCandidateId === 'string' ? byId.get(pair.localCandidateId) : null;
+  const candidateType = localCand && typeof localCand.candidateType === 'string' ? localCand.candidateType : null;
 
   // --- RTP streams
   const dt = prev && timestamp > prev.timestamp ? (timestamp - prev.timestamp) / 1000 : 0;
   const bytesSent: Record<string, number> = {};
+  const videoBytesSent: Record<string, number> = {};
   const inboundSnap: Record<string, { lost: number; received: number }> = {};
   let sentBytesDelta = 0;
+  let sentVideoBytesDelta = 0;
+  let hasActiveOutboundVideo = false;
   let fps: number | null = null;
   let primaryArea = -1;
   let limitation = 'none';
   let cpuLimited = false;
-  let bandwidthLimited = false;
-  let lossPercent = 0;
+  let outboundLossPercent = 0;
   let jitterMs: number | null = null;
   let remoteRtt: number | null = null;
   let dLost = 0;
@@ -101,6 +112,12 @@ export function parseStatsReport(
       const before = prev?.bytesSent[s.id];
       if (before !== undefined && sent >= before) sentBytesDelta += sent - before;
       if (kind === 'video') {
+        videoBytesSent[s.id] = sent;
+        const vBefore = prev?.videoBytesSent?.[s.id];
+        if (vBefore !== undefined && sent >= vBefore) sentVideoBytesDelta += sent - vBefore;
+        if (s.active !== false && (sent > 0 || (typeof s.framesPerSecond === 'number' && s.framesPerSecond > 0))) {
+          hasActiveOutboundVideo = true;
+        }
         const area = (Number(s.frameWidth) || 0) * (Number(s.frameHeight) || 0);
         if (typeof s.framesPerSecond === 'number' && area >= primaryArea) {
           primaryArea = area;
@@ -108,11 +125,10 @@ export function parseStatsReport(
         }
         const reason = typeof s.qualityLimitationReason === 'string' ? s.qualityLimitationReason : 'none';
         if (reason === 'cpu') cpuLimited = true;
-        if (reason === 'bandwidth') bandwidthLimited = true;
         if ((LIMIT_RANK[reason] ?? 1) > (LIMIT_RANK[limitation] ?? 0)) limitation = reason;
       }
     } else if (s.type === 'remote-inbound-rtp') {
-      if (typeof s.fractionLost === 'number') lossPercent = Math.max(lossPercent, s.fractionLost * 100);
+      if (typeof s.fractionLost === 'number') outboundLossPercent = Math.max(outboundLossPercent, s.fractionLost * 100);
       if (typeof s.roundTripTime === 'number' && s.roundTripTime > 0) {
         remoteRtt = Math.max(remoteRtt ?? 0, s.roundTripTime * 1000);
       }
@@ -131,135 +147,321 @@ export function parseStatsReport(
     }
   });
 
-  const sendLossPercent = lossPercent; // remote-inbound only (our uplink)
-  if (dLost + dRecv > 0) lossPercent = Math.max(lossPercent, (dLost / (dLost + dRecv)) * 100);
+  const inboundLossPercent = dLost + dRecv > 0 ? (dLost / (dLost + dRecv)) * 100 : 0;
+  const lossPercent = Math.max(outboundLossPercent, inboundLossPercent);
   if (rttMs === null) rttMs = remoteRtt;
 
   const sentKbps = dt > 0 ? (sentBytesDelta * 8) / dt / 1000 : 0;
+  const sentVideoKbps = dt > 0 ? (sentVideoBytesDelta * 8) / dt / 1000 : 0;
 
   return {
     sample: {
       rttMs: rttMs !== null ? Math.round(rttMs) : null,
       lossPercent: Math.round(lossPercent * 10) / 10,
+      outboundLossPercent: Math.round(outboundLossPercent * 10) / 10,
+      inboundLossPercent: Math.round(inboundLossPercent * 10) / 10,
       availableUplinkKbps: avail !== null ? Math.round(avail) : null,
       sentKbps: Math.round(sentKbps),
+      sentVideoKbps: Math.round(sentVideoKbps),
+      hasActiveOutboundVideo,
       fps: fps !== null ? Math.round(fps) : null,
       qualityLimitationReason: limitation,
       cpuLimited,
-      bandwidthLimited,
-      sendLossPercent: Math.round(sendLossPercent * 10) / 10,
       jitterMs: jitterMs !== null ? Math.round(jitterMs * 10) / 10 : null,
+      selectedCandidatePairId,
+      candidateType,
       timestamp,
     },
-    snapshot: { timestamp, bytesSent, inbound: inboundSnap },
+    snapshot: { timestamp, bytesSent, videoBytesSent, inbound: inboundSnap },
   };
 }
 
-/** Worst-case merge of several peer connections into one sample. Null when nothing measurable. */
+/**
+ * Merges peer connection samples without letting receive-only or idle PCs poison outbound uplink estimation.
+ */
 export function mergeSamples(samples: PeerStatsSample[]): PeerStatsSample | null {
   if (samples.length === 0) return null;
-  const rtts = samples.map((s) => s.rttMs).filter((v): v is number => v !== null);
-  const avails = samples.map((s) => s.availableUplinkKbps).filter((v): v is number => v !== null);
-  const jit = samples.map((s) => s.jitterMs).filter((v): v is number => v !== null);
-  const fpsVals = samples.map((s) => s.fps).filter((v): v is number => v !== null);
+
+  // Active video-sending PCs drive outbound congestion metrics
+  const activeVideoPeers = samples.filter((s) => (s.sentVideoKbps ?? 0) >= 50 || s.hasActiveOutboundVideo === true);
+  const metricPeers = activeVideoPeers.length > 0 ? activeVideoPeers : samples;
+
+  const rtts = metricPeers.map((s) => s.rttMs).filter((v): v is number => v !== null);
+  const avails = activeVideoPeers.map((s) => s.availableUplinkKbps).filter((v): v is number => v !== null);
+  const jit = metricPeers.map((s) => s.jitterMs).filter((v): v is number => v !== null);
+  const fpsVals = activeVideoPeers.map((s) => s.fps).filter((v): v is number => v !== null);
+
   let limitation = 'none';
-  for (const s of samples) if ((LIMIT_RANK[s.qualityLimitationReason] ?? 1) > (LIMIT_RANK[limitation] ?? 0)) limitation = s.qualityLimitationReason;
+  for (const s of activeVideoPeers) {
+    if ((LIMIT_RANK[s.qualityLimitationReason] ?? 1) > (LIMIT_RANK[limitation] ?? 0)) {
+      limitation = s.qualityLimitationReason;
+    }
+  }
+
+  const maxInboundLoss = Math.max(0, ...samples.map((s) => s.inboundLossPercent ?? 0));
+  const primaryPair = activeVideoPeers[0]?.selectedCandidatePairId ?? samples[0]?.selectedCandidatePairId ?? null;
+  const primaryCandType = activeVideoPeers[0]?.candidateType ?? samples[0]?.candidateType ?? null;
+
   return {
     rttMs: rtts.length ? Math.max(...rtts) : null,
-    lossPercent: Math.max(...samples.map((s) => s.lossPercent)),
+    lossPercent: Math.max(...metricPeers.map((s) => s.outboundLossPercent ?? s.lossPercent)),
     availableUplinkKbps: avails.length ? Math.min(...avails) : null,
     sentKbps: samples.reduce((a, s) => a + s.sentKbps, 0),
+    sentVideoKbps: samples.reduce((a, s) => a + (s.sentVideoKbps ?? 0), 0),
+    hasActiveOutboundVideo: activeVideoPeers.length > 0,
     fps: fpsVals.length ? Math.min(...fpsVals) : null,
     qualityLimitationReason: limitation,
-    cpuLimited: samples.some((s) => s.cpuLimited),
-    bandwidthLimited: samples.some((s) => s.bandwidthLimited),
-    sendLossPercent: Math.max(...samples.map((s) => s.sendLossPercent ?? s.lossPercent)),
+    cpuLimited: activeVideoPeers.some((s) => s.cpuLimited),
     jitterMs: jit.length ? Math.max(...jit) : null,
+    selectedCandidatePairId: primaryPair,
+    candidateType: primaryCandType,
+    maxInboundLossPercent: Math.round(maxInboundLoss * 10) / 10,
     timestamp: Math.max(...samples.map((s) => s.timestamp)),
   };
 }
 
 // ---------------------------------------------------------------------------
-// Tier computation: moving average + hysteresis + recovery back-off
-//
-// Why the estimate is gated on `bandwidthLimited`: availableOutgoingBitrate (GCC) only grows as far as we actually try
-// to send. Once a weak tier caps the encoders, the estimate settles near the cap, so "estimate < threshold" stays
-// true forever on a 100 Mbps link: the tier locks itself in. The estimate is therefore only trusted as a congestion
-// signal while an encoder reports qualityLimitationReason === 'bandwidth' (we want more than the link gives us).
-// Loss and RTT on our own outgoing media are always trusted.
+// 5-Stage Clinical Network Engine (Warmup + Baseline RTT + Anti-Deadlock)
 // ---------------------------------------------------------------------------
 
+export const WARMUP_TICKS = 5; // 10 s at 2 s polling
+export const HANDOVER_SETTLE_TICKS = 3; // 6 s after ICE path switch
+export const DEGRADE_TICKS = 3; // 6 s sustained stress to step down 1 stage
+export const PROBE_COOLDOWN_STEPS_MS = [12_000, 24_000, 45_000] as const;
+export const BALANCED_PROBE_COOLDOWN_STEPS_MS = [15_000, 30_000, 60_000] as const;
+export const PROBE_REGRESSION_WINDOW_MS = 8_000;
+export const PROBE_STABLE_RESET_MS = 20_000;
+
+const SHED_FLOOR_KBPS: Partial<Record<NetworkStage, number>> = {
+  balanced: 900,
+  'shed-1': 700,
+  'shed-2': 500,
+};
+
+export interface NetworkStageState {
+  stage: NetworkStage;
+  warmupTicks: number;
+  settleTicks: number;
+  degradeStreak: number;
+  cleanSince: number | null;
+  lastProbeUpAt: number | null;
+  backoffIdx: number;
+  balancedBackoffIdx: number;
+  rttWindow: number[];
+  baselineRttMs: number;
+  lastCandidatePairId: string | null;
+  shedCount: number;
+  recoveryCount: number;
+}
+
+export const INITIAL_STAGE_STATE: NetworkStageState = {
+  stage: 'optimal',
+  warmupTicks: 0,
+  settleTicks: 0,
+  degradeStreak: 0,
+  cleanSince: null,
+  lastProbeUpAt: null,
+  backoffIdx: 0,
+  balancedBackoffIdx: 0,
+  rttWindow: [],
+  baselineRttMs: 30,
+  lastCandidatePairId: null,
+  shedCount: 0,
+  recoveryCount: 0,
+};
+
+function computeBaselineRtt(window: number[], fallback: number): number {
+  if (window.length === 0) return fallback;
+  const sorted = [...window].sort((a, b) => a - b);
+  const idx = Math.max(0, Math.floor(0.2 * (sorted.length - 1)));
+  return Math.max(10, sorted[idx]);
+}
+
+export function computeNetworkStage(
+  prev: NetworkStageState,
+  sample: PeerStatsSample | null,
+  nowMs: number,
+  options: { handoverReset?: boolean; remoteRecvLossPct?: number } = {}
+): NetworkStageState {
+  if (!sample) return { ...INITIAL_STAGE_STATE };
+
+  const pairChanged =
+    Boolean(sample.selectedCandidatePairId) &&
+    Boolean(prev.lastCandidatePairId) &&
+    sample.selectedCandidatePairId !== prev.lastCandidatePairId;
+
+  let rttWindow = prev.rttWindow;
+  let settleTicks = prev.settleTicks;
+  if (options.handoverReset || pairChanged) {
+    rttWindow = [];
+    settleTicks = HANDOVER_SETTLE_TICKS;
+  } else if (settleTicks > 0) {
+    settleTicks -= 1;
+  }
+
+  if (sample.rttMs !== null && Number.isFinite(sample.rttMs) && sample.rttMs > 0) {
+    rttWindow = [...rttWindow, sample.rttMs].slice(-15);
+  }
+  const baselineRttMs = computeBaselineRtt(rttWindow, prev.baselineRttMs);
+  const warmupTicks = prev.warmupTicks + 1;
+  const lastCandidatePairId = sample.selectedCandidatePairId ?? prev.lastCandidatePairId;
+
+  // Full 10s warmup & 6s handover settle: shield against initial ICE/TURN RTT & loss spikes
+  if (warmupTicks <= WARMUP_TICKS || settleTicks > 0) {
+    return {
+      ...prev,
+      warmupTicks,
+      settleTicks,
+      degradeStreak: 0,
+      rttWindow,
+      baselineRttMs,
+      lastCandidatePairId,
+    };
+  }
+
+  const effectiveLoss = Math.max(sample.lossPercent, options.remoteRecvLossPct ?? 0);
+  const rtt = sample.rttMs;
+  const isRttInflated = rtt !== null && rtt > Math.max(220, baselineRttMs + 120);
+  const bwLimited = sample.qualityLimitationReason === 'bandwidth';
+  const avail = sample.availableUplinkKbps;
+
+  let { stage, degradeStreak, cleanSince, lastProbeUpAt, backoffIdx, balancedBackoffIdx, shedCount, recoveryCount } = prev;
+  const rank = stageRank(stage);
+
+  // Determine if current sample threatens the current stage
+  let stressed = false;
+  if (stage === 'optimal') {
+    // Refinement 1: never downgrade Fiber from low availableOutgoingBitrate alone when qualityLimitationReason==='none' & loss < 2%
+    const lowAvailCorroborated = avail !== null && avail < 1600 && (bwLimited || effectiveLoss >= 2);
+    stressed = bwLimited || effectiveLoss > 4 || isRttInflated || lowAvailCorroborated;
+  } else if (rank < NETWORK_STAGES.length - 1) {
+    const floor = SHED_FLOOR_KBPS[stage] ?? 500;
+    const bwThreat = bwLimited && (avail !== null ? avail < floor : effectiveLoss > 3);
+    stressed = effectiveLoss > 6 || isRttInflated || bwThreat;
+  }
+
+  if (stressed && rank < NETWORK_STAGES.length - 1) {
+    degradeStreak += 1;
+    cleanSince = null;
+    if (degradeStreak >= DEGRADE_TICKS) {
+      const nextStage = NETWORK_STAGES[rank + 1];
+      const regressedFromProbe = lastProbeUpAt !== null && nowMs - lastProbeUpAt <= PROBE_REGRESSION_WINDOW_MS;
+      if (regressedFromProbe) {
+        if (stage === 'optimal') {
+          balancedBackoffIdx = Math.min(balancedBackoffIdx + 1, BALANCED_PROBE_COOLDOWN_STEPS_MS.length - 1);
+        } else {
+          backoffIdx = Math.min(backoffIdx + 1, PROBE_COOLDOWN_STEPS_MS.length - 1);
+        }
+      }
+      stage = nextStage;
+      degradeStreak = 0;
+      lastProbeUpAt = null;
+      if (stageRank(nextStage) >= 2) shedCount += 1;
+    }
+    return {
+      stage,
+      warmupTicks,
+      settleTicks,
+      degradeStreak,
+      cleanSince,
+      lastProbeUpAt,
+      backoffIdx,
+      balancedBackoffIdx,
+      rttWindow,
+      baselineRttMs,
+      lastCandidatePairId,
+      shedCount,
+      recoveryCount,
+    };
+  }
+
+  degradeStreak = 0;
+
+  // Reset backoff once a stage has been stable for 20s
+  if (cleanSince !== null && nowMs - cleanSince >= PROBE_STABLE_RESET_MS) {
+    backoffIdx = 0;
+    if (stage === 'optimal') balancedBackoffIdx = 0;
+  }
+
+  // Optimistic recovery checks
+  if (rank >= 2) {
+    const coreClean =
+      effectiveLoss < 2 &&
+      !bwLimited &&
+      !isRttInflated &&
+      (rtt === null || rtt <= Math.max(220, baselineRttMs + 80));
+    if (coreClean) {
+      cleanSince = cleanSince ?? nowMs;
+      const waitMs = PROBE_COOLDOWN_STEPS_MS[backoffIdx];
+      if (nowMs - cleanSince >= waitMs) {
+        stage = NETWORK_STAGES[rank - 1];
+        cleanSince = nowMs;
+        lastProbeUpAt = nowMs;
+        recoveryCount += 1;
+      }
+    } else {
+      cleanSince = null;
+    }
+  } else if (stage === 'balanced') {
+    // Refinement 2: optimistic balanced -> optimal probe after 15s/30s/60s clean without requiring avail >= 2000
+    const balancedClean = effectiveLoss < 1 && sample.qualityLimitationReason === 'none' && !isRttInflated;
+    if (balancedClean) {
+      cleanSince = cleanSince ?? nowMs;
+      const waitMs = BALANCED_PROBE_COOLDOWN_STEPS_MS[balancedBackoffIdx];
+      if (nowMs - cleanSince >= waitMs) {
+        stage = 'optimal';
+        cleanSince = nowMs;
+        lastProbeUpAt = nowMs;
+        recoveryCount += 1;
+      }
+    } else {
+      cleanSince = null;
+    }
+  }
+
+  return {
+    stage,
+    warmupTicks,
+    settleTicks,
+    degradeStreak,
+    cleanSince,
+    lastProbeUpAt,
+    backoffIdx,
+    balancedBackoffIdx,
+    rttWindow,
+    baselineRttMs,
+    lastCandidatePairId,
+    shedCount,
+    recoveryCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Legacy 3-tier compatibility exports (kept for any external callers)
+// ---------------------------------------------------------------------------
 export interface TierState {
   tier: LowBandwidthTier;
   degradeStreak: number;
   recoverStreak: number;
-  /** Ticks of healthy samples needed before stepping up (grows after an upgrade that immediately failed). */
-  recoverNeeded?: number;
-  /** Ticks since the last upgrade (to detect a bounce back down). */
-  sinceUpgrade?: number;
 }
-
-export const INITIAL_TIER_STATE: TierState = { tier: 'optimal', degradeStreak: 0, recoverStreak: 0, recoverNeeded: 4, sinceUpgrade: 1e9 };
-
+export const INITIAL_TIER_STATE: TierState = { tier: 'optimal', degradeStreak: 0, recoverStreak: 0 };
 export const TIER_HISTORY_SIZE = 4;
-export const DEGRADE_TICKS = 3; // ~6 s at 2 s polling
-export const RECOVER_TICKS = 4; // ~8 s
-/** Back-off ceiling after repeated failed upgrades (~2 min at 2 s polling). */
-export const RECOVER_TICKS_MAX = 60;
-/** An upgrade followed by a downgrade within this many ticks counts as a bounce (~20 s). */
-const BOUNCE_WINDOW_TICKS = 10;
-/** After this many ticks at a stable tier the back-off is forgotten (~1 min). */
-const BACKOFF_RESET_TICKS = 30;
-
-/** Uplink (kbps) below which the encoders are starved, when they report being bandwidth-limited. */
-export const UPLINK_CRITICAL_KBPS = 500;
-export const UPLINK_MODERATE_KBPS = 1500;
+export const RECOVER_TICKS = 4;
 
 export interface AveragedMetrics {
   rttMs: number | null;
   lossPercent: number;
   uplinkKbps: number | null;
-  /** Share of the window in which an encoder was bandwidth-limited (0..1). Undefined = treat as limited (legacy). */
-  bandwidthLimitedShare?: number;
 }
 
-const RANK: Record<LowBandwidthTier, number> = { optimal: 0, moderate: 1, critical: 2 };
-
 export function classifyMetrics(m: AveragedMetrics): LowBandwidthTier {
+  const up = m.uplinkKbps;
   const rtt = m.rttMs;
-  // The estimate only counts while the encoders are actually being held back by it (see the note above).
-  const starved = m.bandwidthLimitedShare === undefined || m.bandwidthLimitedShare >= 0.5;
-  const up = starved ? m.uplinkKbps : null;
-  if ((up !== null && up < UPLINK_CRITICAL_KBPS) || m.lossPercent > 12 || (rtt !== null && rtt > 600)) return 'critical';
-  if ((up !== null && up < UPLINK_MODERATE_KBPS) || m.lossPercent > 5 || (rtt !== null && rtt > 300)) return 'moderate';
+  if ((up !== null && up < 800) || m.lossPercent > 8 || (rtt !== null && rtt > 250)) return 'critical';
+  if ((up !== null && up < 1800) || m.lossPercent > 3 || (rtt !== null && rtt > 120)) return 'moderate';
   return 'optimal';
 }
 
-function averageOf(values: Array<number | null>): number | null {
-  const v = values.filter((x): x is number => x !== null);
-  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
-}
-
-export function averageHistory(history: PeerStatsSample[]): AveragedMetrics | null {
-  if (history.length === 0) return null;
-  const rtt = averageOf(history.map((s) => s.rttMs));
-  const up = averageOf(history.map((s) => s.availableUplinkKbps));
-  const loss = history.reduce((a, s) => a + (s.sendLossPercent ?? s.lossPercent), 0) / history.length;
-  const known = history.filter((s) => s.bandwidthLimited !== undefined);
-  return {
-    rttMs: rtt !== null ? Math.round(rtt) : null,
-    lossPercent: Math.round(loss * 10) / 10,
-    uplinkKbps: up !== null ? Math.round(up) : null,
-    ...(known.length ? { bandwidthLimitedShare: known.filter((s) => s.bandwidthLimited).length / known.length } : {}),
-  };
-}
-
-/**
- * @param prev    current hysteresis state
- * @param sample  newest merged sample, or null when no peer connection is connected
- * @param history previous samples (oldest first); the new sample is appended and the window capped
- * Pure: returns the next state, the new history window and the averaged metrics that drove the decision.
- */
 export function computeTier(
   prev: TierState,
   sample: PeerStatsSample | null,
@@ -269,35 +471,21 @@ export function computeTier(
     return { state: { ...INITIAL_TIER_STATE }, history: [], averaged: null, sampleTier: 'optimal' };
   }
   const nextHistory = [...history, sample].slice(-TIER_HISTORY_SIZE);
-  const averaged = averageHistory(nextHistory)!;
+  const averaged: AveragedMetrics = {
+    rttMs: sample.rttMs,
+    lossPercent: sample.lossPercent,
+    uplinkKbps: sample.availableUplinkKbps,
+  };
   const sampleTier = classifyMetrics(averaged);
-
-  let { tier, degradeStreak, recoverStreak } = prev;
-  let recoverNeeded = prev.recoverNeeded ?? RECOVER_TICKS;
-  let sinceUpgrade = (prev.sinceUpgrade ?? 1e9) + 1;
-
-  if (RANK[sampleTier] > RANK[tier]) {
-    degradeStreak += 1;
-    recoverStreak = 0;
-    if (degradeStreak >= DEGRADE_TICKS) {
-      // Bounced straight back down after an upgrade: wait twice as long before trying again.
-      if (sinceUpgrade <= BOUNCE_WINDOW_TICKS) recoverNeeded = Math.min(RECOVER_TICKS_MAX, recoverNeeded * 2);
-      tier = sampleTier;
-      degradeStreak = 0;
-    }
-  } else if (RANK[sampleTier] < RANK[tier]) {
-    recoverStreak += 1;
-    degradeStreak = 0;
-    if (recoverStreak >= recoverNeeded) {
-      // jump straight to the measured tier: a recovered link should not crawl back one level at a time
-      tier = sampleTier;
-      recoverStreak = 0;
-      sinceUpgrade = 0;
-    }
-  } else {
-    degradeStreak = 0;
-    recoverStreak = 0;
-    if (sinceUpgrade >= BACKOFF_RESET_TICKS) recoverNeeded = RECOVER_TICKS;
-  }
-  return { state: { tier, degradeStreak, recoverStreak, recoverNeeded, sinceUpgrade }, history: nextHistory, averaged, sampleTier };
+  const stageState = computeNetworkStage(
+    { ...INITIAL_STAGE_STATE, stage: prev.tier === 'critical' ? 'survival' : prev.tier === 'moderate' ? 'balanced' : 'optimal', warmupTicks: WARMUP_TICKS + 1 },
+    sample,
+    sample.timestamp || Date.now()
+  );
+  return {
+    state: { tier: stageToLegacyTier(stageState.stage), degradeStreak: stageState.degradeStreak, recoverStreak: 0 },
+    history: nextHistory,
+    averaged,
+    sampleTier,
+  };
 }

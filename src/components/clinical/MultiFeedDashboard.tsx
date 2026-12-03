@@ -43,6 +43,7 @@ export interface MultiFeedDashboardProps {
   networkStats: NetworkHealthStats;
   isMobileBackgrounded?: boolean;
   pausedFeeds?: Partial<Record<VideoFeedType, FeedPauseReason>>;
+  onResumeFeed?: (feed: VideoFeedType) => void;
   speakingFeeds?: Partial<Record<ViewportFeedType, boolean>>;
   mutedFeeds?: Partial<Record<ViewportFeedType, boolean>>;
   feedMetrics?: Partial<Record<ViewportFeedType, FeedLinkMetrics>>;
@@ -94,6 +95,7 @@ function MultiFeedDashboardImpl({
   networkStats,
   isMobileBackgrounded = false,
   pausedFeeds = NO_PAUSES,
+  onResumeFeed,
   speakingFeeds = NO_FLAGS,
   mutedFeeds = NO_FLAGS,
   feedMetrics = NO_METRICS,
@@ -134,8 +136,6 @@ function MultiFeedDashboardImpl({
     prevHadIntraoral.current = hasIntraoral;
   }, [hasIntraoral]);
 
-  const isCriticalTier = networkStats.activeTier === 'critical';
-
   const baseFeeds: FeedSlot[] = [
     { id: 'intraoral', type: 'intraoral', label: 'USB Intraoral Camera', stream: intraoralStream, pausedReason: pausedFeeds.intraoral ?? null },
     { id: 'webcam', type: 'webcam', label: 'Clinician / Face Webcam', stream: webcamStream, pausedReason: pausedFeeds.webcam ?? null },
@@ -168,11 +168,10 @@ function MultiFeedDashboardImpl({
     return 'intraoral';
   })();
 
-  // Never bandwidth-pause the currently focused primary feed, and only bandwidth-pause secondary feeds when intraoral is live
+  // Never bandwidth-pause the currently focused primary feed
   const feeds: FeedSlot[] = baseFeeds.map((f) => {
-    if (f.pausedReason) return f;
-    if (isCriticalTier && hasIntraoral && f.type !== effectivePrimary && (f.type === 'webcam' || f.type === 'mobile')) {
-      return { ...f, pausedReason: 'bandwidth' };
+    if (f.type === effectivePrimary && f.pausedReason === 'bandwidth') {
+      return { ...f, pausedReason: null };
     }
     return f;
   });
@@ -222,6 +221,11 @@ function MultiFeedDashboardImpl({
       onBroadcastStroke={onBroadcastStroke}
       externalStrokes={externalStrokes}
       pausedReason={feed.pausedReason}
+      onResumeBandwidthPause={
+        feed.pausedReason === 'bandwidth' && feed.type !== 'screen' && onResumeFeed
+          ? () => onResumeFeed(feed.type as VideoFeedType)
+          : undefined
+      }
       isSpeaking={Boolean(speakingFeeds[feed.type])}
       isAudioMuted={Boolean(mutedFeeds[feed.type])}
       bitrateKbps={feedMetrics[feed.type]?.bitrateKbps ?? null}

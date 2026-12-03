@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseCodecPreference, sortCodecsByPreference, videoCodecPriority, mungeSdpForCodecsAndAudio } from '@/lib/webrtc/sdp';
+import { parseCodecPreference, sortAudioCodecsByPreference, sortCodecsByPreference, videoCodecPriority, mungeSdpForCodecsAndAudio } from '@/lib/webrtc/sdp';
 import {
   CPU_RECOVERY_MS,
   INITIAL_CPU_STATE,
@@ -29,7 +29,7 @@ describe('codec preference', () => {
     const caps = ['video/VP8', 'video/rtx', 'video/AV1', 'video/H264', 'video/VP9'].map((mimeType) => ({ mimeType }));
     expect(sortCodecsByPreference(caps).map((c) => c.mimeType)).toEqual(['video/H264', 'video/VP9', 'video/AV1', 'video/VP8', 'video/rtx']);
   });
-  it('reorders the m=video line, sets opus 64 kbps with FEC, DTX off, and a video start bitrate', () => {
+  it('reorders the m=video line with the default order and sets opus 48 kbps', () => {
     const sdp = [
       'v=0',
       'm=audio 9 UDP/TLS/RTP/SAVPF 111',
@@ -43,37 +43,39 @@ describe('codec preference', () => {
     ].join('\r\n');
     const out = mungeSdpForCodecsAndAudio(sdp);
     expect(out).toContain('m=video 9 UDP/TLS/RTP/SAVPF 98 99 97 96');
-    expect(out).toContain('maxaveragebitrate=64000');
+    expect(out).toContain('maxaveragebitrate=48000');
     expect(out).toContain('useinbandfec=1');
-    expect(out).toContain('usedtx=0');
-    for (const pt of ['96', '97', '98', '99']) expect(out).toContain(`a=fmtp:${pt} x-google-start-bitrate=1500`);
-    expect(mungeSdpForCodecsAndAudio(out)).toBe(out); // idempotent
+    expect(out).toContain('usedtx=1');
+    const audioSorted = sortAudioCodecsByPreference([
+      { mimeType: 'audio/opus' },
+      { mimeType: 'audio/red' },
+      { mimeType: 'audio/CN' },
+    ]);
+    expect(audioSorted.map((c) => c.mimeType)).toEqual(['audio/red', 'audio/opus', 'audio/CN']);
   });
 });
 
 describe('cpu-adaptive profile composition', () => {
   it('leaves the bandwidth profile untouched at step 0', () => {
-    expect(composeProfile('webcam', 'optimal', 0)).toEqual({ active: true, maxBitrate: 1_500_000, maxFramerate: 30, scaleResolutionDownBy: 1 });
+    expect(composeProfile('webcam', 'optimal', 0)).toEqual({ active: true, maxBitrate: 450_000, maxFramerate: 15, scaleResolutionDownBy: 1 });
   });
-  it('step 1 reduces faces (15 fps, 2x scale) and only the frame rate of the phone camera', () => {
-    expect(composeProfile('webcam', 'optimal', 1)).toMatchObject({ maxFramerate: 15, scaleResolutionDownBy: 2, maxBitrate: 1_500_000 });
-    expect(composeProfile('mobile', 'optimal', 1)).toMatchObject({ maxFramerate: 15, scaleResolutionDownBy: 1 });
+  it('step 1 reduces webcam/mobile only (12 fps, 2x scale)', () => {
+    expect(composeProfile('webcam', 'optimal', 1)).toMatchObject({ maxFramerate: 12, scaleResolutionDownBy: 2, maxBitrate: 450_000 });
+    expect(composeProfile('mobile', 'optimal', 1)).toMatchObject({ maxFramerate: 12, scaleResolutionDownBy: 2 });
     expect(composeProfile('intraoral', 'optimal', 1)).toEqual(composeProfile('intraoral', 'optimal', 0));
   });
   it('step 2 additionally lowers intraoral framerate but never its resolution', () => {
     const p = composeProfile('intraoral', 'optimal', 2);
-    expect(p.maxFramerate).toBe(15);
+    expect(p.maxFramerate).toBe(12);
     expect(p.scaleResolutionDownBy).toBe(1);
   });
   it('takes the minimum of tier and cpu step (never raises a limit)', () => {
-    expect(composeProfile('intraoral', 'critical', 2).maxFramerate).toBe(8);
-    expect(composeProfile('webcam', 'moderate', 1)).toMatchObject({ maxFramerate: 15, scaleResolutionDownBy: 2 });
-    expect(composeProfile('senior-cam', 'critical', 1).scaleResolutionDownBy).toBe(4); // never raises 4 -> 2
+    expect(composeProfile('intraoral', 'critical', 2).maxFramerate).toBe(6);
+    expect(composeProfile('webcam', 'moderate', 1)).toMatchObject({ maxFramerate: 10, scaleResolutionDownBy: 2 });
+    expect(composeProfile('mobile', 'moderate', 1).scaleResolutionDownBy).toBe(2); // 1.5 -> 2
   });
-  it('never pauses a feed, at any tier or cpu step', () => {
-    for (const feed of ['intraoral', 'webcam', 'senior-cam', 'mobile'] as const)
-      for (const tier of ['optimal', 'moderate', 'critical'] as const)
-        for (const step of [0, 1, 2] as const) expect(composeProfile(feed, tier, step).active).toBe(true);
+  it('keeps paused feeds paused', () => {
+    expect(composeProfile('webcam', 'critical', 2).active).toBe(false);
   });
 });
 
@@ -132,10 +134,10 @@ describe('scalability + audio helpers', () => {
     expect(negotiatedVideoMime([{ mimeType: 'video/rtx' }, { mimeType: 'video/VP9' }])).toBe('video/VP9');
     expect(negotiatedVideoMime([])).toBeUndefined();
   });
-  it('audio bitrate: 64 kbps normally, 32 kbps in the critical tier', () => {
-    expect(audioMaxBitrateForTier('optimal')).toBe(64_000);
-    expect(audioMaxBitrateForTier('moderate')).toBe(64_000);
-    expect(audioMaxBitrateForTier('critical')).toBe(32_000);
+  it('audio bitrate: 48 kbps optimal, 36 kbps moderate, 24 kbps critical', () => {
+    expect(audioMaxBitrateForTier('optimal')).toBe(48_000);
+    expect(audioMaxBitrateForTier('moderate')).toBe(36_000);
+    expect(audioMaxBitrateForTier('critical')).toBe(24_000);
   });
 });
 

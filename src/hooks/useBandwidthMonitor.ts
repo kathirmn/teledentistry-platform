@@ -2,29 +2,35 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { Socket } from 'socket.io-client';
-import type { LowBandwidthTier, NetworkHealthStats, ParticipantRole, VideoFeedType } from '@/lib/webrtc-types';
-import type { QosTelemetryPayload } from '@/lib/protocol';
+import type { CoreFeedType, LowBandwidthTier, NetworkHealthStats, NetworkStage, ParticipantRole, VideoFeedType } from '@/lib/webrtc-types';
+import type { LowBandwidthStatePayload, QosTelemetryPayload } from '@/lib/protocol';
 import {
-  INITIAL_TIER_STATE,
-  computeTier,
+  INITIAL_STAGE_STATE,
+  computeNetworkStage,
   mergeSamples,
   parseStatsReport,
+  type NetworkStageState,
   type PeerStatsSample,
   type StatsSnapshot,
-  type TierState,
 } from '@/lib/webrtc/stats';
-import { INITIAL_CPU_STATE, nextCpuState, pausedFeedsForTier, type CpuState, type CpuStep } from '@/lib/webrtc/sender-params';
+import {
+  INITIAL_CPU_STATE,
+  legacyTierToStage,
+  nextCpuState,
+  pausedFeedsForStage,
+  resolveCoreFeed,
+  stageToLegacyTier,
+  type CpuState,
+  type CpuStep,
+} from '@/lib/webrtc/sender-params';
 
-// Pure helpers re-exported for unit tests / other modules
-export { computeTier, parseStatsReport, mergeSamples } from '@/lib/webrtc/stats';
-export type { PeerStatsSample, StatsSnapshot, TierState } from '@/lib/webrtc/stats';
+export { computeNetworkStage, computeTier, parseStatsReport, mergeSamples } from '@/lib/webrtc/stats';
+export type { NetworkStageState, PeerStatsSample, StatsSnapshot, TierState } from '@/lib/webrtc/stats';
 
 export const STATS_POLL_MS = 2000;
 export const QOS_TELEMETRY_MS = 10_000;
-/** Ignore the bandwidth-estimator value for the first ticks after a PC connects: GCC starts at ~300 kbps and ramps up. */
-const UPLINK_WARMUP_TICKS = 4;
-/** An estimate is only meaningful while we actually send video. */
-const MIN_SENT_KBPS_FOR_UPLINK = 40;
+const EMERGENCY_LOSS_PCT = 10;
+const EMERGENCY_LOSS_TICKS = 3;
 
 export interface MonitorPeerSource {
   peerId: string;
@@ -32,22 +38,25 @@ export interface MonitorPeerSource {
   pc: RTCPeerConnection;
 }
 
+export interface SenderApplyOptions {
+  coreFeed: CoreFeedType;
+  hasDedicatedExamCam: boolean;
+  resumedFeeds: Set<VideoFeedType>;
+  requestedPauses: VideoFeedType[];
+}
+
 export interface UseBandwidthMonitorProps {
-  /** From useWebRTC().getPeerConnections */
   getPeerConnections: () => MonitorPeerSource[];
-  /** From useWebRTC().applySenderTier: called whenever the effective tier changes. */
-  applySenderTier?: (tier: LowBandwidthTier, cpuStep?: CpuStep) => void;
-  /**
-   * Tier reported by the remote side (useWebRTC().remoteTier). Informational only: a peer's tier describes ITS uplink.
-   * Our encoders follow our own uplink; a slow receiver is already handled by our congestion controller (transport-cc
-   * feedback covers the whole path), so mirroring the remote tier would only drag a healthy side down with it.
-   */
-  remoteTier?: LowBandwidthTier;
-  /** Called with the LOCAL measured/forced tier only (wire to broadcastTier). */
+  applySenderTier?: (stage: NetworkStage | LowBandwidthTier, cpuStep?: CpuStep, options?: SenderApplyOptions) => void;
+  hasIntraoral?: boolean;
+  hasMobile?: boolean;
+  remotePausedFeeds?: Partial<Record<VideoFeedType, boolean>>;
+  remoteRequestedPauses?: VideoFeedType[];
+  remoteRecvLossPct?: number;
   onTierChange?: (tier: LowBandwidthTier) => void;
-  /** Socket used to emit qos-telemetry (~every 10 s). */
+  onStageChange?: (payload: LowBandwidthStatePayload) => void;
+  onRequestResumeFeed?: (feed: VideoFeedType) => void;
   socket?: Socket | null;
-  /** Legacy props, ignored (kept so older call sites still type-check). */
   webcamStream?: MediaStream | null;
   intraoralStream?: MediaStream | null;
 }
@@ -55,7 +64,6 @@ export interface UseBandwidthMonitorProps {
 export interface LiveMetrics {
   rttMs: number | null;
   packetLossPercent: number;
-  /** availableOutgoingBitrate when sending, else null */
   uplinkKbps: number | null;
   sentKbps: number;
   fps: number | null;
@@ -67,12 +75,13 @@ const DEFAULT_STATS: NetworkHealthStats = {
   packetLossPercent: 0,
   currentUplinkKbps: 0,
   activeTier: 'optimal',
+  activeStage: 'optimal',
+  coreFeed: 'intraoral',
   forcedLowBandwidth: false,
 };
 
 const roundOrNull = (v: number | null): number | null => (v === null || !Number.isFinite(v) ? v : Math.round(v));
 
-/** Display values are rounded, so tiny jitter must not re-render the room every 2 s. */
 function sameMetrics(a: LiveMetrics, b: LiveMetrics): boolean {
   return (
     a.rttMs === b.rttMs &&
@@ -84,40 +93,108 @@ function sameMetrics(a: LiveMetrics, b: LiveMetrics): boolean {
   );
 }
 
-export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remoteTier = 'optimal', onTierChange, socket }: UseBandwidthMonitorProps) {
+export function useBandwidthMonitor({
+  getPeerConnections,
+  applySenderTier,
+  hasIntraoral = false,
+  hasMobile = false,
+  remotePausedFeeds,
+  remoteRequestedPauses,
+  remoteRecvLossPct = 0,
+  onTierChange,
+  onStageChange,
+  onRequestResumeFeed,
+  socket,
+}: UseBandwidthMonitorProps) {
   const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
-  const [localTier, setLocalTier] = useState<LowBandwidthTier>('optimal');
-  const [forcedTier, setForcedTier_] = useState<LowBandwidthTier | null>(null);
+  const [localStage, setLocalStage] = useState<NetworkStage>('optimal');
+  const [forcedStage, setForcedStage_] = useState<NetworkStage | null>(null);
   const [cpuStep, setCpuStep] = useState<CpuStep>(0);
+  const [resumedFeeds, setResumedFeeds] = useState<Set<VideoFeedType>>(() => new Set());
+  const [emergencyClearedAt, setEmergencyClearedAt] = useState<number | null>(null);
+
+  const coreFeed = useMemo(() => resolveCoreFeed({ hasIntraoral, hasMobile }), [hasIntraoral, hasMobile]);
+  const hasDedicatedExamCam = hasIntraoral || hasMobile;
+
   const cpuStateRef = useRef<CpuState>({ ...INITIAL_CPU_STATE });
-
-  const cbRef = useRef({ getPeerConnections, applySenderTier, onTierChange, socket });
-  cbRef.current = { getPeerConnections, applySenderTier, onTierChange, socket };
-
-  const tierStateRef = useRef<TierState>({ ...INITIAL_TIER_STATE });
-  const historyRef = useRef<PeerStatsSample[]>([]);
+  const stageStateRef = useRef<NetworkStageState>({ ...INITIAL_STAGE_STATE });
   const snapshotsRef = useRef<Map<string, StatsSnapshot>>(new Map());
-  const connectedTicksRef = useRef(0);
-  const forcedRef = useRef<LowBandwidthTier | null>(null);
-  const localTierRef = useRef<LowBandwidthTier>('optimal');
+  const forcedStageRef = useRef<NetworkStage | null>(null);
+  const localStageRef = useRef<NetworkStage>('optimal');
+  const handoverPendingRef = useRef(false);
+  const emergencyLossTicksRef = useRef(0);
   const lastTelemetryRef = useRef(0);
   const polling = useRef(false);
+  const remoteRecvLossRef = useRef(remoteRecvLossPct);
+  remoteRecvLossRef.current = remoteRecvLossPct;
 
-  // What our encoders run at: the manual override, else our own measured uplink tier.
-  const effectiveTier: LowBandwidthTier = forcedTier ?? localTier;
-  void remoteTier;
+  const cbRef = useRef({ getPeerConnections, applySenderTier, onTierChange, onStageChange, onRequestResumeFeed, socket });
+  cbRef.current = { getPeerConnections, applySenderTier, onTierChange, onStageChange, onRequestResumeFeed, socket };
 
-  // Apply encoder parameters whenever the effective tier changes (also covers remote + manual overrides)
+  const effectiveStage: NetworkStage = forcedStage ?? localStage;
+  const effectiveTier: LowBandwidthTier = stageToLegacyTier(effectiveStage);
+
+  const requestedPausesKey = (remoteRequestedPauses ?? []).join(',');
+  const resumedKey = Array.from(resumedFeeds).sort().join(',');
+
+  // Apply encoder parameters whenever stage, cpuStep, coreFeed, resumedFeeds, or remoteRequestedPauses changes
   useEffect(() => {
-    cbRef.current.applySenderTier?.(effectiveTier, cpuStep);
-  }, [effectiveTier, cpuStep]);
+    cbRef.current.applySenderTier?.(effectiveStage, cpuStep, {
+      coreFeed,
+      hasDedicatedExamCam,
+      resumedFeeds,
+      requestedPauses: remoteRequestedPauses ?? [],
+    });
+  }, [effectiveStage, cpuStep, coreFeed, hasDedicatedExamCam, resumedKey, requestedPausesKey, resumedFeeds, remoteRequestedPauses]);
 
-  const commitLocalTier = useCallback((tier: LowBandwidthTier) => {
-    if (tier === localTierRef.current) return;
-    localTierRef.current = tier;
-    setLocalTier(tier);
-    cbRef.current.onTierChange?.(tier);
+  const emitStageState = useCallback(
+    (stage: NetworkStage, maxInboundLoss = 0) => {
+      const tier = stageToLegacyTier(stage);
+      const localPaused = pausedFeedsForStage(stage, { coreFeed, hasDedicatedExamCam, resumedFeeds });
+      const requested: VideoFeedType[] = [];
+      if (stage === 'shed-2' || maxInboundLoss > 6) requested.push('senior-cam');
+      if (stage === 'survival') {
+        if (!requested.includes('senior-cam')) requested.push('senior-cam');
+        if (coreFeed !== 'mobile') requested.push('mobile');
+      }
+      cbRef.current.onTierChange?.(tier);
+      cbRef.current.onStageChange?.({
+        tier,
+        stage,
+        pausedFeeds: localPaused,
+        requestedPauses: requested,
+        coreFeed,
+        ...(maxInboundLoss > 0 ? { recvLoss: { inbound: maxInboundLoss } } : {}),
+      });
+    },
+    [coreFeed, hasDedicatedExamCam, resumedFeeds]
+  );
+
+  const commitLocalStage = useCallback(
+    (stage: NetworkStage, maxInboundLoss = 0) => {
+      if (stage === localStageRef.current) return;
+      localStageRef.current = stage;
+      setLocalStage(stage);
+      emitStageState(stage, maxInboundLoss);
+    },
+    [emitStageState]
+  );
+
+  const notifyNetworkHandover = useCallback(() => {
+    handoverPendingRef.current = true;
   }, []);
+
+  const resumeFeed = useCallback(
+    (feed: VideoFeedType) => {
+      setResumedFeeds((prev) => {
+        const next = new Set(prev);
+        next.add(feed);
+        return next;
+      });
+      cbRef.current.onRequestResumeFeed?.(feed);
+    },
+    []
+  );
 
   useEffect(() => {
     const tick = async () => {
@@ -129,23 +206,20 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
           return st === 'connected' || st === 'completed';
         });
 
-        // Forget snapshots of PCs that vanished
         const alive = new Set(peers.map((p) => p.peerId));
         snapshotsRef.current.forEach((_v, k) => {
           if (!alive.has(k)) snapshotsRef.current.delete(k);
         });
 
         if (peers.length === 0) {
-          connectedTicksRef.current = 0;
-          historyRef.current = [];
-          tierStateRef.current = { ...INITIAL_TIER_STATE };
+          stageStateRef.current = { ...INITIAL_STAGE_STATE };
           setMetrics((m) => (m === null ? m : null));
           cpuStateRef.current = { ...INITIAL_CPU_STATE };
           setCpuStep(0);
-          if (!forcedRef.current) commitLocalTier('optimal');
+          emergencyLossTicksRef.current = 0;
+          if (!forcedStageRef.current) commitLocalStage('optimal', 0);
           return;
         }
-        connectedTicksRef.current += 1;
 
         const parsed = await Promise.all(
           peers.map(async (p) => {
@@ -162,39 +236,61 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
         const merged = mergeSamples(parsed.filter((s): s is PeerStatsSample => s !== null));
         if (!merged) return;
 
-        const uplinkReliable = connectedTicksRef.current > UPLINK_WARMUP_TICKS && merged.sentKbps >= MIN_SENT_KBPS_FOR_UPLINK;
-        const sample: PeerStatsSample = { ...merged, availableUplinkKbps: uplinkReliable ? merged.availableUplinkKbps : null };
+        const now = Date.now();
+        const handoverReset = handoverPendingRef.current;
+        handoverPendingRef.current = false;
 
-        const result = computeTier(tierStateRef.current, sample, historyRef.current);
-        tierStateRef.current = result.state;
-        historyRef.current = result.history;
+        const nextStageState = computeNetworkStage(stageStateRef.current, merged, now, {
+          handoverReset,
+          remoteRecvLossPct: remoteRecvLossRef.current,
+        });
+        stageStateRef.current = nextStageState;
+
+        // Emergency safety valve: if manual Resume causes >10% loss on core for 6s, re-protect audio/intraoral
+        if (merged.lossPercent > EMERGENCY_LOSS_PCT) {
+          emergencyLossTicksRef.current += 1;
+          if (emergencyLossTicksRef.current >= EMERGENCY_LOSS_TICKS) {
+            emergencyLossTicksRef.current = 0;
+            setResumedFeeds((prev) => {
+              if (prev.size === 0) return prev;
+              setEmergencyClearedAt(now);
+              return new Set();
+            });
+          }
+        } else {
+          emergencyLossTicksRef.current = 0;
+        }
 
         const live: LiveMetrics = {
-          rttMs: roundOrNull(result.averaged?.rttMs ?? merged.rttMs),
-          packetLossPercent: Math.round((result.averaged?.lossPercent ?? merged.lossPercent) * 10) / 10,
-          uplinkKbps: roundOrNull(result.averaged?.uplinkKbps ?? null),
+          rttMs: roundOrNull(merged.rttMs),
+          packetLossPercent: Math.round(merged.lossPercent * 10) / 10,
+          uplinkKbps: roundOrNull(merged.availableUplinkKbps),
           sentKbps: merged.sentKbps,
           fps: merged.fps,
           qualityLimitationReason: merged.qualityLimitationReason,
         };
         setMetrics((prev) => (prev && sameMetrics(prev, live) ? prev : live));
+
         const cpuReason = parsed.some((x) => x?.cpuLimited) ? 'cpu' : merged.qualityLimitationReason === 'none' ? 'none' : 'other';
-        const cpuNext = nextCpuState(cpuStateRef.current, cpuReason, Date.now());
+        const cpuNext = nextCpuState(cpuStateRef.current, cpuReason, now);
         cpuStateRef.current = cpuNext;
         setCpuStep(cpuNext.step);
-        if (!forcedRef.current) commitLocalTier(result.state.tier);
 
-        const now = Date.now();
+        if (!forcedStageRef.current) commitLocalStage(nextStageState.stage, merged.maxInboundLossPercent ?? 0);
+
         const sock = cbRef.current.socket;
         if (sock?.connected && now - lastTelemetryRef.current >= QOS_TELEMETRY_MS) {
           lastTelemetryRef.current = now;
-          // The server's zod schema silently drops (and strikes) non-finite / out-of-range numbers
           const clamp = (v: number, max: number) => (Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : 0);
+          const activeSt = forcedStageRef.current ?? nextStageState.stage;
           const payload: QosTelemetryPayload = {
             rttMs: clamp(live.rttMs ?? 0, 1e6),
             packetLossPercent: clamp(live.packetLossPercent, 100),
             uplinkKbps: clamp(live.uplinkKbps ?? live.sentKbps, 1e7),
-            tier: forcedRef.current ?? result.state.tier,
+            tier: stageToLegacyTier(activeSt),
+            stage: activeSt,
+            shedCount: nextStageState.shedCount,
+            recoveryCount: nextStageState.recoveryCount,
             qualityLimitationReason: live.qualityLimitationReason,
             ...(live.fps !== null && Number.isFinite(live.fps) ? { fps: clamp(live.fps, 1000) } : {}),
           };
@@ -207,29 +303,38 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
 
     const id = setInterval(() => void tick(), STATS_POLL_MS);
     return () => clearInterval(id);
-  }, [commitLocalTier]);
+  }, [commitLocalStage]);
 
-  /** null clears the override and resumes automatic tiering. */
-  const setForcedTier = useCallback(
-    (tier: LowBandwidthTier | null) => {
-      forcedRef.current = tier;
-      setForcedTier_(tier);
-      if (tier) {
-        localTierRef.current = tier;
-        setLocalTier(tier);
-        cbRef.current.onTierChange?.(tier);
+  const setForcedStage = useCallback(
+    (stage: NetworkStage | null) => {
+      forcedStageRef.current = stage;
+      setForcedStage_(stage);
+      if (stage) {
+        localStageRef.current = stage;
+        setLocalStage(stage);
+        emitStageState(stage);
       } else {
-        tierStateRef.current = { ...INITIAL_TIER_STATE };
-        historyRef.current = [];
-        localTierRef.current = 'optimal';
-        setLocalTier('optimal');
-        cbRef.current.onTierChange?.('optimal');
+        stageStateRef.current = { ...INITIAL_STAGE_STATE };
+        localStageRef.current = 'optimal';
+        setLocalStage('optimal');
+        setResumedFeeds(new Set());
+        emitStageState('optimal');
       }
     },
-    []
+    [emitStageState]
   );
 
-  const toggleForcedLowBandwidth = useCallback(() => setForcedTier(forcedRef.current ? null : 'critical'), [setForcedTier]);
+  const setForcedTier = useCallback(
+    (tier: LowBandwidthTier | null) => {
+      setForcedStage(tier ? legacyTierToStage(tier) : null);
+    },
+    [setForcedStage]
+  );
+
+  const toggleForcedLowBandwidth = useCallback(
+    () => setForcedStage(forcedStageRef.current ? null : 'survival'),
+    [setForcedStage]
+  );
 
   const stats: NetworkHealthStats = useMemo(
     () =>
@@ -238,32 +343,51 @@ export function useBandwidthMonitor({ getPeerConnections, applySenderTier, remot
             rttMs: metrics.rttMs ?? 0,
             packetLossPercent: metrics.packetLossPercent,
             currentUplinkKbps: metrics.uplinkKbps ?? metrics.sentKbps,
-            activeTier: forcedTier ?? localTier,
-            forcedLowBandwidth: forcedTier !== null,
+            activeTier: effectiveTier,
+            activeStage: effectiveStage,
+            coreFeed,
+            forcedLowBandwidth: forcedStage !== null,
           }
-        : { ...DEFAULT_STATS, activeTier: forcedTier ?? localTier, forcedLowBandwidth: forcedTier !== null },
-    [metrics, forcedTier, localTier]
+        : {
+            ...DEFAULT_STATS,
+            activeTier: effectiveTier,
+            activeStage: effectiveStage,
+            coreFeed,
+            forcedLowBandwidth: forcedStage !== null,
+          },
+    [metrics, effectiveTier, effectiveStage, coreFeed, forcedStage]
   );
 
-  /** Per-feed "Paused for bandwidth" flags. No profile pauses a feed any more (weak tiers shrink faces instead). */
-  const pausedFeeds: Record<VideoFeedType, boolean> = useMemo(() => pausedFeedsForTier(effectiveTier), [effectiveTier]);
+  const pausedFeeds: Record<VideoFeedType, boolean> = useMemo(() => {
+    const local = pausedFeedsForStage(effectiveStage, { coreFeed, hasDedicatedExamCam, resumedFeeds });
+    return {
+      intraoral: false, // Protected Core is never bandwidth-paused
+      webcam: local.webcam || (Boolean(remotePausedFeeds?.webcam) && !resumedFeeds.has('webcam')),
+      'senior-cam': local['senior-cam'] || (Boolean(remotePausedFeeds?.['senior-cam']) && !resumedFeeds.has('senior-cam')),
+      mobile: coreFeed === 'mobile' ? false : local.mobile || (Boolean(remotePausedFeeds?.mobile) && !resumedFeeds.has('mobile')),
+    };
+  }, [effectiveStage, coreFeed, hasDedicatedExamCam, resumedFeeds, remotePausedFeeds]);
 
   return {
-    /** Legacy shape for LowBandwidthBanner; zeros while `metrics` is null */
     stats,
-    /** null when no peer connection is connected: show "no data" instead of numbers */
     metrics,
-    /** Tier measured/forced on this side */
-    activeTier: forcedTier ?? localTier,
-    /** What the encoders actually run at (forced override, else the locally measured tier) */
+    activeTier: effectiveTier,
     effectiveTier,
-    /** CPU-adaptive step currently applied on top of the tier (0 = none) */
+    activeStage: effectiveStage,
+    coreFeed,
     cpuStep,
-    forcedTier,
+    forcedTier: forcedStage ? stageToLegacyTier(forcedStage) : null,
+    forcedStage,
     setForcedTier,
+    setForcedStage,
     toggleForcedLowBandwidth,
     pausedFeeds,
-    /** Alias kept for old call sites */
+    resumedFeeds,
+    resumeFeed,
+    emergencyClearedAt,
+    notifyNetworkHandover,
+    shedCount: stageStateRef.current.shedCount,
+    recoveryCount: stageStateRef.current.recoveryCount,
     applyTierToTracks: applySenderTier,
   };
 }

@@ -1,8 +1,16 @@
 'use strict';
 
 const TIERS = ['optimal', 'moderate', 'critical'];
+const STAGES = ['optimal', 'balanced', 'shed-1', 'shed-2', 'survival'];
+const STAGE_RANK = { optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 };
 const RING = 512; // rtt samples kept per participant for the p95 estimate
 const MAX_GAP_MS = 30_000; // never credit more than this to a tier between two samples
+
+function legacyStageFromTier(tier) {
+  if (tier === 'moderate') return 'balanced';
+  if (tier === 'critical') return 'survival';
+  return 'optimal';
+}
 
 function percentile(sorted, p) {
   if (!sorted.length) return null;
@@ -29,7 +37,22 @@ function createQosAggregator({ maxRooms = 500, maxParticipantsPerRoom = 16, now 
     let a = room.get(pid);
     if (!a) {
       if (room.size >= maxParticipantsPerRoom) return false;
-      a = { role, count: 0, rttSum: 0, lossSum: 0, upSum: 0, ring: [], ringPos: 0, tierMs: { optimal: 0, moderate: 0, critical: 0 }, lastTs: null, lastTier: null };
+      a = {
+        role,
+        count: 0,
+        rttSum: 0,
+        lossSum: 0,
+        upSum: 0,
+        ring: [],
+        ringPos: 0,
+        tierMs: { optimal: 0, moderate: 0, critical: 0 },
+        stageMs: { optimal: 0, balanced: 0, 'shed-1': 0, 'shed-2': 0, survival: 0 },
+        shedCount: 0,
+        recoveryCount: 0,
+        lastTs: null,
+        lastTier: null,
+        lastStage: null,
+      };
       room.set(pid, a);
     }
     a.role = role;
@@ -42,9 +65,14 @@ function createQosAggregator({ maxRooms = 500, maxParticipantsPerRoom = 16, now 
       a.ring[a.ringPos] = sample.rttMs;
       a.ringPos = (a.ringPos + 1) % RING;
     }
+    const stage = sample.stage && STAGE_RANK[sample.stage] !== undefined ? sample.stage : legacyStageFromTier(sample.tier);
     if (a.lastTs !== null && a.lastTier) a.tierMs[a.lastTier] += Math.min(Math.max(0, ts - a.lastTs), MAX_GAP_MS);
+    if (a.lastTs !== null && a.lastStage) a.stageMs[a.lastStage] += Math.min(Math.max(0, ts - a.lastTs), MAX_GAP_MS);
+    if (a.lastStage && STAGE_RANK[stage] > STAGE_RANK[a.lastStage] && STAGE_RANK[stage] >= 2) a.shedCount += 1;
+    else if (a.lastStage && STAGE_RANK[stage] < STAGE_RANK[a.lastStage]) a.recoveryCount += 1;
     a.lastTs = ts;
     a.lastTier = sample.tier;
+    a.lastStage = stage;
     return true;
   }
 
@@ -52,6 +80,8 @@ function createQosAggregator({ maxRooms = 500, maxParticipantsPerRoom = 16, now 
     const sorted = [...a.ring].sort((x, y) => x - y);
     const tiers = {};
     for (const t of TIERS) tiers[t] = Math.round(a.tierMs[t] / 1000);
+    const stages = {};
+    for (const s of STAGES) stages[s] = Math.round(a.stageMs[s] / 1000);
     return {
       role: a.role,
       samples: a.count,
@@ -60,6 +90,9 @@ function createQosAggregator({ maxRooms = 500, maxParticipantsPerRoom = 16, now 
       avgLossPercent: a.count ? Math.round((a.lossSum / a.count) * 100) / 100 : null,
       avgUplinkKbps: a.count ? Math.round(a.upSum / a.count) : null,
       timeInTierSeconds: tiers,
+      timeInStageSeconds: stages,
+      shedCount: a.shedCount,
+      recoveryCount: a.recoveryCount,
     };
   }
 

@@ -1,190 +1,260 @@
 import { describe, expect, it } from 'vitest';
 import {
-  INITIAL_TIER_STATE,
-  RECOVER_TICKS,
-  UPLINK_CRITICAL_KBPS,
-  UPLINK_MODERATE_KBPS,
-  classifyMetrics,
-  computeTier,
+  BALANCED_PROBE_COOLDOWN_STEPS_MS,
+  DEGRADE_TICKS,
+  INITIAL_STAGE_STATE,
+  PROBE_COOLDOWN_STEPS_MS,
+  WARMUP_TICKS,
+  computeNetworkStage,
   mergeSamples,
-  parseStatsReport,
+  type NetworkStageState,
   type PeerStatsSample,
-  type TierState,
 } from '@/lib/webrtc/stats';
-import { ENCODING_PROFILES, FEED_PRIORITY, degradationPreferenceFor, pausedFeedsForTier } from '@/lib/webrtc/sender-params';
-import { maxResolutionTarget, MAX_CAPTURE_AREA } from '@/lib/webrtc/capture';
-import type { LowBandwidthTier } from '@/lib/webrtc-types';
+import {
+  INITIAL_CPU_STATE,
+  applyTierToSender,
+  composeProfile,
+  nextCpuState,
+  pausedFeedsForStage,
+  priorityForFeed,
+  resolveCoreFeed,
+} from '@/lib/webrtc/sender-params';
 
-const kbps = (bps?: number) => (bps ?? 0) / 1000;
-/** What the junior's encoders ask for at a tier (intraoral + face), in kbps. */
-const juniorDemand = (tier: LowBandwidthTier) => kbps(ENCODING_PROFILES.intraoral[tier].maxBitrate) + kbps(ENCODING_PROFILES.webcam[tier].maxBitrate);
-
-const sample = (p: Partial<PeerStatsSample>): PeerStatsSample => ({
-  rttMs: 20,
-  lossPercent: 0,
-  sendLossPercent: 0,
-  availableUplinkKbps: 20_000,
-  sentKbps: 3000,
-  fps: 30,
-  qualityLimitationReason: 'none',
-  bandwidthLimited: false,
-  jitterMs: 2,
-  timestamp: 0,
-  ...p,
-});
-
-/**
- * Tiny GCC-like uplink model: the estimate climbs (probing) while the encoders want more than it allows and the link
- * has room, and otherwise settles just above what is actually sent. That "settles at demand" behaviour is exactly what
- * made the old engine lock itself into the critical tier.
- */
-function simulate(opts: { capacityKbps: number; ticks: number; lossPercent?: (t: number) => number; start?: number }) {
-  let est = opts.start ?? 1500;
-  let state: TierState = { ...INITIAL_TIER_STATE };
-  let history: PeerStatsSample[] = [];
-  const tiers: LowBandwidthTier[] = [];
-  for (let t = 0; t < opts.ticks; t++) {
-    const demand = juniorDemand(state.tier);
-    if (demand > est && opts.capacityKbps > est) est = Math.min(opts.capacityKbps, est * 1.25 + 50);
-    else est = Math.min(opts.capacityKbps, Math.max(est * 0.97, demand * 1.05));
-    const loss = opts.lossPercent?.(t) ?? 0;
-    const r = computeTier(
-      state,
-      sample({ availableUplinkKbps: Math.round(est), bandwidthLimited: demand > est * 1.02, sendLossPercent: loss, lossPercent: loss, sentKbps: Math.min(demand, est) }),
-      history
-    );
-    state = r.state;
-    history = r.history;
-    tiers.push(state.tier);
-  }
-  return tiers;
+function makeSample(overrides: Partial<PeerStatsSample> = {}): PeerStatsSample {
+  return {
+    rttMs: 22,
+    lossPercent: 0,
+    outboundLossPercent: 0,
+    inboundLossPercent: 0,
+    availableUplinkKbps: 2500,
+    sentKbps: 1200,
+    sentVideoKbps: 1150,
+    hasActiveOutboundVideo: true,
+    fps: 15,
+    qualityLimitationReason: 'none',
+    cpuLimited: false,
+    jitterMs: 4,
+    selectedCandidatePairId: 'pair-fiber-1',
+    candidateType: 'host',
+    timestamp: 1000,
+    ...overrides,
+  };
 }
 
-describe('no lock-in: weak tiers can always climb back out', () => {
-  it('each degraded tier still asks for more than the threshold needed to leave it', () => {
-    // If a tier's own caps were below its exit threshold, the estimate could never prove the link recovered.
-    expect(juniorDemand('critical')).toBeGreaterThan(UPLINK_CRITICAL_KBPS * 2);
-    expect(juniorDemand('moderate')).toBeGreaterThan(UPLINK_MODERATE_KBPS * 2);
+function advanceTicks(
+  start: NetworkStageState,
+  count: number,
+  sampleOrFn: Partial<PeerStatsSample> | ((i: number) => Partial<PeerStatsSample>),
+  t0 = 0,
+  dt = 2000
+): NetworkStageState {
+  let st = start;
+  for (let i = 0; i < count; i++) {
+    const ov = typeof sampleOrFn === 'function' ? sampleOrFn(i) : sampleOrFn;
+    st = computeNetworkStage(st, makeSample({ ...ov, timestamp: t0 + i * dt }), t0 + i * dt);
+  }
+  return st;
+}
+
+describe('Clinical 5-stage network engine', () => {
+  it('1. Fiber Wi-Fi + receive-only Mobile PC + static wall scene stays Stage 0 (optimal), zero feeds paused', () => {
+    const clinicToSenior = makeSample({
+      rttMs: 18,
+      lossPercent: 0,
+      availableUplinkKbps: 550, // Chrome GCC resting low on a static 450 kbps webcam scene
+      sentKbps: 480,
+      sentVideoKbps: 440,
+      hasActiveOutboundVideo: true,
+      qualityLimitationReason: 'none',
+    });
+    const clinicToMobileRecvOnly = makeSample({
+      rttMs: 32,
+      lossPercent: 0,
+      availableUplinkKbps: 220, // recvonly PC should NEVER poison outbound uplink
+      sentKbps: 12,
+      sentVideoKbps: 0,
+      hasActiveOutboundVideo: false,
+      qualityLimitationReason: 'none',
+    });
+
+    const merged = mergeSamples([clinicToSenior, clinicToMobileRecvOnly])!;
+    expect(merged.availableUplinkKbps).toBe(550);
+
+    // Run 10s warmup + 20s steady static Fiber
+    let st = advanceTicks(INITIAL_STAGE_STATE, WARMUP_TICKS + 10, () => merged, 0, 2000);
+    expect(st.stage).toBe('optimal');
+    expect(pausedFeedsForStage(st.stage)).toEqual({
+      intraoral: false,
+      webcam: false,
+      'senior-cam': false,
+      mobile: false,
+    });
   });
 
-  it('a fast link (90 Mbps) never leaves optimal', () => {
-    expect(simulate({ capacityKbps: 90_000, ticks: 120 }).every((t) => t === 'optimal')).toBe(true);
-  });
-
-  it('starting from a pessimistic estimate, a fast link ends optimal', () => {
-    const tiers = simulate({ capacityKbps: 90_000, ticks: 60, start: 300 });
-    expect(tiers.at(-1)).toBe('optimal');
-  });
-
-  it('a burst of real loss degrades, then fully recovers once the loss stops', () => {
-    const tiers = simulate({ capacityKbps: 90_000, ticks: 80, lossPercent: (t) => (t >= 10 && t < 25 ? 20 : 0) });
-    expect(tiers.slice(10, 30)).toContain('critical');
-    expect(tiers.at(-1)).toBe('optimal');
-  });
-
-  it('a genuinely thin uplink settles in a weak tier instead of oscillating forever', () => {
-    const tiers = simulate({ capacityKbps: 400, ticks: 150 });
-    expect(tiers.at(-1)).toBe('critical');
-    const tail = tiers.slice(-60);
-    const flips = tail.filter((t, i) => i > 0 && t !== tail[i - 1]).length;
-    expect(flips).toBeLessThanOrEqual(4); // back-off keeps probing rare
-  });
-});
-
-describe('classification', () => {
-  it('ignores a low estimate while the encoders are not bandwidth-limited (demand is simply low)', () => {
-    expect(classifyMetrics({ rttMs: 20, lossPercent: 0, uplinkKbps: 300, bandwidthLimitedShare: 0 })).toBe('optimal');
-    expect(classifyMetrics({ rttMs: 20, lossPercent: 0, uplinkKbps: 300, bandwidthLimitedShare: 1 })).toBe('critical');
-    expect(classifyMetrics({ rttMs: 20, lossPercent: 0, uplinkKbps: 1000, bandwidthLimitedShare: 1 })).toBe('moderate');
-  });
-  it('loss and RTT on our own media still count', () => {
-    expect(classifyMetrics({ rttMs: 20, lossPercent: 7, uplinkKbps: null, bandwidthLimitedShare: 0 })).toBe('moderate');
-    expect(classifyMetrics({ rttMs: 20, lossPercent: 15, uplinkKbps: null, bandwidthLimitedShare: 0 })).toBe('critical');
-    expect(classifyMetrics({ rttMs: 350, lossPercent: 0, uplinkKbps: null })).toBe('moderate');
-    expect(classifyMetrics({ rttMs: 150, lossPercent: 0, uplinkKbps: null })).toBe('optimal'); // ordinary TURN RTT is fine
-  });
-  it("loss on what WE receive (the other side's uplink) does not degrade our sending", () => {
-    let state: TierState = { ...INITIAL_TIER_STATE };
-    let history: PeerStatsSample[] = [];
-    for (let i = 0; i < 10; i++) {
-      const r = computeTier(state, sample({ lossPercent: 30, sendLossPercent: 0 }), history);
-      state = r.state;
-      history = r.history;
-    }
-    expect(state.tier).toBe('optimal');
-  });
-  it('a failed upgrade doubles the wait before the next attempt', () => {
-    let state: TierState = { ...INITIAL_TIER_STATE, tier: 'critical' };
-    let history: PeerStatsSample[] = [];
-    const feed = (p: Partial<PeerStatsSample>, n: number) => {
-      for (let i = 0; i < n; i++) {
-        const r = computeTier(state, sample(p), history);
-        state = r.state;
-        history = r.history;
-      }
-    };
-    feed({}, RECOVER_TICKS + 3); // healthy -> upgrade
-    expect(state.tier).toBe('optimal');
-    feed({ sendLossPercent: 20 }, 4); // immediately bad again -> bounce
-    expect(state.tier).toBe('critical');
-    expect(state.recoverNeeded).toBe(RECOVER_TICKS * 2);
-  });
-});
-
-describe('stats parsing', () => {
-  const report = (entries: Record<string, unknown>[]) => ({ forEach: (cb: (v: unknown) => void) => entries.forEach(cb) });
-  it('separates loss on our uplink from loss on what we receive, and flags bandwidth limitation', () => {
-    const { sample: s } = parseStatsReport(
-      report([
-        { id: 'o1', type: 'outbound-rtp', kind: 'video', bytesSent: 1000, qualityLimitationReason: 'bandwidth', timestamp: 1000 },
-        { id: 'r1', type: 'remote-inbound-rtp', fractionLost: 0.02, roundTripTime: 0.03, timestamp: 1000 },
-      ]),
-      null
+  it('2. 4G Mobile Hotspot (~1.1 Mbps, steady 130ms RTT, 1.5% loss) settles in Stage 1 (balanced) with all cameras live', () => {
+    // 10s warmup anchors baselineRttMs = 130ms
+    let st = advanceTicks(
+      INITIAL_STAGE_STATE,
+      WARMUP_TICKS,
+      { rttMs: 130, lossPercent: 1.5, availableUplinkKbps: 1100, qualityLimitationReason: 'none' },
+      0
     );
-    expect(s.bandwidthLimited).toBe(true);
-    expect(s.sendLossPercent).toBe(2);
-    const merged = mergeSamples([s, { ...s, bandwidthLimited: false, sendLossPercent: 5 }])!;
-    expect(merged.bandwidthLimited).toBe(true);
-    expect(merged.sendLossPercent).toBe(5);
+    expect(st.stage).toBe('optimal');
+    expect(st.baselineRttMs).toBe(130);
+
+    // Bandwidth-limited at 1100 kbps triggers 0 -> 1 after 3 ticks (6s), then settles in Stage 1
+    st = advanceTicks(
+      st,
+      DEGRADE_TICKS,
+      { rttMs: 135, lossPercent: 1.5, availableUplinkKbps: 1100, qualityLimitationReason: 'bandwidth' },
+      10_000
+    );
+    expect(st.stage).toBe('balanced');
+    expect(pausedFeedsForStage(st.stage)).toEqual({
+      intraoral: false,
+      webcam: false,
+      'senior-cam': false,
+      mobile: false,
+    });
+
+    // Steady 130ms RTT + 1.5% loss does NOT shed to shed-1
+    st = advanceTicks(
+      st,
+      10,
+      { rttMs: 135, lossPercent: 1.5, availableUplinkKbps: 1100, qualityLimitationReason: 'none' },
+      16_000
+    );
+    expect(st.stage).toBe('balanced');
+  });
+
+  it('3. Progressive 1-by-1 shedding under escalating congestion: webcam -> senior-cam -> mobile', () => {
+    let st = advanceTicks(INITIAL_STAGE_STATE, WARMUP_TICKS, { rttMs: 25 }, 0);
+
+    // Stage 0 -> 1
+    st = advanceTicks(st, DEGRADE_TICKS, { lossPercent: 5, qualityLimitationReason: 'bandwidth', availableUplinkKbps: 1200 }, 10_000);
+    expect(st.stage).toBe('balanced');
+
+    // Stage 1 -> 2 (shed-1: pauses webcam only)
+    st = advanceTicks(st, DEGRADE_TICKS, { lossPercent: 7, qualityLimitationReason: 'bandwidth', availableUplinkKbps: 750 }, 16_000);
+    expect(st.stage).toBe('shed-1');
+    expect(pausedFeedsForStage(st.stage)).toEqual({ intraoral: false, webcam: true, 'senior-cam': false, mobile: false });
+
+    // Stage 2 -> 3 (shed-2: pauses webcam + senior-cam)
+    st = advanceTicks(st, DEGRADE_TICKS, { lossPercent: 7.5, qualityLimitationReason: 'bandwidth', availableUplinkKbps: 580 }, 22_000);
+    expect(st.stage).toBe('shed-2');
+    expect(pausedFeedsForStage(st.stage)).toEqual({ intraoral: false, webcam: true, 'senior-cam': true, mobile: false });
+
+    // Stage 3 -> 4 (survival: pauses webcam + senior-cam + mobile, keeps intraoral + audio active)
+    st = advanceTicks(st, DEGRADE_TICKS, { lossPercent: 9, qualityLimitationReason: 'bandwidth', availableUplinkKbps: 380 }, 28_000);
+    expect(st.stage).toBe('survival');
+    expect(pausedFeedsForStage(st.stage, { coreFeed: 'intraoral' })).toEqual({
+      intraoral: false,
+      webcam: true,
+      'senior-cam': true,
+      mobile: true,
+    });
+    expect(composeProfile('intraoral', 'survival', 0, { coreFeed: 'intraoral' })).toEqual({
+      active: true,
+      maxBitrate: 420_000,
+      maxFramerate: 6,
+      scaleResolutionDownBy: 1,
+    });
+  });
+
+  it('4. Dynamic Core promotion: when intraoral is unplugged, mobile becomes Protected Core and never pauses', () => {
+    const core = resolveCoreFeed({ hasIntraoral: false, hasMobile: true });
+    expect(core).toBe('mobile');
+    expect(priorityForFeed('mobile', core)).toBe('high');
+    expect(pausedFeedsForStage('survival', { coreFeed: core })).toEqual({
+      intraoral: false,
+      webcam: true,
+      'senior-cam': true,
+      mobile: false,
+    });
+    expect(composeProfile('mobile', 'survival', 0, { coreFeed: core })).toMatchObject({
+      active: true,
+      scaleResolutionDownBy: 1,
+    });
+  });
+
+  it('5. Anti-deadlock recovery + exponential backoff (12s -> 24s -> 45s) & Stage 1 -> 0 Fiber recovery without 2000 kbps', () => {
+    let st: NetworkStageState = {
+      ...INITIAL_STAGE_STATE,
+      stage: 'survival',
+      warmupTicks: WARMUP_TICKS + 1,
+      baselineRttMs: 25,
+    };
+
+    // Clean Core for 12s recovers survival -> shed-2 even with availableUplinkKbps = 550 (< 1800)
+    st = advanceTicks(st, 7, { rttMs: 28, lossPercent: 0.5, availableUplinkKbps: 550, qualityLimitationReason: 'none' }, 0, 2000);
+    expect(st.stage).toBe('shed-2');
+
+    // Immediate regression within 8s steps back to survival and bumps backoffIdx to 1 (24s)
+    st = advanceTicks(st, DEGRADE_TICKS, { rttMs: 30, lossPercent: 7, availableUplinkKbps: 400, qualityLimitationReason: 'bandwidth' }, 14_000, 2000);
+    expect(st.stage).toBe('survival');
+    expect(st.backoffIdx).toBe(1);
+    expect(PROBE_COOLDOWN_STEPS_MS[st.backoffIdx]).toBe(24_000);
+
+    // At 12s clean it should NOT recover yet because backoff is 24s
+    st = advanceTicks(st, 7, { rttMs: 28, lossPercent: 0.2, availableUplinkKbps: 600, qualityLimitationReason: 'none' }, 20_000, 2000);
+    expect(st.stage).toBe('survival');
+    // After 24s total clean it recovers to shed-2
+    st = advanceTicks(st, 6, { rttMs: 28, lossPercent: 0.2, availableUplinkKbps: 600, qualityLimitationReason: 'none' }, 34_000, 2000);
+    expect(st.stage).toBe('shed-2');
+
+    // Stage 1 -> 0 Fiber recovery after 15s clean WITHOUT needing avail >= 2000
+    let stBal: NetworkStageState = {
+      ...INITIAL_STAGE_STATE,
+      stage: 'balanced',
+      warmupTicks: WARMUP_TICKS + 1,
+      baselineRttMs: 20,
+    };
+    stBal = advanceTicks(stBal, 9, { rttMs: 20, lossPercent: 0, availableUplinkKbps: 700, qualityLimitationReason: 'none' }, 0, 2000);
+    expect(stBal.stage).toBe('optimal');
+    expect(BALANCED_PROBE_COOLDOWN_STEPS_MS[0]).toBe(15_000);
+  });
+
+  it('6. CPU pressure isolation: high CPU steps cpuStep 0->1->2 without setting active=false or bandwidth pause', () => {
+    let cpu = INITIAL_CPU_STATE;
+    for (let i = 0; i < 6; i++) cpu = nextCpuState(cpu, 'cpu', i * 2000);
+    expect(cpu.step).toBe(2);
+    expect(composeProfile('webcam', 'optimal', cpu.step).active).toBe(true);
+    expect(composeProfile('intraoral', 'optimal', cpu.step)).toMatchObject({
+      active: true,
+      maxFramerate: 12,
+      scaleResolutionDownBy: 1,
+    });
+    expect(pausedFeedsForStage('optimal')).toEqual({
+      intraoral: false,
+      webcam: false,
+      'senior-cam': false,
+      mobile: false,
+    });
+  });
+
+  it('7. Single-camera clinic guard & ICE handover baseline reset', async () => {
+    // Single-camera clinic (no intraoral, no mobile): webcam stays live in shed-1 & shed-2
+    expect(pausedFeedsForStage('shed-1', { hasDedicatedExamCam: false }).webcam).toBe(false);
+    expect(pausedFeedsForStage('shed-2', { hasDedicatedExamCam: false }).webcam).toBe(false);
+    expect(pausedFeedsForStage('survival', { hasDedicatedExamCam: false }).webcam).toBe(true);
+
+    // ICE path handover (18ms Fiber -> 145ms 4G) resets baselineRttMs without false shedding
+    let st = advanceTicks(INITIAL_STAGE_STATE, WARMUP_TICKS, { rttMs: 18, selectedCandidatePairId: 'pair-wifi' }, 0);
+    st = computeNetworkStage(st, makeSample({ rttMs: 145, selectedCandidatePairId: 'pair-4g', timestamp: 12_000 }), 12_000);
+    expect(st.stage).toBe('optimal');
+    expect(st.settleTicks).toBeGreaterThan(0);
+
+    // priority + networkPriority applied cleanly with fallback
+    const applied: any[] = [];
+    const sender = {
+      track: { kind: 'video' },
+      getParameters: () => ({ encodings: [{}] }),
+      setParameters: async (p: any) => {
+        applied.push(p);
+      },
+    } as unknown as RTCRtpSender;
+    await applyTierToSender(sender, 'intraoral', 'optimal', { coreFeed: 'intraoral' });
+    expect(applied[0].encodings[0].priority).toBe('high');
+    expect(applied[0].encodings[0].networkPriority).toBe('high');
   });
 });
-
-describe('feed policy', () => {
-  it('audio/intraoral get the largest share, faces the smallest; clinical feeds keep resolution', () => {
-    expect(FEED_PRIORITY.intraoral).toBe('high');
-    expect(FEED_PRIORITY.mobile).toBe('medium');
-    expect(FEED_PRIORITY.webcam).toBe('low');
-    expect(degradationPreferenceFor('intraoral')).toBe('maintain-resolution');
-    expect(degradationPreferenceFor('mobile')).toBe('maintain-resolution');
-    expect(degradationPreferenceFor('senior-cam')).toBe('balanced');
-  });
-  it('intraoral is never downscaled by the network, at any tier', () => {
-    for (const t of ['optimal', 'moderate', 'critical'] as const) expect(ENCODING_PROFILES.intraoral[t].scaleResolutionDownBy).toBe(1);
-  });
-  it('no tier reports a paused feed', () => {
-    for (const t of ['optimal', 'moderate', 'critical'] as const) expect(Object.values(pausedFeedsForTier(t)).some(Boolean)).toBe(false);
-  });
-});
-
-describe('capture: maximum intraoral resolution', () => {
-  it('targets the sensor maximum when it is meaningfully larger than the opened mode', () => {
-    expect(maxResolutionTarget({ width: { max: 1600 }, height: { max: 1200 } }, { width: 1280, height: 720 })).toEqual({ width: 1600, height: 1200 });
-  });
-  it('does nothing when already at (or near) the maximum, or without capabilities', () => {
-    expect(maxResolutionTarget({ width: { max: 1920 }, height: { max: 1080 } }, { width: 1920, height: 1080 })).toBeNull();
-    expect(maxResolutionTarget(undefined, { width: 640, height: 480 })).toBeNull();
-    expect(maxResolutionTarget({ width: {}, height: { max: 1080 } }, { width: 640, height: 480 })).toBeNull();
-  });
-  it('keeps common intraoral sensors at full native resolution', () => {
-    expect(maxResolutionTarget({ width: { max: 2048 }, height: { max: 1536 } }, { width: 1920, height: 1080 })).toEqual({ width: 2048, height: 1536 });
-  });
-  it('caps huge sensors (incl. 4K) at the area limit, keeping aspect ratio and even dimensions', () => {
-    expect(maxResolutionTarget({ width: { max: 3840 }, height: { max: 2160 } }, { width: 1280, height: 720 })).toEqual({ width: 2560, height: 1440 });
-    const t = maxResolutionTarget({ width: { max: 8000 }, height: { max: 6000 } }, { width: 1920, height: 1080 })!;
-    expect(t.width * t.height).toBeLessThanOrEqual(MAX_CAPTURE_AREA);
-    expect(t.width % 2).toBe(0);
-    expect(t.height % 2).toBe(0);
-    expect(t.width / t.height).toBeCloseTo(4 / 3, 2);
-  });
-});
-

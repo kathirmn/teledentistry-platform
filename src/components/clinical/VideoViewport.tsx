@@ -37,6 +37,8 @@ export interface VideoViewportProps {
   externalStrokes?: TelestrationStroke[];
   /** Explicit pause reason from the page/dashboard. Takes precedence over detected track state. */
   pausedReason?: FeedPauseReason | null;
+  /** Manual override callback when paused for bandwidth. */
+  onResumeBandwidthPause?: () => void;
   /** @deprecated use pausedReason='bandwidth' */
   isPausedForBandwidth?: boolean;
   /** @deprecated use pausedReason='os-background' */
@@ -92,6 +94,7 @@ function VideoViewportImpl({
   onBroadcastStroke,
   externalStrokes = NO_STROKES,
   pausedReason = null,
+  onResumeBandwidthPause,
   isPausedForBandwidth = false,
   isPausedByOS = false,
   isSpeaking = false,
@@ -277,7 +280,7 @@ function VideoViewportImpl({
   const chipState: { text: string; dot: string } = hasActiveStream
     ? { text: 'LIVE', dot: 'bg-emerald-400 motion-safe:animate-pulse' }
     : fallback === 'bandwidth'
-    ? { text: 'Paused · BW', dot: 'bg-amber-400' }
+    ? { text: 'Protected pause', dot: 'bg-slate-400' }
     : fallback === 'os-background'
     ? { text: 'Paused · phone', dot: 'bg-amber-400' }
     : fallback === 'reconnecting'
@@ -337,11 +340,22 @@ function VideoViewportImpl({
               <p className="text-xs text-slate-400 mt-0.5">The phone switched apps or locked. Video resumes when it returns.</p>
             </>
           ) : fallback === 'bandwidth' ? (
-            <>
-              <AlertCircle className="w-10 h-10 mb-2 text-amber-400 motion-safe:animate-pulse" aria-hidden="true" />
-              <p className="text-sm font-bold uppercase tracking-wider text-amber-300">Paused for bandwidth</p>
-              <p className="text-xs text-slate-400 mt-0.5">Throttled to protect clinical audio. Resumes automatically.</p>
-            </>
+            <div className="flex flex-col items-center gap-2 max-w-[260px]">
+              <p className="text-xs font-semibold text-fg">Paused to protect intraoral &amp; audio</p>
+              <p className="text-[11px] text-fg-muted leading-snug">Automatically resumes when link headroom returns.</p>
+              {onResumeBandwidthPause && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onResumeBandwidthPause();
+                  }}
+                  className="mt-1 px-3 py-1.5 rounded-lg bg-elevated hover:bg-surface border border-line text-xs font-semibold text-fg transition cursor-pointer"
+                >
+                  Resume
+                </button>
+              )}
+            </div>
           ) : fallback === 'reconnecting' ? (
             <>
               <Loader2 className="w-10 h-10 mb-2 text-amber-400 motion-safe:animate-spin" aria-hidden="true" />

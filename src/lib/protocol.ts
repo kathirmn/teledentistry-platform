@@ -3,7 +3,7 @@
  * The server (CommonJS, server/*.js) mirrors these shapes with Zod schemas in server/validation.js.
  * Any change here MUST be reflected there.
  */
-import type { ParticipantRole, VideoFeedType } from './webrtc-types';
+import type { CoreFeedType, LowBandwidthTier, NetworkStage, ParticipantRole, VideoFeedType } from './webrtc-types';
 
 // ---------------------------------------------------------------------------
 // Room access tokens (issued + verified ONLY by the server, HS256 JWT via `jose`)
@@ -108,8 +108,21 @@ export interface QosTelemetryPayload {
   packetLossPercent: number;
   uplinkKbps: number;
   tier: 'optimal' | 'moderate' | 'critical';
+  stage?: NetworkStage;
+  shedCount?: number;
+  recoveryCount?: number;
   qualityLimitationReason?: string;
   fps?: number;
+}
+
+export interface LowBandwidthStatePayload {
+  tier: LowBandwidthTier;
+  stage?: NetworkStage;
+  pausedFeeds?: Partial<Record<VideoFeedType, boolean>>;
+  requestedPauses?: VideoFeedType[];
+  coreFeed?: CoreFeedType;
+  recvLoss?: Record<string, number>;
+  resumeFeed?: VideoFeedType;
 }
 
 /** Client -> server events (all payloads validated server-side, server stamps sender identity). */

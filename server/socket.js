@@ -214,7 +214,7 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
 
     function scheduleIce(ttlSeconds) {
       clearTimeout(iceTimer);
-      const delayMs = Math.max(30_000, Math.floor(ttlSeconds * 0.8 * 1000));
+      const delayMs = Math.max(30_000, Math.floor(ttlSeconds * 0.75 * 1000));
       iceTimer = setTimeout(async () => {
         if (!session) return;
         try {
@@ -415,7 +415,20 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
       d.authorRole = s.role;
       toRoom(s).emit('freeze-annotation-update', d);
     });
-    on('low-bandwidth-state', (d, s) => toRoom(s).emit('low-bandwidth-state', { tier: d.tier, senderId: s.sub, senderRole: s.role }));
+    on('low-bandwidth-state', (d, s) =>
+      toRoom(s).emit('low-bandwidth-state', {
+        tier: d.tier,
+        ...(d.stage ? { stage: d.stage } : {}),
+        ...(d.pausedFeeds ? { pausedFeeds: d.pausedFeeds } : {}),
+        ...(d.requestedPauses ? { requestedPauses: d.requestedPauses } : {}),
+        ...(d.coreFeed ? { coreFeed: d.coreFeed } : {}),
+        ...(d.recvLoss ? { recvLoss: d.recvLoss } : {}),
+        ...(d.resumeFeed ? { resumeFeed: d.resumeFeed } : {}),
+        senderId: s.sub,
+        senderRole: s.role,
+        senderPeerId: socket.id,
+      })
+    );
     on('mobile-visibility-change', (d, s) => toRoom(s).emit('mobile-visibility-change', { isBackgrounded: d.isBackgrounded, participantId: s.sub }));
     on('mobile-device-status', (d, s) => {
       d.participantId = s.sub;

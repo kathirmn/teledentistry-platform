@@ -21,25 +21,38 @@ export interface LowBandwidthBannerProps {
 const num = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
 
 export function LowBandwidthBanner({ stats, qualityLimitationReason = null, onToggleForceMode }: LowBandwidthBannerProps) {
+  const stage = stats.activeStage ?? (stats.activeTier === 'critical' ? 'survival' : stats.activeTier === 'moderate' ? 'balanced' : 'optimal');
   const tier = (() => {
-    switch (stats.activeTier) {
-      case 'critical':
+    switch (stage) {
+      case 'survival':
         return {
-          label: 'Critical rural tier',
+          label: 'Survival Mode',
           bg: 'bg-rose-950/40 text-rose-200 border-rose-800/60',
-          desc: 'Audio prioritized; intraoral held at 720p @ 10fps; secondary feeds paused',
+          desc: 'Audio + Intraoral Protected; secondary feeds paused',
         };
-      case 'moderate':
+      case 'shed-2':
         return {
-          label: 'Moderate bandwidth',
+          label: '2 Feeds Paused',
+          bg: 'bg-rose-950/40 text-rose-200 border-rose-800/60',
+          desc: 'Audio + Intraoral Protected; face cams paused',
+        };
+      case 'shed-1':
+        return {
+          label: '1 Feed Paused',
           bg: 'bg-amber-950/40 text-amber-200 border-amber-800/60',
-          desc: 'Intraoral 720p @ 15fps; webcam 360p; FEC audio active',
+          desc: 'Audio + Intraoral Protected; webcam paused',
+        };
+      case 'balanced':
+        return {
+          label: 'Hotspot Balanced',
+          bg: 'bg-amber-950/40 text-amber-200 border-amber-800/60',
+          desc: 'Audio + Intraoral Protected; all cameras live',
         };
       default:
         return {
-          label: 'Optimal connection',
+          label: 'Optimal',
           bg: 'bg-emerald-950/40 text-emerald-200 border-emerald-800/60',
-          desc: 'Full HD multi-feed streaming with high-fidelity audio',
+          desc: 'Full multi-feed streaming with Opus RED audio',
         };
     }
   })();

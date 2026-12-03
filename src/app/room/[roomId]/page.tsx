@@ -207,6 +207,9 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     [roomId, persistence.upsertSnapshot]
   );
 
+  const monitorResumeRef = useRef<(feed: VideoFeedType) => void>(() => undefined);
+  const monitorHandoverRef = useRef<() => void>(() => undefined);
+
   const rtc = useWebRTC({
     roomId,
     token,
@@ -225,6 +228,8 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
       if (!isChatOpenRef.current && msg.senderId !== selfRef.current?.id) setUnreadChatCount((c) => c + 1);
     },
     onPairingRevoked: () => toastRef.current.warning('Pairing revoked', 'The mobile companion was unpaired.'),
+    onRemoteResumeFeed: (feed) => monitorResumeRef.current(feed),
+    onNetworkHandover: () => monitorHandoverRef.current(),
   });
   const {
     socket,
@@ -241,7 +246,10 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     broadcastClear,
     sendChatMessage,
     broadcastTier,
-    remoteTier,
+    broadcastStageState,
+    remotePausedFeeds,
+    remoteRequestedPauses,
+    remoteRecvLossPct,
     applySenderTier,
     getPeerConnections,
     peerConnectionStates,
@@ -318,22 +326,46 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     else void screen.start();
   }, [screen]);
 
+  const hasLiveIntraoral = Boolean((isJunior ? intraoralStream : rtc.remoteIntraoral)?.getVideoTracks().some((t) => t.readyState === 'live'));
+  const hasLiveMobile = Boolean(rtc.remoteMobile?.getVideoTracks().some((t) => t.readyState === 'live')) || mobileLinkState === 'connected';
+
   // ---- bandwidth ------------------------------------------------------------
-  const monitor = useBandwidthMonitor({ getPeerConnections, applySenderTier, remoteTier, onTierChange: broadcastTier, socket });
-  const prevTierRef = useRef(monitor.effectiveTier);
+  const monitor = useBandwidthMonitor({
+    getPeerConnections,
+    applySenderTier,
+    hasIntraoral: hasLiveIntraoral,
+    hasMobile: hasLiveMobile,
+    remotePausedFeeds,
+    remoteRequestedPauses,
+    remoteRecvLossPct,
+    onTierChange: broadcastTier,
+    onStageChange: broadcastStageState,
+    onRequestResumeFeed: (feed) => broadcastStageState({ tier: monitor.activeTier, stage: monitor.activeStage, resumeFeed: feed }),
+    socket,
+  });
+  monitorResumeRef.current = monitor.resumeFeed;
+  monitorHandoverRef.current = monitor.notifyNetworkHandover;
+
+  const prevStageRef = useRef(monitor.activeStage);
   useEffect(() => {
-    const order = { optimal: 0, moderate: 1, critical: 2 } as const;
-    const prev = prevTierRef.current;
-    prevTierRef.current = monitor.effectiveTier;
-    if (order[monitor.effectiveTier] > order[prev]) {
+    const order = { optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 } as const;
+    const prev = prevStageRef.current;
+    prevStageRef.current = monitor.activeStage;
+    if (order[monitor.activeStage] >= 2 && order[prev] < 2) {
       toastRef.current.warning(
-        monitor.effectiveTier === 'critical' ? 'Very weak connection' : 'Connection weakened',
-        monitor.effectiveTier === 'critical' ? 'Audio is prioritised; secondary video feeds are paused.' : 'Video quality was reduced to keep the call stable.'
+        'Audio + Intraoral Protected',
+        'Secondary camera paused to protect clinical audio and exam video.'
       );
-    } else if (order[monitor.effectiveTier] < order[prev] && monitor.effectiveTier === 'optimal') {
-      toastRef.current.success('Connection recovered', 'Full quality restored.');
+    } else if (order[monitor.activeStage] < order[prev] && monitor.activeStage === 'optimal') {
+      toastRef.current.success('Connection recovered', 'All cameras restored.');
     }
-  }, [monitor.effectiveTier]);
+  }, [monitor.activeStage]);
+
+  useEffect(() => {
+    if (monitor.emergencyClearedAt) {
+      toastRef.current.warning('Audio + Intraoral Protected', 'High packet loss detected; resumed feed was re-paused.');
+    }
+  }, [monitor.emergencyClearedAt]);
 
   // ---- link states ---------------------------------------------------------
   const juniorLinkState: LinkState = useMemo(() => {
@@ -464,9 +496,11 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
       packetLossPercent: monitor.metrics?.packetLossPercent ?? null,
       currentUplinkKbps: monitor.metrics ? monitor.metrics.uplinkKbps ?? monitor.metrics.sentKbps : null,
       activeTier: networkStats.activeTier,
+      activeStage: networkStats.activeStage,
+      coreFeed: networkStats.coreFeed,
       forcedLowBandwidth: networkStats.forcedLowBandwidth,
     }),
-    [monitor.metrics, networkStats.activeTier, networkStats.forcedLowBandwidth]
+    [monitor.metrics, networkStats.activeTier, networkStats.activeStage, networkStats.coreFeed, networkStats.forcedLowBandwidth]
   );
 
   // ---- recording ------------------------------------------------------------
@@ -774,6 +808,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
           networkStats={networkStats}
           isMobileBackgrounded={isMobileBackgrounded}
           pausedFeeds={pausedFeeds}
+          onResumeFeed={monitor.resumeFeed}
           speakingFeeds={speakingFeeds}
           mutedFeeds={mutedFeeds}
           isModalOpen={isWrapUpOpen || isSettingsOpen || isRecordingOpen || isMobileModalOpen || isDeviceModalOpen || !!activeFreezeSnapshot}

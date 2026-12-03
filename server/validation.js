@@ -9,6 +9,16 @@ const shortStr = z.string().min(1).max(128);
 const optShort = z.string().max(128).optional();
 const role = z.enum(['junior-dentist', 'senior-doctor', 'mobile-cam']);
 const feedType = z.enum(['webcam', 'intraoral', 'mobile', 'senior-cam']);
+const networkStage = z.enum(['optimal', 'balanced', 'shed-1', 'shed-2', 'survival']);
+const pausedFeedsSchema = z
+  .object({
+    intraoral: z.boolean().optional(),
+    webcam: z.boolean().optional(),
+    'senior-cam': z.boolean().optional(),
+    mobile: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
 const num = z.number().finite();
 const point = z.object({ x: num, y: num });
 const color = z.string().max(40);
@@ -90,7 +100,15 @@ const eventSchemas = {
     notes: z.string().max(5000).optional(),
     timestamp: num.optional(),
   }),
-  'low-bandwidth-state': z.object({ tier: z.enum(['optimal', 'moderate', 'critical']) }),
+  'low-bandwidth-state': z.object({
+    tier: z.enum(['optimal', 'moderate', 'critical']),
+    stage: networkStage.optional(),
+    pausedFeeds: pausedFeedsSchema,
+    requestedPauses: z.array(feedType).max(4).optional(),
+    coreFeed: z.enum(['intraoral', 'mobile']).optional(),
+    recvLoss: z.record(z.string().max(64), num.min(0).max(100)).refine((m) => Object.keys(m).length <= 8).optional(),
+    resumeFeed: feedType.optional(),
+  }),
   'mobile-visibility-change': z.object({ isBackgrounded: z.boolean() }),
   'mobile-device-status': z.object({
     batteryLevel: z.number().min(0).max(1).nullable(),
@@ -115,6 +133,9 @@ const eventSchemas = {
     packetLossPercent: num.min(0).max(100),
     uplinkKbps: num.min(0).max(1e7),
     tier: z.enum(['optimal', 'moderate', 'critical']),
+    stage: networkStage.optional(),
+    shedCount: num.min(0).max(1e6).optional(),
+    recoveryCount: num.min(0).max(1e6).optional(),
     qualityLimitationReason: z.string().max(64).optional(),
     fps: num.min(0).max(1000).optional(),
   }),

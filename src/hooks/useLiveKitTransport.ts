@@ -45,11 +45,11 @@ export interface UseLiveKitTransportOptions {
 const TRACK_FEEDS: VideoFeedType[] = ['intraoral', 'webcam', 'senior-cam', 'mobile'];
 
 const INTRAORAL_LAYERS = [
-  new VideoPreset(1920, 1080, 2_500_000, 24),
-  new VideoPreset(1280, 720, 900_000, 20),
-  new VideoPreset(640, 360, 300_000, 12),
+  new VideoPreset(1920, 1080, 1_600_000, 15),
+  new VideoPreset(1280, 720, 900_000, 12),
+  new VideoPreset(640, 360, 420_000, 8),
 ];
-const WEBCAM_LAYERS = [new VideoPreset(1280, 720, 900_000, 24), new VideoPreset(640, 360, 300_000, 15), new VideoPreset(320, 180, 120_000, 10)];
+const WEBCAM_LAYERS = [new VideoPreset(1280, 720, 450_000, 15), new VideoPreset(640, 360, 180_000, 10), new VideoPreset(320, 180, 100_000, 8)];
 
 function roleOf(p: LKParticipant): ParticipantRole | undefined {
   try {

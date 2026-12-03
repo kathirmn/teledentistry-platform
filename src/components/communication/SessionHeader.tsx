@@ -140,12 +140,21 @@ export function SessionHeader({
     }
   };
 
-  const tierMeta =
-    networkStats.activeTier === 'critical'
-      ? { dot: 'bg-danger', label: 'Critical', full: 'Critical rural tier' }
-      : networkStats.activeTier === 'moderate'
-      ? { dot: 'bg-warning', label: 'Moderate', full: 'Moderate bandwidth' }
-      : { dot: 'bg-success', label: 'Optimal', full: 'Optimal connection' };
+  const stage = networkStats.activeStage ?? (networkStats.activeTier === 'critical' ? 'survival' : networkStats.activeTier === 'moderate' ? 'balanced' : 'optimal');
+  const tierMeta = (() => {
+    switch (stage) {
+      case 'balanced':
+        return { dot: 'bg-warning', label: 'Balanced', full: 'Hotspot Balanced' };
+      case 'shed-1':
+        return { dot: 'bg-warning', label: '1 Paused', full: '1 Feed Paused' };
+      case 'shed-2':
+        return { dot: 'bg-danger', label: '2 Paused', full: '2 Feeds Paused' };
+      case 'survival':
+        return { dot: 'bg-danger', label: 'Survival', full: 'Survival Mode' };
+      default:
+        return { dot: 'bg-success', label: 'Optimal', full: 'Optimal' };
+    }
+  })();
 
   const visibleLinks = links.filter((l) => !(l.label === 'Mobile' && l.state === 'absent'));
   const dockBtn = (tab: DockTab, label: string, ariaLabel: string, icon: React.ReactNode, badge?: number) => {
@@ -281,11 +290,16 @@ export function SessionHeader({
                     {...POPOVER_MOTION}
                     className="fixed w-72 rounded-xl bg-surface/95 glass-specular border border-line p-3.5 shadow-2xl z-[120] space-y-3 text-xs"
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-fg flex items-center gap-1.5">
                         <Activity className="w-3.5 h-3.5 text-accent" aria-hidden />
                         {tierMeta.full}
                       </span>
+                      {stage !== 'optimal' && (
+                        <span className="px-2 py-0.5 rounded-full bg-accent-soft text-accent-soft-fg text-[10px] font-semibold shrink-0">
+                          Audio + Intraoral Protected
+                        </span>
+                      )}
                     </div>
 
                     <dl className="grid grid-cols-3 gap-2 bg-elevated border border-line rounded-lg p-2 font-mono clinical-nums">

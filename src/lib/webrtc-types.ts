@@ -74,11 +74,17 @@ export interface ChatMessage {
 
 export type LowBandwidthTier = 'optimal' | 'moderate' | 'critical';
 
+export type NetworkStage = 'optimal' | 'balanced' | 'shed-1' | 'shed-2' | 'survival';
+
+export type CoreFeedType = 'intraoral' | 'mobile';
+
 export interface NetworkHealthStats {
   rttMs: number;
   packetLossPercent: number;
   currentUplinkKbps: number;
   activeTier: LowBandwidthTier;
+  activeStage?: NetworkStage;
+  coreFeed?: CoreFeedType;
   forcedLowBandwidth: boolean;
 }
 

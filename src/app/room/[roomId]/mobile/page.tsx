@@ -29,10 +29,21 @@ import { classifyMediaError, type MediaErrorInfo } from '@/lib/media-errors';
 import { HardwareFixCard } from '@/components/ui/HardwareFixCard';
 import { ConsentNotice } from '@/components/ui/ConsentNotice';
 import { useToast } from '@/components/ui/Toast';
-import { applyTierToSender, nextCpuState, INITIAL_CPU_STATE, type CpuState, type CpuStep } from '@/lib/webrtc/sender-params';
-import { mungeSdpForCodecsAndAudio } from '@/lib/webrtc/sdp';
+import {
+  applyAudioTierToSender,
+  applyTierToSender,
+  INITIAL_CPU_STATE,
+  legacyTierToStage,
+  nextCpuState,
+  setContentHintForFeed,
+  stageToLegacyTier,
+  type CpuState,
+  type CpuStep,
+} from '@/lib/webrtc/sender-params';
+import { computeNetworkStage, INITIAL_STAGE_STATE, mergeSamples, parseStatsReport, type NetworkStageState, type StatsSnapshot } from '@/lib/webrtc/stats';
+import { mungeSdpForCodecsAndAudio, sortAudioCodecsByPreference, sortCodecsByPreference } from '@/lib/webrtc/sdp';
 import { PEER_CONNECTION_DEFAULTS } from '@/lib/webrtc/rtc-config';
-import type { LowBandwidthTier } from '@/lib/webrtc-types';
+import type { CoreFeedType, LowBandwidthTier, NetworkStage, VideoFeedType } from '@/lib/webrtc-types';
 
 type Phase = 'init' | 'unpaired' | 'ready' | 'revoked';
 type FocusMode = 'continuous' | 'manual';
@@ -73,7 +84,12 @@ export default function MobileCompanionPage() {
   const wakeActiveRef = useRef(false);
   const lowBatteryWarned = useRef(false);
   const camSeq = useRef(0);
-  const tierRef = useRef<LowBandwidthTier>('optimal');
+  const stageRef = useRef<NetworkStage>('optimal');
+  const stageStateRef = useRef<NetworkStageState>({ ...INITIAL_STAGE_STATE });
+  const snapshotsRef = useRef<Map<string, StatsSnapshot>>(new Map());
+  const coreFeedRef = useRef<CoreFeedType>('intraoral');
+  const requestedPauseRef = useRef(false);
+  const manualResumedRef = useRef(false);
   const cpuStepRef = useRef<CpuStep>(0);
   const cpuStateRef = useRef<CpuState>({ ...INITIAL_CPU_STATE });
   const pointers = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -264,34 +280,66 @@ export default function MobileCompanionPage() {
     }
   }, []);
 
-  /** Applies the clinic's low-bandwidth tier (bitrate / fps / resolution) to this phone's outgoing video. */
+  /** Applies the current 5-stage profile (bitrate / fps / resolution / priority) to this phone's outgoing media. */
   const applyTierToPeer = useCallback((pc: RTCPeerConnection, force = false) => {
+    const coreFeed = coreFeedRef.current;
     pc.getSenders().forEach((sender) => {
-      if (sender.track?.kind === 'video') void applyTierToSender(sender, 'mobile', tierRef.current, { force, cpuStep: cpuStepRef.current });
+      if (sender.track?.kind === 'video') {
+        setContentHintForFeed(sender.track, 'mobile', coreFeed);
+        void applyTierToSender(sender, 'mobile', stageRef.current, {
+          force,
+          cpuStep: cpuStepRef.current,
+          coreFeed,
+          manuallyResumed: manualResumedRef.current,
+          forcePaused: requestedPauseRef.current,
+        });
+      } else if (sender.track?.kind === 'audio') {
+        void applyAudioTierToSender(sender, stageRef.current, force);
+      }
     });
   }, []);
 
-  // CPU-adaptive step-down: 3 consecutive 'cpu' limitation samples reduce fps/resolution, 10 s of 'none' recovers.
+  // 2s stats loop: CPU step-down + 5-stage cellular uplink adaptation
   useEffect(() => {
     const id = setInterval(async () => {
-      const pcs = Array.from(peerConnections.current.values()).filter((pc) => pc.connectionState === 'connected');
+      const pcs = Array.from(peerConnections.current.entries()).filter(([, pc]) => pc.connectionState === 'connected');
       if (pcs.length === 0) return;
       let cpu = false;
       let limited = false;
-      await Promise.all(
-        pcs.map(async (pc) => {
+      const samples = await Promise.all(
+        pcs.map(async ([pid, pc]) => {
           try {
-            (await pc.getStats()).forEach((r) => {
+            const report = await pc.getStats();
+            report.forEach((r) => {
               if (r.type === 'outbound-rtp' && (r.kind ?? r.mediaType) === 'video') {
                 if (r.qualityLimitationReason === 'cpu') cpu = true;
                 else if (r.qualityLimitationReason && r.qualityLimitationReason !== 'none') limited = true;
               }
             });
+            const { sample, snapshot } = parseStatsReport(report, snapshotsRef.current.get(pid) ?? null);
+            snapshotsRef.current.set(pid, snapshot);
+            return sample;
           } catch {
-            /* closed */
+            return null;
           }
         })
       );
+      const valid = samples.filter((s): s is NonNullable<typeof s> => s !== null);
+      const merged = mergeSamples(valid);
+      if (merged) {
+        const nextSt = computeNetworkStage(stageStateRef.current, merged, Date.now());
+        stageStateRef.current = nextSt;
+        if (nextSt.stage !== stageRef.current) {
+          stageRef.current = nextSt.stage;
+          peerConnections.current.forEach((pc) => applyTierToPeer(pc));
+          const isPaused = coreFeedRef.current !== 'mobile' && (nextSt.stage === 'survival' || requestedPauseRef.current) && !manualResumedRef.current;
+          socketRef.current?.emit('low-bandwidth-state', {
+            tier: stageToLegacyTier(nextSt.stage),
+            stage: nextSt.stage,
+            pausedFeeds: { mobile: isPaused },
+          });
+        }
+      }
       const next = nextCpuState(cpuStateRef.current, cpu ? 'cpu' : limited ? 'other' : 'none', Date.now());
       cpuStateRef.current = next;
       if (next.step !== cpuStepRef.current) {
@@ -314,11 +362,29 @@ export default function MobileCompanionPage() {
         socketRef.current.emit('signal', { targetPeerId, signal: e.candidate, senderRole: 'mobile-cam', streamType: 'mobile' });
       }
     };
+    let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
     pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed') {
-        try { pc.restartIce(); } catch { /* ignore */ }
-      } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        if (disconnectTimer) {
+          clearTimeout(disconnectTimer);
+          disconnectTimer = null;
+        }
         applyTierToPeer(pc, true);
+      } else if (pc.iceConnectionState === 'disconnected') {
+        if (!disconnectTimer) {
+          disconnectTimer = setTimeout(() => {
+            disconnectTimer = null;
+            if (pc.iceConnectionState === 'disconnected') {
+              try { pc.restartIce(); } catch { /* ignore */ }
+            }
+          }, 2500);
+        }
+      } else if (pc.iceConnectionState === 'failed') {
+        if (disconnectTimer) {
+          clearTimeout(disconnectTimer);
+          disconnectTimer = null;
+        }
+        try { pc.restartIce(); } catch { /* ignore */ }
       }
     };
     return pc;
@@ -547,6 +613,18 @@ export default function MobileCompanionPage() {
             iceCandidatesQueue.current.delete(senderPeerId);
 
             const rawAnswer = await pc.createAnswer();
+            if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
+              const vCaps = RTCRtpSender.getCapabilities('video')?.codecs;
+              const aCaps = RTCRtpSender.getCapabilities('audio')?.codecs;
+              pc.getTransceivers().forEach((tc) => {
+                if (typeof tc.setCodecPreferences !== 'function') return;
+                const k = tc.receiver.track?.kind ?? tc.sender.track?.kind;
+                try {
+                  if (k === 'video' && vCaps) tc.setCodecPreferences(sortCodecsByPreference(vCaps));
+                  else if (k === 'audio' && aCaps) tc.setCodecPreferences(sortAudioCodecsByPreference(aCaps));
+                } catch { /* unsupported */ }
+              });
+            }
             const answer: RTCSessionDescriptionInit = { type: rawAnswer.type, sdp: mungeSdpForCodecsAndAudio(rawAnswer.sdp || '') };
             await pc.setLocalDescription(answer);
             applyTierToPeer(pc, true);
@@ -576,10 +654,27 @@ export default function MobileCompanionPage() {
       }
     });
 
-    // Server relays {tier, senderId, senderRole}; the phone follows the tier the clinic's monitor decided on
-    s.on('low-bandwidth-state', (d: { tier?: LowBandwidthTier }) => {
-      if (d?.tier !== 'optimal' && d?.tier !== 'moderate' && d?.tier !== 'critical') return;
-      tierRef.current = d.tier;
+    // Server relays {tier, stage, coreFeed, requestedPauses, resumeFeed}; the phone adapts its own outbound stream
+    s.on('low-bandwidth-state', (d: {
+      tier?: LowBandwidthTier;
+      stage?: NetworkStage;
+      coreFeed?: CoreFeedType;
+      requestedPauses?: VideoFeedType[];
+      resumeFeed?: VideoFeedType;
+    }) => {
+      if (d?.coreFeed) coreFeedRef.current = d.coreFeed;
+      if (d?.resumeFeed === 'mobile') {
+        manualResumedRef.current = true;
+        requestedPauseRef.current = false;
+      }
+      if (Array.isArray(d?.requestedPauses)) {
+        requestedPauseRef.current = d.requestedPauses.includes('mobile');
+      }
+      if (d?.stage) {
+        stageRef.current = d.stage;
+      } else if (d?.tier === 'optimal' || d?.tier === 'moderate' || d?.tier === 'critical') {
+        stageRef.current = legacyTierToStage(d.tier);
+      }
       peerConnections.current.forEach((pc) => applyTierToPeer(pc));
     });
 
@@ -589,7 +684,25 @@ export default function MobileCompanionPage() {
       iceCandidatesQueue.current.delete(socketId);
     });
 
+    let handoverTimer: ReturnType<typeof setTimeout> | null = null;
+    const onNetChange = () => {
+      if (handoverTimer) clearTimeout(handoverTimer);
+      handoverTimer = setTimeout(() => {
+        handoverTimer = null;
+        void loadIceServers();
+        peerConnections.current.forEach((pc) => {
+          try { pc.restartIce(); } catch { /* ignore */ }
+        });
+      }, 1200);
+    };
+    const navConn = typeof navigator !== 'undefined' ? (navigator as unknown as { connection?: EventTarget }).connection : undefined;
+    window.addEventListener('online', onNetChange);
+    navConn?.addEventListener?.('change', onNetChange);
+
     return () => {
+      if (handoverTimer) clearTimeout(handoverTimer);
+      window.removeEventListener('online', onNetChange);
+      navConn?.removeEventListener?.('change', onNetChange);
       if (iceTimerRef.current) clearTimeout(iceTimerRef.current);
       s.removeAllListeners();
       s.disconnect();
