@@ -39,6 +39,7 @@ interface CaseGalleryDrawerProps {
   chatMessages: ChatMessage[];
   caseDetails?: CaseDetails;
   onCaseDetailsChange?: (next: CaseDetails) => void;
+  caseSyncedAt?: number | null;
   sessionStartedAt?: number;
   sessionEndedAt?: number;
   onEndAndClearCase?: () => void | Promise<void>;
@@ -100,6 +101,7 @@ export function CaseGalleryDrawer({
   chatMessages,
   caseDetails,
   onCaseDetailsChange,
+  caseSyncedAt = null,
   sessionStartedAt,
   sessionEndedAt,
   onEndAndClearCase,
@@ -225,6 +227,11 @@ export function CaseGalleryDrawer({
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-accent" aria-hidden="true" />
             <h3 className="text-xs font-bold text-fg tracking-wide uppercase">Case Documentation ({snapshots.length})</h3>
+            {caseSyncedAt && (
+              <span className="px-1.5 py-0.5 rounded-full bg-success-soft text-success text-[10px] font-semibold">
+                Synced
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -436,14 +443,19 @@ export function CaseGalleryDrawer({
             {error}
           </p>
         )}
+        {(() => {
+          const hasCaseNotes = Object.values(details).some((v) => typeof v === 'string' && v.trim().length > 0);
+          const canExportPdf = snapshots.length > 0 || hasCaseNotes;
+          return (
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={handleExportPdf}
-            disabled={isExporting || snapshots.length === 0}
+            disabled={isExporting || !canExportPdf}
+            title={!canExportPdf ? 'Add notes, tooth findings, or a snapshot to export' : undefined}
             aria-label="Export Case Summary PDF"
             className={`flex-1 min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl font-semibold text-xs transition-all duration-150 ${
-              isExporting || snapshots.length === 0
+              isExporting || !canExportPdf
                 ? 'bg-elevated text-fg-muted border border-line cursor-not-allowed'
                 : 'bg-accent hover:bg-accent-hover text-accent-fg active:scale-[0.97] cursor-pointer'
             }`}
@@ -463,6 +475,8 @@ export function CaseGalleryDrawer({
             </button>
           )}
         </div>
+          );
+        })()}
       </div>
 
       {confirm && (

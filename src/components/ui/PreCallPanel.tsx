@@ -31,11 +31,13 @@ import {
   type CheckStatus,
 } from '@/lib/precall-checks';
 import { fetchIceServers } from '@/lib/lobby-api';
+import { savePrejoinPrefs, type PrejoinMediaPrefs } from '@/lib/prejoin-prefs';
 
 export interface PreCallPanelProps {
   /** Room token, when it exists, enables the relay probe. */
   roomToken?: string | null;
   className?: string;
+  onMediaPrefsChange?: (prefs: PrejoinMediaPrefs) => void;
 }
 
 type PopoverKind = 'mic' | 'cam' | 'speaker' | null;
@@ -50,7 +52,7 @@ const CHIP: Record<CheckStatus, { dot: string; text: string; label: string }> = 
   fail: { dot: 'bg-danger', text: 'text-danger', label: 'Issue' },
 };
 
-export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
+export function PreCallPanel({ roomToken, className = '', onMediaPrefsChange }: PreCallPanelProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const camStream = useRef<MediaStream | null>(null);
   const micStream = useRef<MediaStream | null>(null);
@@ -61,6 +63,10 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
   const [mic, setMic] = useState<CheckResult>({ status: 'running' });
   const [camMuted, setCamMuted] = useState(false);
   const [micMuted, setMicMuted] = useState(false);
+  const camMutedRef = useRef(camMuted);
+  camMutedRef.current = camMuted;
+  const micMutedRef = useRef(micMuted);
+  micMutedRef.current = micMuted;
   const [level, setLevel] = useState(0);
 
   const [videoInputs, setVideoInputs] = useState<MediaDeviceInfo[]>([]);
@@ -102,6 +108,9 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
           ? await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
           : await startCameraPreview();
         camStream.current = s;
+        s.getVideoTracks().forEach((t) => {
+          t.enabled = !camMutedRef.current;
+        });
         if (videoRef.current) videoRef.current.srcObject = s;
         const settings = s.getVideoTracks()[0]?.getSettings();
         if (settings?.deviceId) setSelectedCamId(settings.deviceId);
@@ -127,6 +136,9 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
           ? await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId }, echoCancellation: true, noiseSuppression: true }, video: false })
           : await startMicStream();
         micStream.current = s;
+        s.getAudioTracks().forEach((t) => {
+          t.enabled = !micMutedRef.current;
+        });
         const settings = s.getAudioTracks()[0]?.getSettings();
         if (settings?.deviceId) setSelectedMicId(settings.deviceId);
         stopVu.current = startVuMeter(s, setLevel);
@@ -139,6 +151,17 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
     },
     [refreshDeviceLists]
   );
+
+  useEffect(() => {
+    const prefs: PrejoinMediaPrefs = {
+      micEnabled: !micMuted,
+      camEnabled: !camMuted,
+      ...(selectedMicId ? { preferredMicId: selectedMicId } : {}),
+      ...(selectedCamId ? { preferredCamId: selectedCamId } : {}),
+    };
+    savePrejoinPrefs(null, prefs);
+    onMediaPrefsChange?.(prefs);
+  }, [camMuted, micMuted, selectedCamId, selectedMicId, onMediaPrefsChange]);
 
   useEffect(() => {
     void startCam();
@@ -213,21 +236,23 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
   }, [diagOpen]);
 
   const toggleCamMute = () => {
+    const nextMuted = !camMuted;
+    setCamMuted(nextMuted);
     const track = camStream.current?.getVideoTracks()[0];
     if (track) {
-      track.enabled = camMuted;
-      setCamMuted(!camMuted);
-    } else {
+      track.enabled = !nextMuted;
+    } else if (!nextMuted) {
       void startCam();
     }
   };
 
   const toggleMicMute = () => {
+    const nextMuted = !micMuted;
+    setMicMuted(nextMuted);
     const track = micStream.current?.getAudioTracks()[0];
     if (track) {
-      track.enabled = micMuted;
-      setMicMuted(!micMuted);
-    } else {
+      track.enabled = !nextMuted;
+    } else if (!nextMuted) {
       void startMic();
     }
   };
@@ -294,7 +319,7 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
         />
 
         {!hasVideo && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-2.5 bg-gradient-to-b from-sunken to-elevated/60">
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 pb-24 text-center gap-2.5 bg-gradient-to-b from-sunken to-elevated/60">
             <div className="w-12 h-12 rounded-full bg-surface/80 border border-line flex items-center justify-center text-fg-subtle">
               <CameraOff className="w-5 h-5" aria-hidden />
             </div>
@@ -555,13 +580,19 @@ export function PreCallPanel({ roomToken, className = '' }: PreCallPanelProps) {
                 ].map((row) => {
                   const st = CHIP[row.res.status];
                   return (
-                    <div key={row.name} className="py-2.5 flex items-center justify-between gap-3">
-                      <dt className="font-medium text-fg shrink-0">{row.name}</dt>
-                      <dd className="flex items-center gap-2 text-right min-w-0">
+                    <div key={row.name} className="py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <dt className="font-medium text-fg shrink-0">{row.name}</dt>
+                        <span className={`sm:hidden inline-flex items-center gap-1.5 font-semibold whitespace-nowrap shrink-0 ${st.text}`}>
+                          <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} aria-hidden />
+                          {st.label}
+                        </span>
+                      </div>
+                      <dd className="flex items-center sm:justify-end gap-2 sm:text-right min-w-0">
                         {row.res.detail && row.res.detail !== st.label && (
-                          <span className="text-fg-muted font-mono truncate">{row.res.detail}</span>
+                          <span className="text-fg-muted font-mono break-words">{row.res.detail}</span>
                         )}
-                        <span className={`inline-flex items-center gap-1 font-semibold whitespace-nowrap shrink-0 ${st.text}`}>
+                        <span className={`hidden sm:inline-flex items-center gap-1.5 font-semibold whitespace-nowrap shrink-0 ${st.text}`}>
                           <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} aria-hidden />
                           {st.label}
                         </span>

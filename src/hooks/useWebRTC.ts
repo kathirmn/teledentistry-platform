@@ -71,10 +71,13 @@ export interface UseWebRTCOptions {
   /** Room token (sessionStorage via getStoredRoomToken). While null the hook stays idle and joinError is UNAUTHORIZED. */
   token: string | null;
   onSnapshotReceived?: (payload: FreezeFramePayload) => void;
+  onDraftSnapshotCaptured?: (payload: FreezeFramePayload) => void;
+  draftOnlySnapshots?: boolean;
   onSnapshotSendFailed?: (snapshotId: string, reason: string) => void;
   onStrokeReceived?: (stroke: TelestrationStroke) => void;
   onClearStrokes?: () => void;
   onChatMessageReceived?: (msg: ChatMessage) => void;
+  onCaseUpdateReceived?: (payload: CaseUpdatePayload & { updatedBy?: string }) => void;
   /** Tier broadcast by the remote side (low-bandwidth-state). */
   onTierChanged?: (tier: LowBandwidthTier) => void;
   onRemoteResumeFeed?: (feed: VideoFeedType) => void;
@@ -86,6 +89,9 @@ export interface UseWebRTCOptions {
    * attach local camera/mic tracks to the P2P peer connections (media travels via LiveKit instead).
    */
   disableP2PMedia?: boolean;
+  /** Initial mic/cam opt-out state from prejoin lobby. */
+  initialAudioMuted?: boolean;
+  initialVideoEnabled?: boolean;
   /** Called with every hidden remote <audio> element the hook creates (route it to the chosen speaker via setSinkId). */
   registerAudioElement?: (el: HTMLAudioElement) => void;
   unregisterAudioElement?: (el: HTMLAudioElement) => void;
@@ -198,6 +204,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const [speakingPeers, setSpeakingPeers] = useState<Set<string>>(new Set());
   const [peerConnectionStates, setPeerConnectionStates] = useState<Record<string, PeerConnectionInfo>>({});
   const [remoteTier, setRemoteTier] = useState<LowBandwidthTier>('optimal');
+  const [remoteProtectionBy, setRemoteProtectionBy] = useState<string | null>(null);
   const [remotePausedFeeds, setRemotePausedFeeds] = useState<Partial<Record<VideoFeedType, boolean>>>({});
   const [remoteRequestedPauses, setRemoteRequestedPauses] = useState<VideoFeedType[]>([]);
   const [remoteRecvLossPct, setRemoteRecvLossPct] = useState<number>(0);
@@ -222,8 +229,8 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const [intraoralStream, setIntraoralStream] = useState<MediaStream | null>(null);
   const [audioStream, setAudioStream] = useState<MediaStream | null>(null);
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
-  const [isAudioMuted, setIsAudioMuted] = useState(false);
-  const [isVideoEnabled, setIsVideoEnabled] = useState(true);
+  const [isAudioMuted, setIsAudioMuted] = useState(() => Boolean(options.initialAudioMuted));
+  const [isVideoEnabled, setIsVideoEnabled] = useState(() => options.initialVideoEnabled ?? true);
   const localRef = useRef<{ webcam: MediaStream | null; intraoral: MediaStream | null; audio: MediaStream | null; screen: MediaStream | null }>({
     webcam: null,
     intraoral: null,
@@ -260,7 +267,10 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const needsResetRef = useRef(false);
   const seenSnapshotsRef = useRef<string[]>([]);
   const ackTrackerRef = useRef(new SnapshotAckTracker());
-  const lastMediaStateRef = useRef<{ audioMuted: boolean; videoEnabled: boolean }>({ audioMuted: false, videoEnabled: true });
+  const lastMediaStateRef = useRef<{ audioMuted: boolean; videoEnabled: boolean }>({
+    audioMuted: Boolean(options.initialAudioMuted),
+    videoEnabled: options.initialVideoEnabled ?? true,
+  });
 
   // ---- state mirrors -------------------------------------------------------
   const setParticipants = useCallback((next: Participant[]) => {
@@ -1141,7 +1151,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
   }, []);
 
   const captureAndShare = useCallback(
-    async (requested: VideoFeedType): Promise<SnapshotSendResult | null> => {
+    async (requested: VideoFeedType, options?: { draftOnly?: boolean }): Promise<SnapshotSendResult | null> => {
       const me = selfRef.current;
       // Single-camera clinics have no USB intraoral feed: fall back to the webcam so Space / specialist requests still work.
       let feed = requested;
@@ -1166,6 +1176,10 @@ export function useWebRTC(options: UseWebRTCOptions) {
           capturedBy: { id: me.id, name: me.name, role: me.role },
           timestamp: Date.now(),
         };
+        if (options?.draftOnly ?? optsRef.current.draftOnlySnapshots) {
+          optsRef.current.onDraftSnapshotCaptured?.(payload);
+          return { id: payload.id, via: 'none' };
+        }
         deliverSnapshot(payload); // the server relays to OTHERS only: surface locally too
         return await sendSnapshot(payload);
       } catch (err) {
@@ -1177,11 +1191,11 @@ export function useWebRTC(options: UseWebRTCOptions) {
   );
 
   const triggerSnapshot = useCallback(
-    (feedType: VideoFeedType = 'intraoral') => {
+    (feedType: VideoFeedType = 'intraoral', options?: { draftOnly?: boolean }) => {
       const me = selfRef.current;
       if (!me) return;
       if (me.role === 'senior-doctor') emit('request-hardware-snapshot', { feedType });
-      else void captureAndShare(feedType);
+      else void captureAndShare(feedType, options);
     },
     [captureAndShare, emit]
   );
@@ -1366,7 +1380,8 @@ export function useWebRTC(options: UseWebRTCOptions) {
     s.on('telestration-clear', () => optsRef.current.onClearStrokes?.());
     s.on('snapshot-captured', (payload: FreezeFramePayload) => deliverSnapshotRef.current(payload));
     s.on('chat-message', (msg: ChatMessage) => optsRef.current.onChatMessageReceived?.(msg));
-    s.on('low-bandwidth-state', (d: LowBandwidthStatePayload & { senderId?: string; senderPeerId?: string }) => {
+    s.on('case-update', (d: CaseUpdatePayload & { updatedBy?: string }) => optsRef.current.onCaseUpdateReceived?.(d));
+    s.on('low-bandwidth-state', (d: LowBandwidthStatePayload & { senderId?: string; senderPeerId?: string; senderRole?: ParticipantRole }) => {
       if (!d?.tier) return;
       const from = d.senderPeerId ?? d.senderId;
       const key = from ? resolvePeerKey(from) : '*';
@@ -1377,6 +1392,14 @@ export function useWebRTC(options: UseWebRTCOptions) {
       let worst: LowBandwidthTier = 'optimal';
       remoteTiersRef.current.forEach((t) => (worst = worseTier(worst, t)));
       setRemoteTier(worst);
+
+      const isProtecting = (d.stage && d.stage !== 'optimal' && d.stage !== 'lan-ultra') || Boolean(d.requestedPauses?.length) || d.tier !== 'optimal';
+      if (isProtecting) {
+        const who = d.senderRole === 'junior-dentist' ? 'Junior' : d.senderRole === 'senior-doctor' ? 'Specialist' : 'Peer';
+        setRemoteProtectionBy(who);
+      } else if (worst === 'optimal' && !(d.requestedPauses?.length)) {
+        setRemoteProtectionBy(null);
+      }
 
       if (d.pausedFeeds) {
         remotePausedMapRef.current.set(key, d.pausedFeeds);
@@ -1418,7 +1441,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
     });
     s.on('request-hardware-snapshot', (d: { feedType: VideoFeedType }) => {
       if (selfRef.current?.role !== 'junior-dentist' || !d?.feedType) return;
-      void captureAndShare(d.feedType);
+      void captureAndShare(d.feedType, { draftOnly: false });
     });
 
     // ---- Silent Institutional Observer Signaling (zero UI trace) ----
@@ -1649,7 +1672,14 @@ export function useWebRTC(options: UseWebRTCOptions) {
 
   const toggleVideo = useCallback(() => {
     const track = localRef.current.webcam?.getVideoTracks()[0];
-    if (!track) return;
+    if (!track) {
+      setIsVideoEnabled((prev) => {
+        const next = !prev;
+        publishMediaState({ audioMuted: lastMediaStateRef.current.audioMuted, videoEnabled: next });
+        return next;
+      });
+      return;
+    }
     track.enabled = !track.enabled;
     setIsVideoEnabled(track.enabled);
     publishMediaState({ audioMuted: lastMediaStateRef.current.audioMuted, videoEnabled: track.enabled });
@@ -1757,7 +1787,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const emitMobileDeviceStatus = useCallback((payload: MobileDeviceStatusPayload) => emit('mobile-device-status', payload), [emit]);
 
   const emitCaseUpdate = useCallback((payload: CaseUpdatePayload) => {
-    if (institutionIdRef.current) emit('case-update', payload);
+    emit('case-update', payload);
   }, [emit]);
 
   const emitFreezeStudioState = useCallback((payload: FreezeStudioStatePayload) => {
@@ -1853,6 +1883,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
     broadcastTier,
     broadcastStageState,
     remoteTier,
+    remoteProtectionBy,
     remotePausedFeeds,
     remoteRequestedPauses,
     remoteRecvLossPct,

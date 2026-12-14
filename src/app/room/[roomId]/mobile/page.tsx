@@ -77,6 +77,7 @@ export default function MobileCompanionPage() {
   const socketRef = useRef<Socket | null>(null);
   const tokenRef = useRef<string | null>(null);
   const joinedRef = useRef(false); // per-connection: reset on every (re)connect/disconnect
+  const intentionalDisconnectRef = useRef(false);
   const peerConnections = useRef<Map<string, RTCPeerConnection>>(new Map());
   const observerPcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const observerIceQueueRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
@@ -220,6 +221,7 @@ export default function MobileCompanionPage() {
   }, []);
 
   const handleRevoked = useCallback((message: string) => {
+    intentionalDisconnectRef.current = true;
     stopCamera();
     closeAllPeers();
     void releaseWakeLock();
@@ -588,7 +590,9 @@ export default function MobileCompanionPage() {
     s.on('disconnect', () => {
       setIsConnected(false);
       joinedRef.current = false;
-      toast.toast({ id: 'net', variant: 'warning', title: 'Connection lost', description: 'Trying to reconnect...', durationMs: 0 });
+      if (!intentionalDisconnectRef.current) {
+        toast.toast({ id: 'net', variant: 'warning', title: 'Connection lost', description: 'Trying to reconnect...', durationMs: 0 });
+      }
     });
     s.on('connect_error', () => setIsConnected(false));
 
@@ -1096,7 +1100,7 @@ export default function MobileCompanionPage() {
           type="button"
           onClick={() => setShowPrivacy((v) => !v)}
           aria-expanded={showPrivacy}
-          className="inline-flex items-center gap-1 text-[11px] text-media-fg-muted hover:text-media-fg transition cursor-pointer"
+          className="min-h-[44px] min-w-[44px] px-4 inline-flex items-center justify-center gap-1 text-[11px] text-media-fg-muted hover:text-media-fg transition cursor-pointer"
         >
           <Camera className="w-3 h-3" aria-hidden /> Privacy
         </button>

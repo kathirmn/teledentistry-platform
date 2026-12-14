@@ -1091,10 +1091,12 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
     });
 
     on('case-update', (d, s) => {
-      if (!s.institutionId) return false;
-      const m = instRooms.get(s.roomId);
-      if (m) m.caseDetails = d;
-      io.to(`inst:obs:${s.roomId}`).emit('case-update', d);
+      toRoom(s).emit('case-update', { ...d, updatedBy: s.name });
+      if (s.institutionId) {
+        const m = instRooms.get(s.roomId);
+        if (m) m.caseDetails = d;
+        io.to(`inst:obs:${s.roomId}`).emit('case-update', d);
+      }
     });
 
     on('freeze-studio-state', (d, s) => {

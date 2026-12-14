@@ -12,6 +12,7 @@ import {
   decodeFloorFrame,
   encodeFloorFrame,
 } from '@/lib/webrtc/floor-grid-codec';
+import { probeIce } from '@/lib/precall-checks';
 
 function makeSample(overrides: Partial<PeerStatsSample> = {}): PeerStatsSample {
   return {
@@ -102,5 +103,31 @@ describe('Auto-Hybrid LAN Engine & Stage 0-LAN (lan-ultra)', () => {
       t += 2000;
     }
     expect(state.stage).toBe('optimal');
+  });
+
+  it('resolves STUN probeIce immediately on first srflx candidate without waiting full timeout', async () => {
+    const origPc = globalThis.RTCPeerConnection;
+    let closed = false;
+    class MockPc {
+      onicecandidate: ((e: { candidate: { type: string } | null }) => void) | null = null;
+      createDataChannel() { return {}; }
+      async createOffer() { return { type: 'offer', sdp: 'v=0' }; }
+      async setLocalDescription() {
+        setTimeout(() => {
+          this.onicecandidate?.({ candidate: { type: 'srflx' } });
+        }, 15);
+      }
+      close() { closed = true; }
+    }
+    (globalThis as unknown as { RTCPeerConnection: typeof MockPc }).RTCPeerConnection = MockPc;
+    try {
+      const t0 = Date.now();
+      const res = await probeIce([{ urls: 'stun:stun.l.google.com:19302' }], 6000);
+      expect(res.srflx).toBe(1);
+      expect(Date.now() - t0).toBeLessThan(500);
+      expect(closed).toBe(true);
+    } finally {
+      (globalThis as unknown as { RTCPeerConnection: typeof origPc }).RTCPeerConnection = origPc;
+    }
   });
 });

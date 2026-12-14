@@ -11,6 +11,7 @@ export interface UseLocalHardwareArgs {
   role: ParticipantRole | null;
   devices: Devices;
   isAudioMuted: boolean;
+  isVideoEnabled?: boolean;
   setWebcamStream: (s: MediaStream | null) => void;
   setIntraoralStream: (s: MediaStream | null) => void;
   setAudioStream: (s: MediaStream | null) => void;
@@ -22,7 +23,7 @@ export interface UseLocalHardwareArgs {
  * Junior: intraoral (exact deviceId ladder) + webcam + mic. Senior: webcam + mic.
  * Every re-acquisition first stops the previous track (Windows UVC exclusive lock).
  */
-export function useLocalHardware({ role, devices, isAudioMuted, setWebcamStream, setIntraoralStream, setAudioStream, onCameraLost }: UseLocalHardwareArgs) {
+export function useLocalHardware({ role, devices, isAudioMuted, isVideoEnabled = true, setWebcamStream, setIntraoralStream, setAudioStream, onCameraLost }: UseLocalHardwareArgs) {
   const { videoDevices, selectedWebcamId, selectedIntraoralId, selectedAudioId, acquireCameraWithFallback, reportError, retry } = devices;
 
   const activeIntraoralRef = useRef<MediaStream | null>(null);
@@ -34,6 +35,8 @@ export function useLocalHardware({ role, devices, isAudioMuted, setWebcamStream,
   videoDevicesRef.current = videoDevices;
   const mutedRef = useRef(isAudioMuted);
   mutedRef.current = isAudioMuted;
+  const videoEnabledRef = useRef(isVideoEnabled);
+  videoEnabledRef.current = isVideoEnabled;
   const lostRef = useRef(onCameraLost);
   lostRef.current = onCameraLost;
 
@@ -161,7 +164,7 @@ export function useLocalHardware({ role, devices, isAudioMuted, setWebcamStream,
           }
         }
 
-        if (targetWebId) {
+        if (targetWebId && videoEnabledRef.current) {
           try {
             if (activeWebcamRef.current) {
               stopMediaStream(activeWebcamRef.current);
@@ -196,7 +199,16 @@ export function useLocalHardware({ role, devices, isAudioMuted, setWebcamStream,
           }
         }
       } else {
-        // Senior specialist: single webcam
+        // Senior specialist: single webcam (skip acquisition if user opted out at prejoin)
+        if (!videoEnabledRef.current) {
+          if (activeWebcamRef.current) {
+            stopMediaStream(activeWebcamRef.current);
+            activeWebcamRef.current = null;
+          }
+          setActiveWebcam(null);
+          setWebcamStream(null);
+          return;
+        }
         try {
           if (activeWebcamRef.current) {
             stopMediaStream(activeWebcamRef.current);
@@ -224,7 +236,7 @@ export function useLocalHardware({ role, devices, isAudioMuted, setWebcamStream,
     return () => {
       mounted = false;
     };
-  }, [role, selectedIntraoralId, selectedWebcamId, acquireCameraWithFallback, adoptIntraoral, adoptWebcam, reportError, setIntraoralStream, setWebcamStream]);
+  }, [role, selectedIntraoralId, selectedWebcamId, isVideoEnabled, acquireCameraWithFallback, adoptIntraoral, adoptWebcam, reportError, setIntraoralStream, setWebcamStream]);
 
   /** HardwareFixCard retry: re-scan + re-acquire the last failed device (or the mic) and adopt the stream. */
   const retryDevice = useCallback(async () => {

@@ -37,6 +37,7 @@ export interface SessionHeaderProps {
   sessionStartedAt?: number;
   networkStats: LowBandwidthStats;
   qualityLimitationReason?: string | null;
+  remoteProtectionBy?: string | null;
   onToggleForceLowBandwidth: () => void;
   hasLiveMarkings?: boolean;
   onClearMarkings?: () => void;
@@ -77,6 +78,7 @@ export function SessionHeader({
   sessionStartedAt,
   networkStats,
   qualityLimitationReason: _qualityLimitationReason = null,
+  remoteProtectionBy = null,
   onToggleForceLowBandwidth,
   hasLiveMarkings = false,
   onClearMarkings,
@@ -299,14 +301,20 @@ export function SessionHeader({
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-fg flex items-center gap-1.5">
                         <Activity className="w-3.5 h-3.5 text-accent" aria-hidden />
-                        {tierMeta.full}
+                        Local Link: {tierMeta.full}
                       </span>
-                      {stage !== 'optimal' && (
+                      {(stage !== 'optimal' || remoteProtectionBy) && (
                         <span className="px-2 py-0.5 rounded-full bg-accent-soft text-accent-soft-fg text-[10px] font-semibold shrink-0">
                           Audio + Intraoral Protected
                         </span>
                       )}
                     </div>
+
+                    {remoteProtectionBy && (
+                      <div className="px-2.5 py-1.5 rounded-lg bg-warning-soft border border-warning/30 text-[11px] font-medium text-warning">
+                        Protection active · set by {remoteProtectionBy}
+                      </div>
+                    )}
 
                     <dl className="grid grid-cols-3 gap-2 bg-elevated border border-line rounded-lg p-2 font-mono clinical-nums">
                       <div>
@@ -318,8 +326,12 @@ export function SessionHeader({
                         <dd className="text-fg font-semibold">{num(networkStats.packetLossPercent) ? `${networkStats.packetLossPercent.toFixed(1)}%` : '--'}</dd>
                       </div>
                       <div>
-                        <dt className="text-[11px] text-fg-subtle">Uplink</dt>
-                        <dd className="text-fg font-semibold">{num(networkStats.currentUplinkKbps) ? `${Math.round(networkStats.currentUplinkKbps)} kbps` : '--'}</dd>
+                        <dt className="text-[11px] text-fg-subtle">Your uplink</dt>
+                        <dd className="text-fg font-semibold">
+                          {num(networkStats.currentUplinkKbps) && networkStats.currentUplinkKbps > 0
+                            ? `${Math.round(networkStats.currentUplinkKbps)} kbps`
+                            : '—'}
+                        </dd>
                       </div>
                     </dl>
 

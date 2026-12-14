@@ -466,7 +466,7 @@ export function FloorPoliciesTab({
           />
         </label>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+        <div className="space-y-3 pt-2">
           <div>
             <label className="block text-xs font-medium text-fg-muted mb-1">Hybrid Grid Mode</label>
             <select
@@ -474,32 +474,37 @@ export function FloorPoliciesTab({
               onChange={(e) => setDraft({ ...draft, hybridGridMode: e.target.value as FloorPolicies['hybridGridMode'] })}
               className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
             >
-              <option value="auto">Auto (LAN DataChannel + Cloud Fallback)</option>
+              <option value="auto">Auto (LAN + Cloud Fallback)</option>
               <option value="cloud-only">Cloud Relay Only</option>
             </select>
+            <p className="text-[11px] text-fg-muted mt-1">
+              Uses direct zero-TURN campus LAN DataChannels when available, falling back to Cloud preview relay automatically.
+            </p>
           </div>
-          <div>
-            <label className="block text-xs font-medium text-fg-muted mb-1">Occupied Chair Policy</label>
-            <select
-              value={draft.occupiedChairPolicy}
-              onChange={(e) => setDraft({ ...draft, occupiedChairPolicy: e.target.value as FloorPolicies['occupiedChairPolicy'] })}
-              className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
-            >
-              <option value="mutual">Mutual Co-Consult or Handover</option>
-              <option value="handover-only">Handover Only</option>
-              <option value="block">Block Occupied Chairs</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-fg-muted mb-1">Max Staff Grid Chairs (1–20)</label>
-            <input
-              type="number"
-              min={1}
-              max={20}
-              value={draft.maxStaffGridChairs}
-              onChange={(e) => setDraft({ ...draft, maxStaffGridChairs: Math.min(20, Math.max(1, Number(e.target.value) || 20)) })}
-              className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-fg-muted mb-1">Occupied Chair Policy</label>
+              <select
+                value={draft.occupiedChairPolicy}
+                onChange={(e) => setDraft({ ...draft, occupiedChairPolicy: e.target.value as FloorPolicies['occupiedChairPolicy'] })}
+                className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
+              >
+                <option value="mutual">Mutual Co-Consult or Handover</option>
+                <option value="handover-only">Handover Only</option>
+                <option value="block">Block Occupied Chairs</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-fg-muted mb-1">Max Staff Grid Chairs (1–20)</label>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={draft.maxStaffGridChairs}
+                onChange={(e) => setDraft({ ...draft, maxStaffGridChairs: Math.min(20, Math.max(1, Number(e.target.value) || 20)) })}
+                className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
+              />
+            </div>
           </div>
         </div>
       </div>

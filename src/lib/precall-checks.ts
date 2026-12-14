@@ -139,6 +139,10 @@ export interface IceProbeResult { host: number; srflx: number; relay: number; du
 export async function probeIce(iceServers: RTCIceServer[], timeoutMs = 6000): Promise<IceProbeResult> {
   const t0 = performance.now();
   const counts = { host: 0, srflx: 0, relay: 0 };
+  const wantsRelay = iceServers.some((s) => {
+    const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return urls.some((u) => /^turns?:/i.test(u));
+  });
   let pc: RTCPeerConnection | null = null;
   try {
     pc = new RTCPeerConnection({ iceServers });
@@ -150,6 +154,10 @@ export async function probeIce(iceServers: RTCIceServer[], timeoutMs = 6000): Pr
         if (!e.candidate) { clearTimeout(timer); resolve(); return; }
         const t = e.candidate.type;
         if (t === 'host' || t === 'srflx' || t === 'relay') counts[t]++;
+        if (!wantsRelay && t === 'srflx') {
+          clearTimeout(timer);
+          resolve();
+        }
       };
       p.createOffer().then((o) => p.setLocalDescription(o)).catch((err) => { clearTimeout(timer); reject(err); });
     });

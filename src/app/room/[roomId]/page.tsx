@@ -23,6 +23,7 @@ import { useChairPreviewPublisher } from '@/hooks/useChairPreviewPublisher';
 import { getStaffChairs, requestStaffJoinToken } from '@/lib/staff-api';
 import { MotionPopover } from '@/components/ui/MotionPopover';
 import { storeRoomToken } from '@/lib/lobby-api';
+import { readPrejoinPrefs } from '@/lib/prejoin-prefs';
 import { useAudioOutput } from '@/hooks/useAudioOutput';
 import { useScreenShare } from '@/hooks/useScreenShare';
 import { useCasePersistence } from '@/hooks/useCasePersistence';
@@ -146,6 +147,9 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   const [isWrapUpOpen, setIsWrapUpOpen] = useState(false);
   const [pdfExported, setPdfExported] = useState(false);
   const [activeFreezeSnapshot, setActiveFreezeSnapshot] = useState<FreezeFramePayload | null>(null);
+  const [isFreezeDraft, setIsFreezeDraft] = useState(false);
+  const [caseSyncedAt, setCaseSyncedAt] = useState<number | null>(null);
+  const remoteCaseSyncRef = useRef(false);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const isChatOpenRef = useRef(false);
   isChatOpenRef.current = dockOpen && dockTab === 'chat';
@@ -242,13 +246,22 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   const monitorResumeRef = useRef<(feed: VideoFeedType) => void>(() => undefined);
   const monitorHandoverRef = useRef<() => void>(() => undefined);
 
+  const prejoinPrefsRef = useRef(readPrejoinPrefs(roomId));
+
   const rtc = useWebRTC({
     roomId,
     token,
     disableP2PMedia: useSfu,
+    initialAudioMuted: prejoinPrefsRef.current ? !prejoinPrefsRef.current.micEnabled : false,
+    initialVideoEnabled: prejoinPrefsRef.current ? prejoinPrefsRef.current.camEnabled : true,
     registerAudioElement,
     unregisterAudioElement,
     onSnapshotReceived: handleSnapshotReceived,
+    draftOnlySnapshots: snapshotBehaviour === 'open-studio',
+    onDraftSnapshotCaptured: (payload) => {
+      setIsFreezeDraft(true);
+      setActiveFreezeSnapshot(payload);
+    },
     onSnapshotSendFailed: (_id, reason) => toastRef.current.error('Snapshot not delivered', `Saved locally, but the colleague did not receive it (${reason}).`),
     onStrokeReceived: (stroke) => setExternalStrokes((prev) => [...prev.slice(-30), stroke]),
     onClearStrokes: () => {
@@ -258,6 +271,19 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     onChatMessageReceived: (msg: ChatMessage) => {
       persistence.appendChat(msg);
       if (!isChatOpenRef.current && msg.senderId !== selfRef.current?.id) setUnreadChatCount((c) => c + 1);
+    },
+    onCaseUpdateReceived: (d) => {
+      remoteCaseSyncRef.current = true;
+      persistence.updateCaseDetails({
+        patientAlias: d.patientAlias ?? '',
+        clinicName: d.clinicName ?? '',
+        chiefComplaint: d.chiefComplaint ?? '',
+        provisionalDiagnosis: d.provisionalDiagnosis ?? '',
+        treatmentPlan: d.treatmentPlan ?? '',
+        followUp: d.followUp ?? '',
+        notes: d.notes ?? '',
+      });
+      setCaseSyncedAt(Date.now());
     },
     onPairingRevoked: () => toastRef.current.warning('Pairing revoked', 'The mobile companion was unpaired.'),
     onRemoteResumeFeed: (feed) => monitorResumeRef.current(feed),
@@ -279,6 +305,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     sendChatMessage,
     broadcastTier,
     broadcastStageState,
+    remoteProtectionBy,
     remotePausedFeeds,
     remoteRequestedPauses,
     remoteRecvLossPct,
@@ -383,13 +410,22 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     onFrame: emitInstitutionPreviewFrame,
   });
 
+  const hasMountedCaseSyncRef = useRef(false);
   useEffect(() => {
-    if (!institutionId) return;
+    if (remoteCaseSyncRef.current) {
+      remoteCaseSyncRef.current = false;
+      return;
+    }
+    const hasContent = Object.values(persistence.caseDetails).some((v) => typeof v === 'string' && v.trim().length > 0);
+    if (!hasMountedCaseSyncRef.current) {
+      hasMountedCaseSyncRef.current = true;
+      if (!hasContent) return;
+    }
     const t = setTimeout(() => {
       emitCaseUpdate(persistence.caseDetails);
-    }, 500);
+    }, 300);
     return () => clearTimeout(t);
-  }, [institutionId, persistence.caseDetails, emitCaseUpdate]);
+  }, [persistence.caseDetails, emitCaseUpdate]);
 
   useEffect(() => {
     if (!institutionId) return;
@@ -436,6 +472,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     role,
     devices,
     isAudioMuted,
+    isVideoEnabled: rtc.isVideoEnabled,
     setWebcamStream,
     setIntraoralStream,
     setAudioStream,
@@ -602,8 +639,14 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
 
   const pausedFeeds = useMemo(() => {
     const out: Partial<Record<VideoFeedType, FeedPauseReason>> = {};
+    const connectedByFeed: Record<VideoFeedType, boolean> = {
+      intraoral: hasLiveIntraoral || (!isJunior && juniorLinkState === 'connected'),
+      webcam: Boolean(activeWebcam) || (!isJunior && juniorLinkState === 'connected'),
+      mobile: hasLiveMobile,
+      'senior-cam': Boolean(activeSenior) || seniorLinkState === 'connected',
+    };
     FEEDS.forEach((f) => {
-      if (monitor.pausedFeeds[f]) out[f] = 'bandwidth';
+      if (monitor.pausedFeeds[f] && connectedByFeed[f]) out[f] = 'bandwidth';
     });
     if (isMobileBackgrounded) out.mobile = 'os-background';
     const bad = (l: LinkState) => l === 'reconnecting' || l === 'failed';
@@ -614,7 +657,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
       out.webcam = 'reconnecting';
     }
     return out;
-  }, [monitor.pausedFeeds, isMobileBackgrounded, mobileLinkState, seniorLinkState, juniorLinkState, isJunior]);
+  }, [monitor.pausedFeeds, isMobileBackgrounded, mobileLinkState, seniorLinkState, juniorLinkState, isJunior, hasLiveIntraoral, activeWebcam, hasLiveMobile, activeSenior]);
 
   const { speakingFeeds, mutedFeeds } = useMemo(() => {
     const speaking: Partial<Record<ViewportFeedType, boolean>> = {};
@@ -763,6 +806,11 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
       timestamp: Date.now(),
       notes: 'Captured from shared screen / radiograph',
     };
+    if (behaviourRef.current === 'open-studio') {
+      setIsFreezeDraft(true);
+      setActiveFreezeSnapshot(payload);
+      return;
+    }
     handleSnapshotReceived(payload);
     void shareSnapshot(payload);
   }, [handleSnapshotReceived, shareSnapshot]);
@@ -875,6 +923,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
           sessionStartedAt={persistence.sessionStartedAt}
           networkStats={bannerStats}
           qualityLimitationReason={monitor.metrics?.qualityLimitationReason ?? null}
+          remoteProtectionBy={remoteProtectionBy}
           onToggleForceLowBandwidth={monitor.toggleForcedLowBandwidth}
           hasLiveMarkings={hasLiveMarkings}
           onClearMarkings={() => {
@@ -1155,11 +1204,15 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
               onClose={() => setDockOpen(false)}
               snapshots={persistence.snapshots}
               onDeleteSnapshot={persistence.removeSnapshot}
-              onSelectSnapshotToAnnotate={(snap) => setActiveFreezeSnapshot(snap)}
+              onSelectSnapshotToAnnotate={(snap) => {
+                setIsFreezeDraft(false);
+                setActiveFreezeSnapshot(snap);
+              }}
               roomId={roomId}
               dentistName={self.name}
               consultants={participants.filter((p) => p.role === 'senior-doctor')}
               chatMessages={persistence.chatMessages}
+              caseSyncedAt={caseSyncedAt}
               caseDetails={persistence.caseDetails}
               onCaseDetailsChange={persistence.updateCaseDetails}
               sessionStartedAt={persistence.sessionStartedAt}
@@ -1192,6 +1245,8 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
         role={role}
         isAudioMuted={isAudioMuted}
         onToggleAudio={toggleAudio}
+        isVideoEnabled={rtc.isVideoEnabled}
+        onToggleVideo={rtc.toggleVideo}
         onOpenDeviceModal={() => setIsDeviceModalOpen(true)}
         onOpenMobileModal={() => setIsMobileModalOpen(true)}
         onTriggerSnapshot={handleTriggerSnapshot}
@@ -1247,8 +1302,24 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
             currentUserRole={role}
             currentUserId={self.id}
             currentUserName={self.name}
-            onClose={() => setActiveFreezeSnapshot(null)}
-            onSaveToGallery={persistence.upsertSnapshot}
+            onClose={() => {
+              setActiveFreezeSnapshot(null);
+              setIsFreezeDraft(false);
+            }}
+            isDraft={isFreezeDraft}
+            onDiscard={() => {
+              setActiveFreezeSnapshot(null);
+              setIsFreezeDraft(false);
+            }}
+            onSaveToGallery={(annotated) => {
+              if (isFreezeDraft) {
+                setIsFreezeDraft(false);
+                handleSnapshotReceived(annotated);
+                void shareSnapshot(annotated);
+              } else {
+                persistence.upsertSnapshot(annotated);
+              }
+            }}
             onBroadcastAnnotationUpdate={(update) => socket?.emit('freeze-annotation-update', update)}
             externalUpdate={freezeAnnotationUpdate}
             onImportImage={handleImportImage}

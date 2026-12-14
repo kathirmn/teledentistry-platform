@@ -17,12 +17,15 @@ import {
   PhoneOff,
   Smartphone,
   Video,
+  VideoOff,
 } from 'lucide-react';
 
 export interface ControlDockProps {
   role: ParticipantRole;
   isAudioMuted: boolean;
   onToggleAudio: () => void;
+  isVideoEnabled?: boolean;
+  onToggleVideo?: () => void;
   onOpenDeviceModal: () => void;
   onOpenMobileModal: () => void;
   onTriggerSnapshot: () => void;
@@ -52,6 +55,8 @@ export function ControlDock({
   role,
   isAudioMuted,
   onToggleAudio,
+  isVideoEnabled = true,
+  onToggleVideo,
   onOpenDeviceModal,
   onOpenMobileModal,
   onTriggerSnapshot,
@@ -188,6 +193,21 @@ export function ControlDock({
             )}
           </AnimatePresence>
         </div>
+
+        {onToggleVideo && (
+          <button
+            type="button"
+            onClick={onToggleVideo}
+            aria-label={isVideoEnabled ? 'Turn camera off' : 'Turn camera on'}
+            aria-pressed={!isVideoEnabled}
+            className={`${ITEM_BASE} ${
+              !isVideoEnabled ? 'bg-danger-soft text-danger border border-danger/40' : 'text-fg hover:bg-elevated'
+            }`}
+          >
+            {isVideoEnabled ? <Video className="w-[18px] h-[18px]" aria-hidden /> : <VideoOff className="w-[18px] h-[18px]" aria-hidden />}
+            <span>{isVideoEnabled ? 'Cam' : 'Cam Off'}</span>
+          </button>
+        )}
 
         {isJunior && (
           <>

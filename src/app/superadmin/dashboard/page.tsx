@@ -653,7 +653,7 @@ export default function SuperadminDashboardPage() {
       <MotionModal isOpen={addInstOpen} onBackdropClick={() => setAddInstOpen(false)} className="w-full max-w-md rounded-2xl bg-surface border border-line p-5 shadow-2xl space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="font-display text-lg font-semibold text-fg">Add Institution</h2>
-          <button type="button" onClick={() => setAddInstOpen(false)} aria-label="Close" className="p-1.5 rounded-lg text-fg-muted hover:text-fg">
+          <button type="button" onClick={() => setAddInstOpen(false)} aria-label="Close" className="p-1.5 rounded-lg text-fg-muted hover:text-fg transition-all duration-150 active:scale-[0.97] cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -704,7 +704,7 @@ export default function SuperadminDashboardPage() {
           <button
             type="submit"
             disabled={creatingInst}
-            className="w-full h-10 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg text-xs font-semibold cursor-pointer"
+            className="w-full h-10 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer"
           >
             {creatingInst ? 'Creating...' : 'Create Institution'}
           </button>

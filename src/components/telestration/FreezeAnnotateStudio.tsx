@@ -50,6 +50,8 @@ interface FreezeAnnotateStudioProps {
   currentUserName: string;
   onClose: () => void;
   onSaveToGallery: (annotatedSnapshot: FreezeFramePayload) => void;
+  isDraft?: boolean;
+  onDiscard?: () => void;
   onBroadcastAnnotationUpdate?: (update: {
     snapshotId: string;
     strokes: TelestrationStroke[];
@@ -78,6 +80,8 @@ export function FreezeAnnotateStudio({
   currentUserName,
   onClose,
   onSaveToGallery,
+  isDraft = false,
+  onDiscard,
   onBroadcastAnnotationUpdate,
   externalUpdate,
   onImportImage,
@@ -472,14 +476,26 @@ export function FreezeAnnotateStudio({
           )}
 
           {!readOnly && (
-            <button
-              type="button"
-              onClick={handleSave}
-              className="h-9 px-3.5 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg font-semibold text-xs inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.97] cursor-pointer"
-            >
-              <Save className="w-3.5 h-3.5" aria-hidden />
-              <span>Save to Case Gallery</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {isDraft && (
+                <button
+                  type="button"
+                  onClick={onDiscard ?? onClose}
+                  className="h-9 px-3 rounded-xl bg-elevated hover:bg-sunken border border-line text-fg-muted hover:text-fg font-semibold text-xs inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.97] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden />
+                  <span>Discard</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSave}
+                className="h-9 px-3.5 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg font-semibold text-xs inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.97] cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" aria-hidden />
+                <span>Save to Case Gallery</span>
+              </button>
+            </div>
           )}
 
           <button

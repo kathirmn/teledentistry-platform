@@ -12,12 +12,12 @@ test('@slow bandwidth monitor shows real metrics under throttling and the forced
 
   await expectPlayingVideo(senior.page, '[data-feed="webcam"] video');
   await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
-  const banner = junior.page.getByText(/^(Optimal|Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first();
+  const banner = junior.page.getByText(/^(?:Local Link:\s*)?(Optimal|Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first();
   await expect(banner).toBeVisible();
 
   // Real metrics: numeric RTT / uplink appear (not "Measuring…" forever) and are not constant noise.
-  await junior.page.waitForFunction(() => /RTT\s*\d+ms/.test(document.body.innerText) && /Uplink\s*\d+\s*kbps/.test(document.body.innerText), undefined, { timeout: 45_000 });
-  const readUplink = () => junior.page.evaluate(() => Number(/Uplink\s*(\d+)\s*kbps/.exec(document.body.innerText)?.[1] ?? NaN));
+  await junior.page.waitForFunction(() => /RTT\s*\d+ms/.test(document.body.innerText) && /(?:Your )?Uplink\s*\d+\s*kbps/i.test(document.body.innerText), undefined, { timeout: 45_000 });
+  const readUplink = () => junior.page.evaluate(() => Number(/(?:Your )?Uplink\s*(\d+)\s*kbps/i.exec(document.body.innerText)?.[1] ?? NaN));
   const samples = new Set<number>();
   for (let i = 0; i < 4; i++) {
     samples.add(await readUplink());
@@ -36,7 +36,7 @@ test('@slow bandwidth monitor shows real metrics under throttling and the forced
   // Forced low-bandwidth tier -> Survival Mode + Audio + Intraoral Protected badge
   await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
   await junior.page.getByRole('button', { name: /low-bw mode/i }).click();
-  await expect(junior.page.getByText(/^(Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first()).toBeVisible({ timeout: 20_000 });
+  await expect(junior.page.getByText(/^(?:Local Link:\s*)?(Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first()).toBeVisible({ timeout: 20_000 });
   await expect(junior.page.getByText('Audio + Intraoral Protected').first()).toBeVisible();
   await expect(junior.page.getByRole('button', { name: /FORCED ON/ })).toBeVisible();
 

@@ -9,6 +9,7 @@ test('case summary PDF export after a snapshot', async ({ browser }) => {
 
   await junior.page.locator('body').click({ position: { x: 5, y: 400 } });
   await junior.page.keyboard.press('Space');
+  await junior.page.getByRole('button', { name: /save to case gallery/i }).click();
   await expect(junior.page.getByText(/Snapshot #1 saved/)).toBeVisible({ timeout: 20_000 });
   const close = junior.page.getByRole('button', { name: 'Close studio' });
   await close.waitFor({ state: 'visible', timeout: 5000 }).catch(() => undefined);

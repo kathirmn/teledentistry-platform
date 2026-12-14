@@ -10,6 +10,7 @@ import type { PublicInstitution } from '@/lib/protocol';
 import { DEFAULT_INSTITUTION_ID, INSTITUTIONS } from '@/lib/institutions';
 import { getPublicInstitutions } from '@/lib/institution-api';
 import { getStaffMe, loginStaff } from '@/lib/staff-api';
+import { savePrejoinPrefs, type PrejoinMediaPrefs } from '@/lib/prejoin-prefs';
 import {
   ApiError,
   createRoom,
@@ -74,6 +75,8 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<CreatedRoom | null>(null);
   const [copied, setCopied] = useState(false);
+  const [instLoading, setInstLoading] = useState(institutionMode);
+  const prejoinPrefsRef = useRef<PrejoinMediaPrefs>({ micEnabled: true, camEnabled: true });
   const initRef = useRef(false);
 
   useEffect(() => {
@@ -94,7 +97,10 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
           setDepartmentId((cur) => (inst.departmentDetails!.some((d) => d.id === cur) ? cur : inst.departmentDetails![0].id));
         }
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setInstLoading(false);
+      });
     getStaffMe()
       .then((me) => {
         if (!cancelled) setExistingStaff({ fullName: me.fullName, institutionName: me.institutionName });
@@ -187,6 +193,7 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
           : undefined
       );
       storeRoomToken(res.roomId, res.token);
+      savePrejoinPrefs(res.roomId, prejoinPrefsRef.current);
       if (institutionMode) {
         router.push(`/room/${res.roomId}`);
         return;
@@ -224,6 +231,7 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
       const rid = normalizeRoomId(roomId);
       const res = await joinRoom(rid, inviteToken, name);
       storeRoomToken(res.roomId, res.token);
+      savePrejoinPrefs(res.roomId, prejoinPrefsRef.current);
       router.push(`/room/${res.roomId}`);
     } catch (err) {
       setFormError(describe(err));
@@ -297,7 +305,12 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 xl:gap-16 items-center">
               {/* Left Column (~58%): Video-First Studio Preview */}
               <div className="lg:col-span-7">
-                <PreCallPanel roomToken={created?.token ?? null} />
+                <PreCallPanel
+                  roomToken={created?.token ?? null}
+                  onMediaPrefsChange={(p) => {
+                    prejoinPrefsRef.current = p;
+                  }}
+                />
               </div>
 
               {/* Right Column (~42%): Unboxed Editorial Setup */}
@@ -551,7 +564,11 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
                             <label htmlFor="department-select" className="block text-xs font-medium text-fg-muted mb-1.5">
                               Department
                             </label>
-                            {deptDetails.length > 0 ? (
+                            {instLoading && deptDetails.length === 0 ? (
+                              <select id="department-select" disabled className={INPUT_CLS}>
+                                <option>Loading departments...</option>
+                              </select>
+                            ) : deptDetails.length > 0 ? (
                               <select
                                 id="department-select"
                                 value={departmentId}

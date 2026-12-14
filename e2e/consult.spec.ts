@@ -69,6 +69,7 @@ test.describe('two-party consultation', () => {
     await expect(junior.page.getByRole('dialog')).toHaveCount(0);
     await junior.page.locator('body').click({ position: { x: 5, y: 400 } });
     await junior.page.keyboard.press('Space');
+    await junior.page.getByRole('button', { name: /save to case gallery/i }).click();
     await expect(junior.page.getByText(/Snapshot #2 saved/)).toBeVisible({ timeout: 20_000 });
     await closeStudioIfOpen(junior.page);
     await closeStudioIfOpen(senior.page);
