@@ -14,12 +14,21 @@ import { MotionRoot } from '@/components/ui/MotionRoot';
 import { ServiceWorkerRegistrar } from '@/components/ui/ServiceWorkerRegistrar';
 
 export const metadata: Metadata = {
-  title: 'Clinical Dental Teleconsultation | Teledentistry',
-  description: 'Real-time multi-feed clinical dental teleconsultation, live intraoral mentorship, and local-first case documentation',
+  title: {
+    default: 'Dentavision — Clinical Teledentistry',
+    template: '%s | Dentavision',
+  },
+  description: 'Dentavision real-time multi-feed clinical dental teleconsultation, live intraoral mentorship, and local-first case documentation',
   manifest: '/manifest.webmanifest',
-  applicationName: 'Teledentistry',
-  appleWebApp: { capable: true, title: 'Teledentistry', statusBarStyle: 'black-translucent' },
-  icons: { icon: '/icons/icon.svg', apple: '/icons/icon.svg' },
+  applicationName: 'Dentavision',
+  appleWebApp: { capable: true, title: 'Dentavision', statusBarStyle: 'black-translucent' },
+  icons: {
+    icon: [
+      { url: '/favicon.ico', sizes: 'any' },
+      { url: '/brand/dentavision-mark.png', type: 'image/png', sizes: '512x512' },
+    ],
+    apple: '/brand/dentavision-mark.png',
+  },
 };
 
 export const viewport: Viewport = {

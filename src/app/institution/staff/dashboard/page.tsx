@@ -25,6 +25,7 @@ import { storeRoomToken } from '@/lib/lobby-api';
 import { getStaffMe, logoutStaff, requestStaffJoinToken, StaffApiError } from '@/lib/staff-api';
 import { useStaffFloorGrid } from '@/hooks/useStaffFloorGrid';
 import type { TileCameraChoice } from '@/hooks/useChairPreviewPublisher';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 import { MotionModal } from '@/components/ui/MotionModal';
 import { useToast } from '@/components/ui/Toast';
@@ -267,6 +268,7 @@ export default function StaffFloorDashboardPage() {
       {/* Slim 56px Floor Command Header */}
       <header className="h-14 shrink-0 border-b border-line/70 px-4 sm:px-6 flex items-center justify-between gap-3 bg-canvas">
         <div className="flex items-center gap-2.5 min-w-0">
+          <BrandLogo size="sm" showWordmark={false} />
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-accent-soft text-accent-soft-fg border border-accent/30 truncate">
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden />
             <span className="truncate">{session.institutionName}</span>

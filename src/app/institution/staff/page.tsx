@@ -8,6 +8,7 @@ import type { PublicInstitution } from '@/lib/protocol';
 import { DEFAULT_INSTITUTION_ID, INSTITUTIONS } from '@/lib/institutions';
 import { getPublicInstitutions } from '@/lib/institution-api';
 import { getStaffMe, loginStaff, StaffApiError } from '@/lib/staff-api';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 
 const INPUT_CLS =
@@ -74,8 +75,8 @@ export default function StaffLoginPage() {
   return (
     <div className="flex-1 flex flex-col bg-canvas">
       <header className="h-14 shrink-0 border-b border-line/70 px-5 sm:px-8 flex items-center justify-between">
-        <Link href="/institution" className="font-display text-base font-bold tracking-tight text-fg">
-          Teledentistry · Senior Staff
+        <Link href="/institution" className="inline-flex items-center">
+          <BrandLogo size="md" subtitle="Senior Staff" />
         </Link>
         <ThemeSwitcher />
       </header>

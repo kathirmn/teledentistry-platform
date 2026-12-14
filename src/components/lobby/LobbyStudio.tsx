@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { ArrowRight, Check, Copy, Loader2, ShieldCheck } from 'lucide-react';
 import { AnimatePresence, m } from 'framer-motion';
 import { EASE_SURFACE, SPRING_SNAPPY } from '@/lib/motion';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import type { ParticipantRole } from '@/lib/webrtc-types';
 import type { PublicInstitution } from '@/lib/protocol';
 import { DEFAULT_INSTITUTION_ID, INSTITUTIONS } from '@/lib/institutions';
@@ -37,16 +38,6 @@ const INPUT_CLS =
 
 const PRIMARY_BTN =
   'w-full h-12 flex items-center justify-center gap-2 px-6 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 text-accent-fg font-semibold text-sm transition-all duration-150 active:scale-[0.97] cursor-pointer';
-
-/** Minimalist geometric dental/clinical brand mark (no generic icon box). */
-function BrandMark() {
-  return (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-accent shrink-0">
-      <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" stroke="currentColor" strokeWidth="1.75" />
-      <path d="M12 7.25v9.5M7.25 12h9.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-    </svg>
-  );
-}
 
 export function LobbyStudio({ institutionMode = false }: { institutionMode?: boolean }) {
   const router = useRouter();
@@ -278,8 +269,7 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
       {/* Clean 56px Full-Width Top Navbar */}
       <header className="h-14 shrink-0 border-b border-line/70 px-5 sm:px-8 flex items-center justify-between bg-canvas">
         <div className="flex items-center gap-2.5">
-          <BrandMark />
-          <span className="font-display text-base font-bold tracking-tight text-fg">Teledentistry</span>
+          <BrandLogo size="md" />
         </div>
 
         <div className="flex items-center gap-2.5">

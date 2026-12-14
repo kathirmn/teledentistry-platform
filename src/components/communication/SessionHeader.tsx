@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, m } from 'framer-motion';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import { POPOVER_MOTION, SPRING_SNAPPY } from '@/lib/motion';
 import { ParticipantRole } from '@/lib/webrtc-types';
 import { useSessionTimer } from '@/hooks/useSessionTimer';
@@ -57,15 +58,6 @@ const LINK_STYLE: Record<PeerLinkState, { dot: string; text: string; word: strin
   failed: { dot: 'bg-danger', text: 'text-danger', word: 'Failed' },
   absent: { dot: 'bg-fg-subtle', text: 'text-fg-muted', word: 'Waiting' },
 };
-
-function BrandMark() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-accent shrink-0">
-      <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" stroke="currentColor" strokeWidth="1.75" />
-      <path d="M12 7.25v9.5M7.25 12h9.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-    </svg>
-  );
-}
 
 const num = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
 
@@ -202,7 +194,7 @@ export function SessionHeader({
     <header className="h-[52px] shrink-0 bg-surface border-b border-line px-3 sm:px-4 flex items-center justify-between gap-2 select-none z-30">
       {/* Left: Brand, Room Code, Invite (Junior), Timer, Recording HUD, Peer Status */}
       <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
-        <BrandMark />
+        <BrandLogo size="sm" showWordmark={false} />
 
         <button
           type="button"

@@ -22,6 +22,7 @@ import {
   logoutInstitutionAdmin,
 } from '@/lib/institution-api';
 import { DepartmentsTab, FloorPoliciesTab, StaffGovernanceTab } from '@/components/institution/AdminGovernanceTabs';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 
 type FilterKind = 'all' | 'live-mentorship' | 'waiting' | 'network-alert';
@@ -58,15 +59,6 @@ function formatAgo(capturedAt: number, now: number): string {
   const sec = Math.max(0, Math.floor((now - capturedAt) / 1000));
   if (sec < 2) return 'Just now';
   return `Updated ${sec}s ago`;
-}
-
-function BrandMark() {
-  return (
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-accent shrink-0">
-      <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" stroke="currentColor" strokeWidth="1.75" />
-      <path d="M12 7.25v9.5M7.25 12h9.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-    </svg>
-  );
 }
 
 export default function InstitutionDashboardPage() {
@@ -217,7 +209,7 @@ export default function InstitutionDashboardPage() {
       {/* Slim 56px Command Header */}
       <header className="h-14 shrink-0 border-b border-line/70 px-4 sm:px-6 flex items-center justify-between gap-3 bg-canvas">
         <div className="flex items-center gap-3 min-w-0">
-          <BrandMark />
+          <BrandLogo size="sm" compact />
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-accent-soft text-accent-soft-fg border border-accent/30 truncate whitespace-nowrap">
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden />
             <span className="truncate">{session.institutionName} · Live Command</span>

@@ -6,6 +6,7 @@ import { ArrowRight, Loader2, ShieldCheck } from 'lucide-react';
 import { DEFAULT_INSTITUTION_ID, INSTITUTIONS } from '@/lib/institutions';
 import type { PublicInstitution } from '@/lib/protocol';
 import { getInstitutionMe, getPublicInstitutions, InstitutionApiError, loginInstitutionAdmin } from '@/lib/institution-api';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 
 const INPUT_CLS =
@@ -13,15 +14,6 @@ const INPUT_CLS =
 
 const PRIMARY_BTN =
   'w-full h-12 flex items-center justify-center gap-2 px-6 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 text-accent-fg font-semibold text-sm transition-all duration-150 active:scale-[0.97] cursor-pointer';
-
-function BrandMark() {
-  return (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-accent shrink-0">
-      <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" stroke="currentColor" strokeWidth="1.75" />
-      <path d="M12 7.25v9.5M7.25 12h9.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-    </svg>
-  );
-}
 
 export default function InstitutionAdminLoginPage() {
   const router = useRouter();
@@ -77,8 +69,7 @@ export default function InstitutionAdminLoginPage() {
     <div className="flex-1 flex flex-col bg-canvas overflow-hidden">
       <header className="h-14 shrink-0 border-b border-line/70 px-5 sm:px-8 flex items-center justify-between bg-canvas">
         <div className="flex items-center gap-2.5">
-          <BrandMark />
-          <span className="font-display text-base font-bold tracking-tight text-fg">Teledentistry</span>
+          <BrandLogo size="md" />
           <span className="hidden sm:inline-flex items-center text-[11px] font-semibold px-2 py-0.5 rounded-full bg-elevated border border-line text-fg-muted">
             Institution Command
           </span>

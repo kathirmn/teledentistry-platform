@@ -45,6 +45,7 @@ import {
   type SuperadminOverviewResponse,
 } from '@/lib/superadmin-api';
 import { MotionModal } from '@/components/ui/MotionModal';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 import { useToast } from '@/components/ui/Toast';
 
@@ -321,7 +322,8 @@ export default function SuperadminDashboardPage() {
       {/* Slim 56px Superadmin Header */}
       <header className="h-14 shrink-0 border-b border-line/70 px-4 sm:px-6 flex items-center justify-between gap-3 bg-canvas">
         <div className="flex items-center gap-3 min-w-0">
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-accent-soft text-accent-soft-fg border border-accent/30">
+          <BrandLogo size="sm" compact />
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-accent-soft text-accent-soft-fg border border-accent/30 whitespace-nowrap shrink-0">
             <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden />
             <span>Superadmin Console</span>
           </span>

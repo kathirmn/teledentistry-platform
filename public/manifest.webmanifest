@@ -1,15 +1,15 @@
 {
-  "name": "Teledentistry Clinical Mentorship Platform",
-  "short_name": "Teledentistry",
-  "description": "Real-time remote clinical teledentistry mentorship",
+  "name": "Dentavision — Clinical Teledentistry",
+  "short_name": "Dentavision",
+  "description": "Real-time multi-feed clinical dental teleconsultation and live intraoral mentorship",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#020617",
-  "theme_color": "#020617",
+  "background_color": "#0F1114",
+  "theme_color": "#0F766E",
   "icons": [
-    { "src": "/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
-    { "src": "/icons/icon-maskable.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+    { "src": "/brand/dentavision-mark.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/brand/dentavision-mark.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

@@ -41,6 +41,15 @@
   --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* Brand mark theme swap — zero hydration flash */
+.brand-mark-dark { display: none; }
+:root[data-theme='operatory-dark'] .brand-mark-light,
+:root[data-theme='surgical-dark'] .brand-mark-light,
+:root[data-theme='high-contrast'] .brand-mark-light { display: none; }
+:root[data-theme='operatory-dark'] .brand-mark-dark,
+:root[data-theme='surgical-dark'] .brand-mark-dark,
+:root[data-theme='high-contrast'] .brand-mark-dark { display: block; }
+
 /* Operatory Neutral Dark: true achromatic charcoal — zero blue/navy cast next to intraoral video */
 :root[data-theme='operatory-dark'],
 :root[data-theme='surgical-dark'] {

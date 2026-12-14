@@ -79,14 +79,31 @@ export async function exportCasePdf(input: ExportCasePdfInput): Promise<ExportCa
   // Header banner
   doc.setFillColor(11, 17, 32);
   doc.rect(0, 0, pageW, 28, 'F');
+  let titleX = margin;
+  if (typeof window !== 'undefined' && typeof fetch === 'function') {
+    try {
+      const res = await fetch('/brand/dentavision-mark-dark.png');
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        const dataUrl = `data:image/png;base64,${btoa(bin)}`;
+        doc.addImage(dataUrl, 'PNG', margin, 6, 15, 15);
+        titleX = margin + 19;
+      }
+    } catch {
+      // ignore logo fetch failure in offline/test environments
+    }
+  }
   doc.setTextColor(255, 255, 255);
-  doc.setFontSize(16);
+  doc.setFontSize(15);
   doc.setFont('helvetica', 'bold');
-  doc.text('TELEDENTISTRY CLINICAL MENTORSHIP REPORT', margin, 14);
+  doc.text('DENTAVISION  |  CLINICAL CONSULTATION SUMMARY', titleX, 14);
   doc.setFontSize(9);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(6, 182, 212);
-  doc.text(pdfSafe(`SESSION ID: ${roomId}  |  GENERATED: ${new Date().toLocaleString()}`), margin, 22);
+  doc.text(pdfSafe(`SESSION ID: ${roomId}  |  GENERATED: ${new Date().toLocaleString()}`), titleX, 21.5);
   y = 36;
 
   // Session metadata
@@ -247,7 +264,7 @@ export async function exportCasePdf(input: ExportCasePdfInput): Promise<ExportCa
   }
   await yieldToMain();
 
-  const fileName = `Teledentistry_Case_${roomId}_${new Date(endedAt).toISOString().slice(0, 10)}.pdf`;
+  const fileName = `Dentavision_Case_${roomId}_${new Date(endedAt).toISOString().slice(0, 10)}.pdf`;
   const bytes = new Uint8Array(doc.output('arraybuffer'));
   return { fileName, bytes };
 }
