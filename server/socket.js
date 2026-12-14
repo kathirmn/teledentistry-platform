@@ -1,8 +1,9 @@
 'use strict';
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 const { validateEvent } = require('./validation');
 const { createBucket } = require('./rate-limit');
-const { seniorCap } = require('./room-store');
+const { seniorCapForRoom } = require('./room-store');
 const { TokenError } = require('./tokens');
 const { createQosAggregator } = require('./qos-summary');
 
@@ -23,6 +24,8 @@ const EVENT_LIMITS = {
   'case-update': [2, 5],
   'freeze-studio-state': [4, 10],
   'institution-snapshot-sync': [2, 5],
+  'junior-help-request': [2, 5],
+  'junior-help-cancel': [2, 5],
 };
 const SENIOR_OR_JUNIOR = ['junior-dentist', 'senior-doctor'];
 // Role restrictions per event. Unlisted events are allowed for every joined role.
@@ -38,6 +41,8 @@ const EVENT_ROLES = {
   'freeze-studio-state': SENIOR_OR_JUNIOR,
   'institution-snapshot-sync': SENIOR_OR_JUNIOR,
   'institution-preview-frame': ['junior-dentist'],
+  'junior-help-request': ['junior-dentist'],
+  'junior-help-cancel': ['junior-dentist'],
   'mobile-visibility-change': ['mobile-cam'],
   'mobile-device-status': ['mobile-cam'],
 };
@@ -46,15 +51,13 @@ const MAX_INST_CHAT = 200;
 const MAX_INST_SNAPSHOTS = 15;
 const MAX_INST_STROKES = 30;
 const MAX_P2P_OBSERVERS = 2;
+const MAX_LAN_GRID_VIEWERS = 3;
+const STALE_MENTOR_MS = 20_000;
+const PROPOSAL_TIMEOUT_MS = 30_000;
 
-/**
- * Create the Socket.IO server (not yet attached to an http server; call io.attach(server)).
- * @returns {{io, close(): Promise<void>, revokeMobile(roomId): Promise<void>, listInstitutionRooms(institutionId): Promise<any[]>}}
- */
-function createSocketServer({ config, store, tokens, ice, audit, logger, limiters, clientIp, redis, metrics = null, qos = createQosAggregator(), institutionAuth = null, repository = null }) {
+function createSocketServer({ config, store, tokens, ice, audit, logger, limiters, clientIp, redis, metrics = null, qos = createQosAggregator(), institutionAuth = null, staffAuth = null, repository = null }) {
   const log = logger.child({ component: 'socket' });
   const hasLiveKit = Boolean(config.livekit);
-  const maxSenior = seniorCap(hasLiveKit);
 
   const io = new Server({
     cors: {
@@ -96,6 +99,11 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
   const instRooms = new Map(); // roomId -> Institutional Room Mirror (only when room.institutionId !== null)
   const wallWatchers = new Map(); // institutionId -> Set<socketId>
   const obsWatchers = new Map(); // roomId -> Set<socketId>
+  const staffFloorWatchers = new Map(); // institutionId -> Map<socketId, StaffWatcher>
+  const chairLanViewers = new Map(); // roomId -> Set<staffSocketId>
+  const chairProposals = new Map(); // proposalId -> Proposal
+  const approvedJoinProposals = new Map(); // approvalId -> { roomId, staffId, mode, expiresAt }
+  const seniorDisconnectedAt = new Map(); // roomId -> Map<staffId, number>
 
   const relayedChildren = new Map();
   const countRelayed = (event) => {
@@ -169,6 +177,12 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
       cctvPreviewEnabled: inst?.settings?.cctvPreviewEnabled ?? true,
       cctvPreviewIntervalSec: inst?.settings?.cctvPreviewIntervalSec ?? plat?.cctvPreviewIntervalSec ?? 4.5,
       observerAudioAllowed: inst?.settings?.observerAudioAllowed ?? plat?.defaultObserverAudioAllowed ?? true,
+      staffCrossDepartmentAccess: inst?.settings?.staffCrossDepartmentAccess ?? true,
+      maxStaffGridChairs: inst?.settings?.maxStaffGridChairs ?? 20,
+      hybridGridMode: inst?.settings?.hybridGridMode ?? 'auto',
+      lanUltraHdEnabled: inst?.settings?.lanUltraHdEnabled ?? true,
+      allowSpecificStaffRequest: inst?.settings?.allowSpecificStaffRequest ?? true,
+      occupiedChairPolicy: inst?.settings?.occupiedChairPolicy ?? 'mutual',
       features: inst?.settings?.features ?? plat?.defaultFeatures ?? { mobileCompanion: true, localRecording: true, freezeStudio: true },
     };
   }
@@ -180,8 +194,13 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
       m = {
         roomId: roomMeta.id,
         institutionId: roomMeta.institutionId,
+        departmentId: roomMeta.departmentId || null,
+        departmentName: roomMeta.departmentName || null,
+        chairLabel: roomMeta.chairLabel || null,
         departmentLabel: roomMeta.departmentLabel || null,
         createdAt: roomMeta.createdAt || Date.now(),
+        juniorIp: null,
+        juniorSocketId: null,
         networkStage: 'optimal',
         worstNetworkStage: 'optimal',
         shedCount: 0,
@@ -194,6 +213,9 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
         snapshots: [],
         activeFreeze: null,
         recentStrokes: [],
+        helpRequest: null,
+        activeSeniors: [],
+        requestedTileCamera: new Map(),
       };
       instRooms.set(roomMeta.id, m);
     }
@@ -221,35 +243,114 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
     return {
       roomId: roomMeta.id,
       institutionId: roomMeta.institutionId,
+      departmentId: roomMeta.departmentId || mirror?.departmentId || null,
+      departmentName: roomMeta.departmentName || mirror?.departmentName || null,
+      chairLabel: roomMeta.chairLabel || mirror?.chairLabel || null,
       departmentLabel: roomMeta.departmentLabel || null,
       createdAt: roomMeta.createdAt || Date.now(),
       juniorName: junior ? junior.name : null,
       seniorPresent: Boolean(senior),
       seniorName: senior ? senior.name : null,
+      activeSeniors: mirror ? mirror.activeSeniors.map((x) => ({ staffId: x.staffId, name: x.name, joinedAt: x.joinedAt })) : [],
       mobileConnected: Boolean(mobile),
       participantCount: participants.length,
       networkStage: mirror ? mirror.networkStage : 'optimal',
       activeFeeds,
       snapshotCount: mirror ? mirror.snapshots.length : 0,
       findingCount: mirror ? countFindings(mirror.snapshots) : 0,
+      helpRequest: mirror ? mirror.helpRequest : null,
       preview: settings.cctvPreviewEnabled ? (mirror ? mirror.preview : null) : null,
       previewDisabled: !settings.cctvPreviewEnabled,
     };
   }
 
+  function buildOnlineStaffList(institutionId) {
+    const byStaff = new Map();
+    const watchers = staffFloorWatchers.get(institutionId);
+    if (watchers) {
+      for (const w of watchers.values()) {
+        byStaff.set(w.staffId, {
+          staffId: w.staffId,
+          fullName: w.fullName,
+          departmentIds: w.departmentIds || [],
+          status: 'online',
+          roomId: null,
+          chairLabel: null,
+        });
+      }
+    }
+    for (const m of instRooms.values()) {
+      if (m.institutionId !== institutionId) continue;
+      for (const s of m.activeSeniors) {
+        if (!s.staffId) continue;
+        byStaff.set(s.staffId, {
+          staffId: s.staffId,
+          fullName: s.name,
+          departmentIds: [],
+          status: 'in-call',
+          roomId: m.roomId,
+          chairLabel: m.chairLabel || m.departmentLabel || m.roomId,
+        });
+      }
+    }
+    return Array.from(byStaff.values());
+  }
+
+  function buildStaffChairSummary(roomMeta, participants, mirror, staffViewer) {
+    const base = buildInstSummary(roomMeta, participants, mirror);
+    const settings = getInstSettings(roomMeta.institutionId);
+    const lanSet = chairLanViewers.get(roomMeta.id);
+    const sameLanHint = Boolean(staffViewer?.ip && mirror?.juniorIp && staffViewer.ip === mirror.juniorIp);
+    const lanAllowed =
+      sameLanHint &&
+      settings.hybridGridMode === 'auto' &&
+      (!lanSet || lanSet.size < MAX_LAN_GRID_VIEWERS || (staffViewer?.socketId && lanSet.has(staffViewer.socketId)));
+    return {
+      ...base,
+      sameLanHint,
+      lanAllowed,
+    };
+  }
+
+  function canStaffSeeRoom(staffViewer, roomMeta) {
+    if (!repository || !staffViewer || !roomMeta) return false;
+    const inst = repository.getCachedInstitution(staffViewer.institutionId);
+    const fullStaff = repository.getCachedStaffById(staffViewer.staffId);
+    if (!inst || !fullStaff || inst.status !== 'active' || fullStaff.status !== 'active') return false;
+    return repository.canStaffViewDepartment(fullStaff, inst, roomMeta.departmentId);
+  }
+
   async function emitWallUpdate(roomId, institutionId) {
     if (!institutionId) return;
     const watchers = wallWatchers.get(institutionId);
-    if (!watchers || watchers.size === 0) return;
+    const staffWatchers = staffFloorWatchers.get(institutionId);
+    const hasWall = Boolean(watchers && watchers.size > 0);
+    const hasStaff = Boolean(staffWatchers && staffWatchers.size > 0);
+    if (!hasWall && !hasStaff) return;
+
     const [roomMeta, participants] = await Promise.all([store.getRoom(roomId), store.listParticipants(roomId)]);
     if (!roomMeta || roomMeta.endedAt || roomMeta.institutionId !== institutionId) {
-      io.to(`inst:wall:${institutionId}`).emit('institution-wall-update', { removedRoomId: roomId });
+      if (hasWall) io.to(`inst:wall:${institutionId}`).emit('institution-wall-update', { removedRoomId: roomId });
+      if (hasStaff) io.to(`inst:staff:${institutionId}`).emit('staff-floor-update', { removedRoomId: roomId });
       return;
     }
     const mirror = getOrCreateInstMirror(roomMeta);
-    io.to(`inst:wall:${institutionId}`).emit('institution-wall-update', {
-      room: buildInstSummary(roomMeta, participants, mirror),
-    });
+    if (hasWall) {
+      io.to(`inst:wall:${institutionId}`).emit('institution-wall-update', {
+        room: buildInstSummary(roomMeta, participants, mirror),
+      });
+    }
+    if (hasStaff) {
+      for (const [sockId, w] of staffWatchers.entries()) {
+        if (canStaffSeeRoom(w, roomMeta)) {
+          io.to(sockId).emit('staff-floor-update', {
+            chair: buildStaffChairSummary(roomMeta, participants, mirror, w),
+          });
+        } else {
+          io.to(sockId).emit('staff-floor-update', { removedRoomId: roomId });
+        }
+      }
+    }
   }
 
   async function listInstitutionRooms(institutionId) {
@@ -265,15 +366,159 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
     return out.sort((a, b) => b.createdAt - a.createdAt);
   }
 
+  async function listStaffChairs(staff) {
+    if (!staff?.institutionId || typeof store.listRoomsByInstitution !== 'function') {
+      return { chairs: [], onlineStaff: [] };
+    }
+    const rooms = await store.listRoomsByInstitution(staff.institutionId);
+    const fullStaff = repository ? repository.getCachedStaffById(staff.staffId) : null;
+    const inst = repository ? repository.getCachedInstitution(staff.institutionId) : null;
+    const visibleRooms = rooms.filter((r) =>
+      fullStaff && inst ? repository.canStaffViewDepartment(fullStaff, inst, r.departmentId) : true
+    );
+    const chairs = await Promise.all(
+      visibleRooms.map(async (r) => {
+        const participants = await store.listParticipants(r.id);
+        const mirror = getOrCreateInstMirror(r);
+        return buildStaffChairSummary(r, participants, mirror, staff);
+      })
+    );
+    return {
+      chairs: chairs.sort((a, b) => b.createdAt - a.createdAt),
+      onlineStaff: buildOnlineStaffList(staff.institutionId),
+    };
+  }
+
   function notifyPreviewDemand(institutionId) {
     if (!institutionId) return;
     const settings = getInstSettings(institutionId);
-    const active = settings.cctvPreviewEnabled && Boolean(wallWatchers.get(institutionId)?.size);
+    const hasWall = Boolean(wallWatchers.get(institutionId)?.size);
+    const hasStaff = Boolean(staffFloorWatchers.get(institutionId)?.size);
+    const active = settings.cctvPreviewEnabled && (hasWall || hasStaff);
     const intervalMs = Math.round(settings.cctvPreviewIntervalSec * 1000);
     for (const [roomId, m] of instRooms.entries()) {
       if (m.institutionId === institutionId) {
         io.to(roomId).emit('institution-preview-demand', { active, intervalMs });
       }
+    }
+  }
+
+  function disconnectInstitutionStaff({ institutionId = null, staffId = null } = {}) {
+    for (const sock of io.sockets.sockets.values()) {
+      const st = sock.data && sock.data.staffSession;
+      if (st) {
+        if (institutionId && st.institutionId !== institutionId) continue;
+        if (staffId && st.staffId !== staffId) continue;
+        sock.emit('staff-error', { code: 'REVOKED', message: 'Your staff session has been revoked.' });
+        sock.disconnect(true);
+        continue;
+      }
+      if (sock.data && sock.data.sub && staffId && sock.data.sub === `staff-${staffId}`) {
+        sock.emit('staff-error', { code: 'REVOKED', message: 'Your staff session has been revoked.' });
+        sock.disconnect(true);
+      } else if (institutionId && sock.data?.institutionId === institutionId && sock.data?.sub?.startsWith('staff-')) {
+        sock.emit('staff-error', { code: 'REVOKED', message: 'Institution suspended.' });
+        sock.disconnect(true);
+      }
+    }
+  }
+
+  async function onInstitutionPolicyUpdated(institutionId) {
+    if (!institutionId) return;
+    const settings = getInstSettings(institutionId);
+    const watchers = staffFloorWatchers.get(institutionId);
+    if (watchers) {
+      const rooms = typeof store.listRoomsByInstitution === 'function' ? await store.listRoomsByInstitution(institutionId) : [];
+      for (const [sockId, w] of watchers.entries()) {
+        const fullStaff = repository ? repository.getCachedStaffById(w.staffId) : null;
+        const inst = repository ? repository.getCachedInstitution(institutionId) : null;
+        const canViewAll =
+          fullStaff?.canViewAllDepartments !== null && fullStaff?.canViewAllDepartments !== undefined
+            ? fullStaff.canViewAllDepartments
+            : settings.staffCrossDepartmentAccess;
+        io.to(sockId).emit('staff-policy-updated', {
+          policies: settings,
+          canViewAllDepartments: Boolean(canViewAll),
+          departmentIds: fullStaff?.departmentIds || [],
+        });
+        // Safeguard #3: Immediately prune out-of-department chairs and tear down their LAN DataChannels
+        for (const r of rooms) {
+          if (fullStaff && inst && !repository.canStaffViewDepartment(fullStaff, inst, r.departmentId)) {
+            io.to(sockId).emit('staff-floor-update', { removedRoomId: r.id });
+            io.to(sockId).emit('floor-grid-teardown', { roomId: r.id });
+            const lanSet = chairLanViewers.get(r.id);
+            if (lanSet) lanSet.delete(sockId);
+            const m = instRooms.get(r.id);
+            if (m?.juniorSocketId) {
+              io.to(m.juniorSocketId).emit('floor-grid-teardown', { roomId: r.id, targetId: sockId });
+            }
+          }
+        }
+      }
+    }
+    for (const [roomId, m] of instRooms.entries()) {
+      if (m.institutionId === institutionId) {
+        io.to(roomId).emit('room-policy-updated', {
+          lanUltraHdEnabled: settings.lanUltraHdEnabled,
+          allowSpecificStaffRequest: settings.allowSpecificStaffRequest,
+          features: settings.features,
+        });
+      }
+    }
+    notifyPreviewDemand(institutionId);
+  }
+
+  function validateStaffJoinToken(roomId, staff, approvalId) {
+    const m = instRooms.get(roomId);
+    if (!m || m.activeSeniors.length === 0) return { ok: true };
+    if (m.activeSeniors.some((s) => s.staffId === staff.staffId)) return { ok: true };
+
+    if (approvalId) {
+      const app = approvedJoinProposals.get(approvalId);
+      if (app && app.roomId === roomId && app.staffId === staff.staffId && app.expiresAt > Date.now()) {
+        approvedJoinProposals.delete(approvalId);
+        return { ok: true };
+      }
+    }
+
+    const settings = getInstSettings(staff.institutionId);
+    if (settings.occupiedChairPolicy === 'block') {
+      return { ok: false, status: 409, code: 'CHAIR_OCCUPIED', message: 'Chair is currently occupied by another Senior Staff member.' };
+    }
+
+    const discMap = seniorDisconnectedAt.get(roomId);
+    const allStale =
+      discMap &&
+      m.activeSeniors.every((s) => {
+        const dt = s.staffId ? discMap.get(s.staffId) : null;
+        return dt && Date.now() - dt >= STALE_MENTOR_MS;
+      });
+    if (allStale) return { ok: true };
+
+    return {
+      ok: false,
+      status: 409,
+      code: 'APPROVAL_REQUIRED',
+      message: 'Chair is currently mentored. Send a Co-Consult or Takeover request.',
+    };
+  }
+
+  function cancelProposalsFor({ roomId = null, staffId = null, socketId = null } = {}) {
+    for (const [pid, prop] of chairProposals.entries()) {
+      const match =
+        (roomId && prop.roomId === roomId) ||
+        (staffId && prop.fromStaffId === staffId) ||
+        (socketId && (prop.fromSocketId === socketId || prop.targetSeniorSocketId === socketId));
+      if (!match) continue;
+      clearTimeout(prop.timer);
+      chairProposals.delete(pid);
+      io.to(prop.fromSocketId).emit('staff-chair-proposal-result', {
+        proposalId: pid,
+        roomId: prop.roomId,
+        accepted: false,
+        reason: 'cancelled',
+      });
+      io.to(prop.targetSeniorSocketId).emit('staff-chair-proposal-cancelled', { proposalId: pid, roomId: prop.roomId });
     }
   }
 
@@ -309,9 +554,13 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
     recordingRooms.delete(roomId);
     const m = instRooms.get(roomId);
     if (m) {
+      cancelProposalsFor({ roomId });
       instRooms.delete(roomId);
       io.to(`inst:wall:${m.institutionId}`).emit('institution-wall-update', { removedRoomId: roomId });
+      io.to(`inst:staff:${m.institutionId}`).emit('staff-floor-update', { removedRoomId: roomId });
     }
+    chairLanViewers.delete(roomId);
+    seniorDisconnectedAt.delete(roomId);
     obsWatchers.delete(roomId);
   }
 
@@ -370,6 +619,7 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
     const slog = log.child({ socketId: socket.id });
     let session = null; // {roomId, sub, name, role, joinedAt, streamEpoch, institutionId}
     let adminSession = null; // {role:'institution-admin', institutionId, email, wall:boolean, observingRoomId:string|null}
+    let staffSession = null; // {role:'institution-staff', staffId, institutionId, email, fullName}
     let qosSeen = 0;
     let joining = false;
     let iceTimer = null;
@@ -425,10 +675,11 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
         return joinError('REVOKED', 'Mobile pairing was revoked');
       }
 
+      const roomMeta = await store.getRoom(roomId);
       const res = await store.addParticipant(
         roomId,
         { id: c.sub, name: c.name, role: c.role, socketId: socket.id, joinedAt: Date.now() },
-        { maxSenior }
+        { maxSenior: seniorCapForRoom(hasLiveKit, roomMeta) }
       );
       if (!res.ok) return joinError('ROOM_FULL', `Room is full for role ${c.role}`);
 
@@ -439,21 +690,45 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
         io.in(old.socketId).disconnectSockets(true);
       }
 
-      const roomMeta = await store.getRoom(roomId);
       const institutionId = roomMeta && roomMeta.institutionId ? roomMeta.institutionId : null;
       const departmentLabel = roomMeta && roomMeta.departmentLabel ? roomMeta.departmentLabel : null;
       const instSettings = institutionId ? getInstSettings(institutionId) : null;
+      let deptCheckpoints = null;
       if (institutionId) {
         const m = getOrCreateInstMirror(roomMeta);
-        if (m && c.role === 'senior-doctor') m.specialistJoined = true;
+        if (m) {
+          if (c.role === 'junior-dentist') {
+            m.juniorIp = ip;
+            m.juniorSocketId = socket.id;
+          }
+          if (c.role === 'senior-doctor') {
+            m.specialistJoined = true;
+            const staffId = c.sub.startsWith('staff-') ? c.sub.slice(6) : null;
+            m.activeSeniors = m.activeSeniors.filter((x) => x.participantId !== c.sub && x.socketId !== socket.id);
+            m.activeSeniors.push({ socketId: socket.id, participantId: c.sub, staffId, name: c.name, joinedAt: Date.now() });
+            if (staffId && seniorDisconnectedAt.get(roomId)) {
+              seniorDisconnectedAt.get(roomId).delete(staffId);
+            }
+            if (m.helpRequest && m.helpRequest.active) {
+              m.helpRequest = null;
+              io.to(roomId).emit('help-request-updated', { helpRequest: null });
+            }
+          }
+        }
+        if (roomMeta.departmentId && repository) {
+          const dept = repository.getCachedDepartmentById(roomMeta.departmentId);
+          if (dept) deptCheckpoints = dept.checkpoints;
+        }
       }
-      const previewActive = Boolean(institutionId && instSettings?.cctvPreviewEnabled && wallWatchers.get(institutionId)?.size);
+      const hasWall = Boolean(institutionId && wallWatchers.get(institutionId)?.size);
+      const hasStaff = Boolean(institutionId && staffFloorWatchers.get(institutionId)?.size);
+      const previewActive = Boolean(institutionId && instSettings?.cctvPreviewEnabled && (hasWall || hasStaff));
       const previewIntervalMs = instSettings ? Math.round(instSettings.cctvPreviewIntervalSec * 1000) : 4500;
 
       const p = res.participant;
       session = { roomId, sub: p.id, name: p.name, role: p.role, joinedAt: p.joinedAt, streamEpoch: p.streamEpoch, institutionId };
       // Server-set only (never client-supplied); restored by connectionStateRecovery and re-validated on recovery.
-      socket.data = { roomId, sub: p.id, name: p.name, role: p.role, exp: c.exp, re: c.re ?? 0, ...(c.pe !== undefined ? { pe: c.pe } : {}) };
+      socket.data = { roomId, sub: p.id, name: p.name, role: p.role, institutionId, exp: c.exp, re: c.re ?? 0, ...(c.pe !== undefined ? { pe: c.pe } : {}) };
       localSessions.set(socket.id, { roomId, sub: p.id, role: p.role, tier: null });
       peerCache.delete(roomId);
       await socket.join(roomId);
@@ -470,7 +745,23 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
         iceTtlSeconds: iceRes.ttlSeconds,
         isLiveKitAvailable: hasLiveKit,
         recording,
-        ...(institutionId ? { institutionId, departmentLabel, previewActive, previewIntervalMs, institutionFeatures: instSettings.features } : {}),
+        ...(institutionId
+          ? {
+              institutionId,
+              departmentId: roomMeta.departmentId || null,
+              departmentName: roomMeta.departmentName || null,
+              chairLabel: roomMeta.chairLabel || null,
+              departmentLabel,
+              previewActive,
+              previewIntervalMs,
+              institutionFeatures: instSettings.features,
+              lanUltraHdEnabled: instSettings.lanUltraHdEnabled,
+              allowSpecificStaffRequest: instSettings.allowSpecificStaffRequest,
+              checkpoints: deptCheckpoints,
+              helpRequest: instRooms.get(roomId)?.helpRequest || null,
+              onlineStaff: buildOnlineStaffList(institutionId),
+            }
+          : {}),
         ...(config.localIp ? { localIp: config.localIp, httpPort: config.port, ...(config.enableLocalHttps ? { httpsPort: config.httpsPort } : {}) } : {}),
       });
       socket.to(roomId).emit('peer-joined', p);
@@ -673,7 +964,7 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
         const m = instRooms.get(s.roomId);
         if (m) {
           if (d.stage) {
-            const rank = { optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 };
+            const rank = { 'lan-ultra': -1, optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 };
             if ((rank[d.stage] ?? 0) > (rank[m.worstNetworkStage] ?? 0)) m.worstNetworkStage = d.stage;
             if ((rank[d.stage] ?? 0) >= 2 && (rank[m.networkStage] ?? 0) < 2) m.shedCount += 1;
             m.networkStage = d.stage;
@@ -745,15 +1036,58 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
       if (!s.institutionId) return false;
       const settings = getInstSettings(s.institutionId);
       if (!settings.cctvPreviewEnabled) return false;
-      const watchers = wallWatchers.get(s.institutionId);
-      if (!watchers || watchers.size === 0) return false;
+      const hasWall = Boolean(wallWatchers.get(s.institutionId)?.size);
+      const hasStaff = Boolean(staffFloorWatchers.get(s.institutionId)?.size);
+      if (!hasWall && !hasStaff) return false;
       const m = instRooms.get(s.roomId);
       if (!m) return false;
       m.preview = { dataUrl: d.dataUrl, feedType: d.feedType, capturedAt: d.capturedAt };
-      io.to(`inst:wall:${s.institutionId}`).emit('institution-room-preview', {
-        roomId: s.roomId,
-        preview: m.preview,
-      });
+      if (hasWall) {
+        io.to(`inst:wall:${s.institutionId}`).emit('institution-room-preview', {
+          roomId: s.roomId,
+          preview: m.preview,
+        });
+      }
+      if (hasStaff) {
+        const staffMap = staffFloorWatchers.get(s.institutionId);
+        for (const [sockId, w] of staffMap.entries()) {
+          if (canStaffSeeRoom(w, { departmentId: m.departmentId })) {
+            io.to(sockId).emit('institution-room-preview', {
+              roomId: s.roomId,
+              preview: m.preview,
+            });
+          }
+        }
+      }
+    });
+
+    on('junior-help-request', (d, s) => {
+      if (!s.institutionId) return false;
+      const m = instRooms.get(s.roomId);
+      if (!m) return false;
+      const settings = getInstSettings(s.institutionId);
+      const targetStaffId = settings.allowSpecificStaffRequest ? d.targetStaffId || null : null;
+      const targetStaff = targetStaffId && repository ? repository.getCachedStaffById(targetStaffId) : null;
+      m.helpRequest = {
+        active: true,
+        checkpoint: d.checkpoint,
+        targetStaffId: targetStaff ? targetStaff.id : null,
+        targetStaffName: targetStaff ? targetStaff.fullName : null,
+        requestedAt: Date.now(),
+        ackByStaffId: null,
+        ackByName: null,
+      };
+      io.to(s.roomId).emit('help-request-updated', { helpRequest: m.helpRequest });
+      void emitWallUpdate(s.roomId, s.institutionId);
+    });
+
+    on('junior-help-cancel', (_d, s) => {
+      if (!s.institutionId) return false;
+      const m = instRooms.get(s.roomId);
+      if (!m) return false;
+      m.helpRequest = null;
+      io.to(s.roomId).emit('help-request-updated', { helpRequest: null });
+      void emitWallUpdate(s.roomId, s.institutionId);
     });
 
     on('case-update', (d, s) => {
@@ -938,6 +1272,271 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
       }
     });
 
+    // ---- Senior Staff Floor Hub & Mutual Co-Consult / Handover Signaling ----
+    async function authenticateStaffCookie() {
+      if (!staffAuth) return null;
+      return await staffAuth.verifySessionCookie(socket.request.headers.cookie);
+    }
+
+    function broadcastOnlineStaff(institutionId) {
+      const list = buildOnlineStaffList(institutionId);
+      io.to(`inst:staff:${institutionId}`).emit('staff-online-directory', { onlineStaff: list });
+      for (const [roomId, m] of instRooms.entries()) {
+        if (m.institutionId === institutionId) {
+          io.to(roomId).emit('staff-online-directory', { onlineStaff: list });
+        }
+      }
+    }
+
+    function revertChairTileCameraIfIdle(m) {
+      if (!m || !m.juniorSocketId) return;
+      const overrides = Array.from(m.requestedTileCamera.values()).filter((v) => v !== 'auto');
+      if (overrides.length === 0) {
+        io.to(m.juniorSocketId).emit('floor-camera-request', { camera: 'auto', targetId: 'cloud' });
+      }
+    }
+
+    socket.on('staff-floor-join', async (raw) => {
+      if (session || adminSession) return strike('role-forbidden', { event: 'staff-floor-join' });
+      const staff = await authenticateStaffCookie();
+      if (!staff) return socket.emit('staff-error', { code: 'UNAUTHORIZED', message: 'Staff session expired' });
+      const v = validateEvent('staff-floor-join', raw);
+      if (!v.ok) return;
+
+      staffSession = {
+        role: 'institution-staff',
+        staffId: staff.staffId,
+        institutionId: staff.institutionId,
+        email: staff.email,
+        fullName: staff.fullName,
+        departmentIds: staff.departmentIds || [],
+        socketId: socket.id,
+        ip,
+      };
+      socket.data.staffSession = staffSession;
+      clearTimeout(joinTimeout);
+      await socket.join(`inst:staff:${staff.institutionId}`);
+
+      let map = staffFloorWatchers.get(staff.institutionId);
+      const wasEmpty = !map || map.size === 0;
+      if (!map) {
+        map = new Map();
+        staffFloorWatchers.set(staff.institutionId, map);
+      }
+      map.set(socket.id, staffSession);
+      if (wasEmpty) notifyPreviewDemand(staff.institutionId);
+
+      const initial = await listStaffChairs({ ...staff, socketId: socket.id, ip });
+      socket.emit('staff-floor-state', {
+        chairs: initial.chairs,
+        onlineStaff: initial.onlineStaff,
+        policies: getInstSettings(staff.institutionId),
+      });
+      broadcastOnlineStaff(staff.institutionId);
+    });
+
+    socket.on('staff-tile-camera', async (raw) => {
+      if (!staffSession) return;
+      const v = validateEvent('staff-tile-camera', raw);
+      if (!v.ok) return strike('invalid-payload', { event: 'staff-tile-camera', error: v.error });
+      const { roomId, camera } = v.data;
+      if (roomId === 'all') {
+        for (const m of instRooms.values()) {
+          if (m.institutionId !== staffSession.institutionId || !m.juniorSocketId) continue;
+          if (!canStaffSeeRoom(staffSession, m)) continue;
+          m.requestedTileCamera.set(socket.id, camera);
+          io.to(m.juniorSocketId).emit('floor-camera-request', { camera, targetId: socket.id });
+        }
+        return;
+      }
+      const m = instRooms.get(roomId);
+      if (!m || m.institutionId !== staffSession.institutionId || !m.juniorSocketId) return;
+      if (!canStaffSeeRoom(staffSession, m)) return strike('role-forbidden', { event: 'staff-tile-camera' });
+      m.requestedTileCamera.set(socket.id, camera);
+      io.to(m.juniorSocketId).emit('floor-camera-request', { camera, targetId: socket.id });
+    });
+
+    socket.on('floor-grid-signal', async (raw) => {
+      const v = validateEvent('floor-grid-signal', raw);
+      if (!v.ok) return strike('invalid-payload', { event: 'floor-grid-signal', error: v.error });
+      const { roomId, targetId, signal } = v.data;
+      const m = instRooms.get(roomId);
+      if (!m) return;
+
+      if (staffSession && staffSession.institutionId === m.institutionId) {
+        if (!canStaffSeeRoom(staffSession, m)) return strike('role-forbidden', { event: 'floor-grid-signal' });
+        const settings = getInstSettings(m.institutionId);
+        if (settings.hybridGridMode !== 'auto') return;
+        let lanSet = chairLanViewers.get(roomId);
+        if (!lanSet) {
+          lanSet = new Set();
+          chairLanViewers.set(roomId, lanSet);
+        }
+        if (!lanSet.has(socket.id) && lanSet.size >= MAX_LAN_GRID_VIEWERS) {
+          socket.emit('floor-grid-teardown', { roomId, reason: 'LAN_CAP' });
+          return;
+        }
+        lanSet.add(socket.id);
+        if (m.juniorSocketId && (targetId === 'junior' || targetId === m.juniorSocketId)) {
+          io.to(m.juniorSocketId).emit('floor-grid-signal', {
+            roomId,
+            senderId: socket.id,
+            senderRole: 'institution-staff',
+            signal,
+          });
+        }
+      } else if (session && session.roomId === roomId && session.role === 'junior-dentist') {
+        const staffMap = staffFloorWatchers.get(session.institutionId);
+        const watcher = staffMap ? staffMap.get(targetId) : null;
+        if (!watcher || !canStaffSeeRoom(watcher, m)) return;
+        io.to(targetId).emit('floor-grid-signal', {
+          roomId,
+          senderId: socket.id,
+          senderRole: 'junior-dentist',
+          signal,
+        });
+      }
+    });
+
+    socket.on('staff-help-ack', (raw) => {
+      if (!staffSession) return;
+      const v = validateEvent('staff-help-ack', raw);
+      if (!v.ok) return;
+      const m = instRooms.get(v.data.roomId);
+      if (!m || m.institutionId !== staffSession.institutionId || !m.helpRequest?.active) return;
+      if (!canStaffSeeRoom(staffSession, m)) return;
+      m.helpRequest = {
+        ...m.helpRequest,
+        ackByStaffId: staffSession.staffId,
+        ackByName: staffSession.fullName,
+      };
+      io.to(m.roomId).emit('help-request-updated', { helpRequest: m.helpRequest });
+      void emitWallUpdate(m.roomId, m.institutionId);
+    });
+
+    socket.on('staff-help-reassign', (raw) => {
+      if (!staffSession) return;
+      const v = validateEvent('staff-help-reassign', raw);
+      if (!v.ok) return;
+      const m = instRooms.get(v.data.roomId);
+      if (!m || m.institutionId !== staffSession.institutionId || !m.helpRequest?.active) return;
+      if (!canStaffSeeRoom(staffSession, m)) return;
+      const target = v.data.targetStaffId && repository ? repository.getCachedStaffById(v.data.targetStaffId) : null;
+      if (target && target.institutionId !== staffSession.institutionId) return;
+      m.helpRequest = {
+        ...m.helpRequest,
+        targetStaffId: target ? target.id : null,
+        targetStaffName: target ? target.fullName : null,
+        ackByStaffId: null,
+        ackByName: null,
+      };
+      io.to(m.roomId).emit('help-request-updated', { helpRequest: m.helpRequest });
+      void emitWallUpdate(m.roomId, m.institutionId);
+    });
+
+    socket.on('staff-chair-propose', (raw) => {
+      if (!staffSession) return;
+      const v = validateEvent('staff-chair-propose', raw);
+      if (!v.ok) return;
+      const { roomId, mode } = v.data;
+      const m = instRooms.get(roomId);
+      if (!m || m.institutionId !== staffSession.institutionId) return;
+      if (!canStaffSeeRoom(staffSession, m)) return;
+      const settings = getInstSettings(m.institutionId);
+      if (settings.occupiedChairPolicy === 'block') {
+        return socket.emit('staff-chair-proposal-result', { roomId, accepted: false, reason: 'blocked' });
+      }
+      if (settings.occupiedChairPolicy === 'handover-only' && mode === 'co-consult') {
+        return socket.emit('staff-chair-proposal-result', { roomId, accepted: false, reason: 'handover-only' });
+      }
+      // Safeguard #2: Enforce max 1 active pending proposal per (roomId, fromStaffId)
+      for (const existing of chairProposals.values()) {
+        if (existing.roomId === roomId && existing.fromStaffId === staffSession.staffId) {
+          return socket.emit('staff-chair-proposal-result', {
+            proposalId: existing.proposalId,
+            roomId,
+            accepted: false,
+            reason: 'already-pending',
+          });
+        }
+      }
+      if (m.activeSeniors.length === 0) {
+        const approvalId = crypto.randomUUID();
+        approvedJoinProposals.set(approvalId, { roomId, staffId: staffSession.staffId, mode, expiresAt: Date.now() + 30_000 });
+        return socket.emit('staff-chair-proposal-result', { roomId, accepted: true, mode, approvalId });
+      }
+      const targetSenior = m.activeSeniors[0];
+      const proposalId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        const prop = chairProposals.get(proposalId);
+        if (!prop) return;
+        chairProposals.delete(proposalId);
+        io.to(prop.fromSocketId).emit('staff-chair-proposal-result', { proposalId, roomId, accepted: false, reason: 'timeout' });
+        io.to(prop.targetSeniorSocketId).emit('staff-chair-proposal-cancelled', { proposalId, roomId });
+      }, PROPOSAL_TIMEOUT_MS);
+      timer.unref();
+      const proposal = {
+        proposalId,
+        roomId,
+        institutionId: m.institutionId,
+        fromStaffId: staffSession.staffId,
+        fromSocketId: socket.id,
+        fromName: staffSession.fullName,
+        targetSeniorSocketId: targetSenior.socketId,
+        mode,
+        createdAt: Date.now(),
+        timer,
+      };
+      chairProposals.set(proposalId, proposal);
+      io.to(targetSenior.socketId).emit('staff-chair-proposal', {
+        proposalId,
+        roomId,
+        chairLabel: m.chairLabel || m.departmentLabel || roomId,
+        fromStaffId: staffSession.staffId,
+        fromName: staffSession.fullName,
+        mode,
+      });
+    });
+
+    socket.on('staff-chair-decision', (raw) => {
+      if (!session || session.role !== 'senior-doctor' || !session.institutionId) return;
+      const v = validateEvent('staff-chair-decision', raw);
+      if (!v.ok) return;
+      const { proposalId, decision } = v.data;
+      const prop = chairProposals.get(proposalId);
+      if (!prop || prop.targetSeniorSocketId !== socket.id) return;
+      clearTimeout(prop.timer);
+      chairProposals.delete(proposalId);
+
+      if (decision === 'decline') {
+        io.to(prop.fromSocketId).emit('staff-chair-proposal-result', {
+          proposalId,
+          roomId: prop.roomId,
+          accepted: false,
+          reason: 'declined',
+        });
+        return;
+      }
+
+      const approvalId = crypto.randomUUID();
+      approvedJoinProposals.set(approvalId, {
+        roomId: prop.roomId,
+        staffId: prop.fromStaffId,
+        mode: decision,
+        expiresAt: Date.now() + 30_000,
+      });
+      io.to(prop.fromSocketId).emit('staff-chair-proposal-result', {
+        proposalId,
+        roomId: prop.roomId,
+        accepted: true,
+        mode: decision,
+        approvalId,
+      });
+      if (decision === 'handover') {
+        socket.emit('staff-chair-handover-exit', { roomId: prop.roomId, toName: prop.fromName });
+      }
+    });
+
     on('qos-telemetry', (d, s) => {
       qos.record(s.roomId, s.sub, s.role, d);
       if (metrics) {
@@ -985,6 +1584,31 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
         }
         return;
       }
+      if (staffSession) {
+        const st = staffSession;
+        staffSession = null;
+        cancelProposalsFor({ socketId: socket.id });
+        const map = staffFloorWatchers.get(st.institutionId);
+        if (map) {
+          map.delete(socket.id);
+          if (map.size === 0) {
+            staffFloorWatchers.delete(st.institutionId);
+            notifyPreviewDemand(st.institutionId);
+          }
+        }
+        for (const [rid, lanSet] of chairLanViewers.entries()) {
+          lanSet.delete(socket.id);
+          if (lanSet.size === 0) chairLanViewers.delete(rid);
+        }
+        for (const m of instRooms.values()) {
+          if (m.institutionId === st.institutionId && m.requestedTileCamera.has(socket.id)) {
+            m.requestedTileCamera.delete(socket.id);
+            revertChairTileCameraIfIdle(m);
+          }
+        }
+        broadcastOnlineStaff(st.institutionId);
+        return;
+      }
       if (!session) return;
       const s = session;
       session = null;
@@ -994,6 +1618,22 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
         if (!removed) return; // replaced by a newer socket of the same participant (peer-left already sent)
         io.to(s.roomId).emit('peer-left', { socketId: socket.id, participantId: s.sub, role: s.role, streamEpoch: s.streamEpoch });
         if (s.institutionId) {
+          const m = instRooms.get(s.roomId);
+          if (m && s.role === 'senior-doctor') {
+            m.activeSeniors = m.activeSeniors.filter((x) => x.socketId !== socket.id && x.participantId !== s.sub);
+            m.specialistJoined = m.activeSeniors.length > 0;
+            const staffId = s.sub.startsWith('staff-') ? s.sub.slice(6) : null;
+            if (staffId) {
+              let discMap = seniorDisconnectedAt.get(s.roomId);
+              if (!discMap) {
+                discMap = new Map();
+                seniorDisconnectedAt.set(s.roomId, discMap);
+              }
+              discMap.set(staffId, Date.now());
+            }
+            cancelProposalsFor({ socketId: socket.id });
+            broadcastOnlineStaff(s.institutionId);
+          }
           io.to(`inst:obs:${s.roomId}`).emit('observer-peer-left', { socketId: socket.id, participantId: s.sub, role: s.role });
           void emitWallUpdate(s.roomId, s.institutionId);
         }
@@ -1024,7 +1664,21 @@ function createSocketServer({ config, store, tokens, ice, audit, logger, limiter
     if (redisSub) await redisSub.quit().catch(() => {});
   }
 
-  return { io, close, revokeMobile, endRoom, forgetRoom, listInstitutionRooms, disconnectInstitutionAdmins, getLiveStats, notifyPreviewDemand };
+  return {
+    io,
+    close,
+    revokeMobile,
+    endRoom,
+    forgetRoom,
+    listInstitutionRooms,
+    listStaffChairs,
+    disconnectInstitutionAdmins,
+    disconnectInstitutionStaff,
+    onInstitutionPolicyUpdated,
+    validateStaffJoinToken,
+    getLiveStats,
+    notifyPreviewDemand,
+  };
 }
 
 module.exports = { createSocketServer };

@@ -32,6 +32,8 @@ export const ROOM_ID_PATTERN = /^CASE-[A-Z0-9]{6}$/;
 export interface CreateRoomRequest {
   name: string;
   institutionId?: string | null;
+  departmentId?: string | null;
+  chairLabel?: string;
   departmentLabel?: string;
 }
 export interface CreateRoomResponse {
@@ -77,12 +79,40 @@ export interface InstitutionFeatures {
   freezeStudio: boolean;
 }
 
+export interface InstitutionDepartmentDetail {
+  id: string;
+  name: string;
+  code: string | null;
+  chairCount: number;
+  checkpoints: string[];
+}
+
 export interface PublicInstitution {
   id: string;
   name: string;
   shortName: string;
   departments: string[];
+  departmentDetails?: InstitutionDepartmentDetail[];
   features: InstitutionFeatures;
+}
+
+export interface HelpRequestState {
+  active: boolean;
+  checkpoint: string;
+  targetStaffId: string | null;
+  targetStaffName: string | null;
+  requestedAt: number;
+  ackByStaffId: string | null;
+  ackByName: string | null;
+}
+
+export interface OnlineStaffInfo {
+  staffId: string;
+  fullName: string;
+  departmentIds: string[];
+  status: 'online' | 'in-call';
+  roomId: string | null;
+  chairLabel: string | null;
 }
 
 export interface RoomStatePayload {
@@ -93,10 +123,18 @@ export interface RoomStatePayload {
   isLiveKitAvailable: boolean;
   recording: RecordingStatePayload | null;
   institutionId?: string | null;
+  departmentId?: string | null;
+  departmentName?: string | null;
+  chairLabel?: string | null;
   departmentLabel?: string | null;
   previewActive?: boolean;
   previewIntervalMs?: number;
   institutionFeatures?: InstitutionFeatures;
+  lanUltraHdEnabled?: boolean;
+  allowSpecificStaffRequest?: boolean;
+  checkpoints?: string[] | null;
+  helpRequest?: HelpRequestState | null;
+  onlineStaff?: OnlineStaffInfo[];
   localIp?: string;
   httpPort?: number;
   httpsPort?: number;
@@ -213,19 +251,92 @@ export interface InstitutionSessionResponse {
 export interface InstitutionRoomSummary {
   roomId: string;
   institutionId: string;
+  departmentId?: string | null;
+  departmentName?: string | null;
+  chairLabel?: string | null;
   departmentLabel: string | null;
   createdAt: number;
   juniorName: string | null;
   seniorPresent: boolean;
   seniorName: string | null;
+  activeSeniors?: Array<{ staffId: string | null; name: string; joinedAt: number }>;
   mobileConnected: boolean;
   participantCount: number;
   networkStage: NetworkStage;
   activeFeeds: VideoFeedType[];
   snapshotCount: number;
   findingCount: number;
+  helpRequest?: HelpRequestState | null;
   preview: { dataUrl: string; feedType: VideoFeedType; capturedAt: number } | null;
   previewDisabled?: boolean;
+}
+
+export interface StaffChairSummary extends InstitutionRoomSummary {
+  sameLanHint: boolean;
+  lanAllowed: boolean;
+}
+
+export interface InstitutionDepartment {
+  id: string;
+  institutionId: string;
+  name: string;
+  code: string | null;
+  chairCount: number;
+  checkpoints: string[];
+  status: 'active' | 'archived';
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface InstitutionStaffMember {
+  id: string;
+  institutionId: string;
+  fullName: string;
+  email: string;
+  designation: string;
+  status: 'active' | 'disabled';
+  tokenVersion: number;
+  canViewAllDepartments: boolean | null;
+  maxGridChairs: number;
+  departmentIds: string[];
+  primaryDepartmentId: string | null;
+  lastLoginAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FloorPolicies {
+  staffCrossDepartmentAccess: boolean;
+  maxStaffGridChairs: number;
+  hybridGridMode: 'auto' | 'cloud-only';
+  lanUltraHdEnabled: boolean;
+  allowSpecificStaffRequest: boolean;
+  occupiedChairPolicy: 'mutual' | 'handover-only' | 'block';
+}
+
+export interface StaffSessionResponse {
+  staffId: string;
+  institutionId: string;
+  institutionName: string;
+  email: string;
+  fullName: string;
+  designation: string;
+  departmentIds: string[];
+  primaryDepartmentId: string | null;
+  canViewAllDepartments: boolean;
+  maxGridChairs: number;
+  departments: InstitutionDepartment[];
+  policies: FloorPolicies;
+}
+
+export interface ChairProposalPayload {
+  proposalId: string;
+  roomId: string;
+  chairLabel: string;
+  fromStaffId: string;
+  fromName: string;
+  mode: 'co-consult' | 'handover';
 }
 
 export interface InstitutionRoomsResponse {

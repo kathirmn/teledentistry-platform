@@ -26,6 +26,11 @@ function seniorCap(livekit) {
   return livekit ? 4 : 1;
 }
 
+function seniorCapForRoom(livekit, roomMeta) {
+  if (livekit) return 4;
+  return roomMeta && roomMeta.institutionId ? 2 : 1;
+}
+
 function checkCaps(list, p, maxSenior) {
   // `list` already excludes the participant with the same sub (they are being replaced)
   const count = (r) => list.filter((x) => x.role === r).length;
@@ -62,6 +67,9 @@ function createMemoryStore({ now = Date.now } = {}) {
             recording: null,
             lastActivity: now(),
             institutionId: null,
+            departmentId: null,
+            departmentName: null,
+            chairLabel: null,
             departmentLabel: null,
             ...init,
           },
@@ -70,8 +78,11 @@ function createMemoryStore({ now = Date.now } = {}) {
           jtis: new Map(),
         };
         rooms.set(roomId, r);
-      } else if (init && (init.institutionId !== undefined || init.departmentLabel !== undefined)) {
+      } else if (init && (init.institutionId !== undefined || init.departmentLabel !== undefined || init.departmentId !== undefined || init.chairLabel !== undefined)) {
         if (init.institutionId !== undefined && !r.room.institutionId) r.room.institutionId = init.institutionId;
+        if (init.departmentId !== undefined && !r.room.departmentId) r.room.departmentId = init.departmentId;
+        if (init.departmentName !== undefined && !r.room.departmentName) r.room.departmentName = init.departmentName;
+        if (init.chairLabel !== undefined && !r.room.chairLabel) r.room.chairLabel = init.chairLabel;
         if (init.departmentLabel !== undefined && !r.room.departmentLabel) r.room.departmentLabel = init.departmentLabel;
       }
       return { ...r.room };
@@ -255,6 +266,15 @@ function createRedisStore({ client, now = Date.now, logger }) {
         await client.sAdd(instSetKey(init.institutionId), roomId);
         await client.expire(instSetKey(init.institutionId), DAY);
       }
+      if (init.departmentId) {
+        await client.hSetNX(k(roomId), 'departmentId', String(init.departmentId));
+      }
+      if (init.departmentName) {
+        await client.hSetNX(k(roomId), 'departmentName', String(init.departmentName));
+      }
+      if (init.chairLabel) {
+        await client.hSetNX(k(roomId), 'chairLabel', String(init.chairLabel));
+      }
       if (init.departmentLabel) {
         await client.hSetNX(k(roomId), 'departmentLabel', String(init.departmentLabel));
       }
@@ -271,6 +291,9 @@ function createRedisStore({ client, now = Date.now, logger }) {
         pairingEpoch: Number(h.pairingEpoch || 0),
         recording: h.recording ? parse(h.recording) : null,
         institutionId: h.institutionId || null,
+        departmentId: h.departmentId || null,
+        departmentName: h.departmentName || null,
+        chairLabel: h.chairLabel || null,
         departmentLabel: h.departmentLabel || null,
         ...(h.endedAt ? { endedAt: Number(h.endedAt) } : {}),
       };
@@ -380,4 +403,4 @@ function createRedisStore({ client, now = Date.now, logger }) {
   };
 }
 
-module.exports = { createMemoryStore, createRedisStore, seniorCap, HEARTBEAT_STALE_MS };
+module.exports = { createMemoryStore, createRedisStore, seniorCap, seniorCapForRoom, HEARTBEAT_STALE_MS };

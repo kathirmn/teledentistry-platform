@@ -46,6 +46,7 @@ export interface SessionHeaderProps {
   snapshotCount: number;
   unreadChatCount: number;
   onOpenSettings?: () => void;
+  institutionLeftSlot?: React.ReactNode;
 }
 
 const LINK_STYLE: Record<PeerLinkState, { dot: string; text: string; word: string }> = {
@@ -85,6 +86,7 @@ export function SessionHeader({
   snapshotCount,
   unreadChatCount,
   onOpenSettings,
+  institutionLeftSlot,
 }: SessionHeaderProps) {
   const { formatted } = useSessionTimer(sessionStartedAt);
   const [copiedRoom, setCopiedRoom] = useState(false);
@@ -143,6 +145,8 @@ export function SessionHeader({
   const stage = networkStats.activeStage ?? (networkStats.activeTier === 'critical' ? 'survival' : networkStats.activeTier === 'moderate' ? 'balanced' : 'optimal');
   const tierMeta = (() => {
     switch (stage) {
+      case 'lan-ultra':
+        return { dot: 'bg-emerald-400', label: '⚡ LAN Ultra', full: 'Campus LAN · Ultra HD' };
       case 'balanced':
         return { dot: 'bg-warning', label: 'Balanced', full: 'Hotspot Balanced' };
       case 'shed-1':
@@ -220,6 +224,8 @@ export function SessionHeader({
             <span>{inviteState === 'copied' ? 'Copied' : inviteState === 'failed' ? 'Copy failed' : 'Copy Invite'}</span>
           </button>
         )}
+
+        {institutionLeftSlot}
 
         <time
           aria-label={`Session elapsed ${formatted}`}

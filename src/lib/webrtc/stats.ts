@@ -252,6 +252,7 @@ export interface NetworkStageState {
   lastCandidatePairId: string | null;
   shedCount: number;
   recoveryCount: number;
+  lanStreak?: number;
 }
 
 export const INITIAL_STAGE_STATE: NetworkStageState = {
@@ -268,6 +269,7 @@ export const INITIAL_STAGE_STATE: NetworkStageState = {
   lastCandidatePairId: null,
   shedCount: 0,
   recoveryCount: 0,
+  lanStreak: 0,
 };
 
 function computeBaselineRtt(window: number[], fallback: number): number {
@@ -281,7 +283,7 @@ export function computeNetworkStage(
   prev: NetworkStageState,
   sample: PeerStatsSample | null,
   nowMs: number,
-  options: { handoverReset?: boolean; remoteRecvLossPct?: number } = {}
+  options: { handoverReset?: boolean; remoteRecvLossPct?: number; lanUltraHdEnabled?: boolean } = {}
 ): NetworkStageState {
   if (!sample) return { ...INITIAL_STAGE_STATE };
 
@@ -331,7 +333,64 @@ export function computeNetworkStage(
     (effectiveLoss >= 1 || isRttInflated || ((avail === null || avail < 1600) && (sample.sentVideoKbps ?? 0) > 600));
 
   let { stage, degradeStreak, cleanSince, lastProbeUpAt, backoffIdx, balancedBackoffIdx, shedCount, recoveryCount } = prev;
+  let lanStreak = prev.lanStreak ?? 0;
   const rank = stageRank(stage);
+  const stageIdx = NETWORK_STAGES.indexOf(stage);
+
+  // Stage 0-LAN (lan-ultra) step-down checks
+  if (stage === 'lan-ultra') {
+    const lostLan = !options.lanUltraHdEnabled || (sample.candidateType !== undefined && sample.candidateType !== null && sample.candidateType !== 'host');
+    const lanStressed = rawBwLimited || effectiveLoss > 2 || (rtt !== null && rtt > 35);
+    if (lostLan) {
+      return {
+        ...prev,
+        stage: 'optimal',
+        warmupTicks,
+        settleTicks,
+        degradeStreak: 0,
+        lanStreak: 0,
+        rttWindow,
+        baselineRttMs,
+        lastCandidatePairId,
+      };
+    }
+    if (lanStressed) {
+      degradeStreak += 1;
+      if (degradeStreak >= 2 || rawBwLimited) {
+        return {
+          ...prev,
+          stage: 'optimal',
+          warmupTicks,
+          settleTicks,
+          degradeStreak: 0,
+          lanStreak: 0,
+          rttWindow,
+          baselineRttMs,
+          lastCandidatePairId,
+        };
+      }
+      return {
+        ...prev,
+        warmupTicks,
+        settleTicks,
+        degradeStreak,
+        lanStreak: 0,
+        rttWindow,
+        baselineRttMs,
+        lastCandidatePairId,
+      };
+    }
+    return {
+      ...prev,
+      warmupTicks,
+      settleTicks,
+      degradeStreak: 0,
+      lanStreak: 0,
+      rttWindow,
+      baselineRttMs,
+      lastCandidatePairId,
+    };
+  }
 
   // Determine if current sample threatens the current stage
   let stressed = false;
@@ -339,17 +398,18 @@ export function computeNetworkStage(
     // Refinement 1: never downgrade Fiber from low availableOutgoingBitrate alone when qualityLimitationReason==='none' & loss < 2%
     const lowAvailCorroborated = avail !== null && avail < 1600 && effectiveLoss >= 2;
     stressed = bwLimited || effectiveLoss > 4 || isRttInflated || lowAvailCorroborated;
-  } else if (rank < NETWORK_STAGES.length - 1) {
+  } else if (stageIdx < NETWORK_STAGES.length - 1) {
     const floor = SHED_FLOOR_KBPS[stage] ?? 500;
     const bwThreat = rawBwLimited && (avail !== null ? avail < floor : effectiveLoss > 3);
     stressed = effectiveLoss > 6 || isRttInflated || bwThreat;
   }
 
-  if (stressed && rank < NETWORK_STAGES.length - 1) {
+  if (stressed && stageIdx < NETWORK_STAGES.length - 1) {
     degradeStreak += 1;
+    lanStreak = 0;
     cleanSince = null;
     if (degradeStreak >= DEGRADE_TICKS) {
-      const nextStage = NETWORK_STAGES[rank + 1];
+      const nextStage = NETWORK_STAGES[stageIdx + 1];
       const regressedFromProbe = lastProbeUpAt !== null && nowMs - lastProbeUpAt <= PROBE_REGRESSION_WINDOW_MS;
       if (regressedFromProbe) {
         if (stage === 'optimal') {
@@ -377,15 +437,37 @@ export function computeNetworkStage(
       lastCandidatePairId,
       shedCount,
       recoveryCount,
+      lanStreak,
     };
   }
 
   degradeStreak = 0;
 
+  // Stage 0 -> 0-LAN (lan-ultra) promotion: host LAN, < 15ms RTT, < 0.5% loss for 3 consecutive ticks
+  if (stage === 'optimal') {
+    const lanEligible =
+      Boolean(options.lanUltraHdEnabled) &&
+      sample.candidateType === 'host' &&
+      rtt !== null &&
+      rtt < 15 &&
+      effectiveLoss < 0.5 &&
+      !rawBwLimited;
+    if (lanEligible) {
+      lanStreak += 1;
+      if (lanStreak >= 3) {
+        stage = 'lan-ultra';
+        lanStreak = 0;
+        recoveryCount += 1;
+      }
+    } else {
+      lanStreak = 0;
+    }
+  }
+
   // Reset backoff once a stage has been stable for 20s
   if (cleanSince !== null && nowMs - cleanSince >= PROBE_STABLE_RESET_MS) {
     backoffIdx = 0;
-    if (stage === 'optimal') balancedBackoffIdx = 0;
+    if (stage === 'optimal' || stage === 'lan-ultra') balancedBackoffIdx = 0;
   }
 
   // Optimistic recovery checks
@@ -399,7 +481,7 @@ export function computeNetworkStage(
       cleanSince = cleanSince ?? nowMs;
       const waitMs = PROBE_COOLDOWN_STEPS_MS[backoffIdx];
       if (nowMs - cleanSince >= waitMs) {
-        stage = NETWORK_STAGES[rank - 1];
+        stage = NETWORK_STAGES[stageIdx - 1];
         cleanSince = nowMs;
         lastProbeUpAt = nowMs;
         recoveryCount += 1;
@@ -438,6 +520,7 @@ export function computeNetworkStage(
     lastCandidatePairId,
     shedCount,
     recoveryCount,
+    lanStreak,
   };
 }
 

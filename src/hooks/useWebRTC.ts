@@ -17,12 +17,15 @@ import type {
 } from '@/lib/webrtc-types';
 import type {
   CaseUpdatePayload,
+  ChairProposalPayload,
   FreezeStudioStatePayload,
+  HelpRequestState,
   InstitutionFeatures,
   InstitutionPreviewFramePayload,
   InstitutionSnapshotSyncPayload,
   JoinErrorPayload,
   LowBandwidthStatePayload,
+  OnlineStaffInfo,
   RoomStatePayload,
   RecordingStatePayload,
   ParticipantMediaStatePayload,
@@ -200,9 +203,18 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const [remoteRecvLossPct, setRemoteRecvLossPct] = useState<number>(0);
   const [institutionId, setInstitutionId] = useState<string | null>(null);
   const [departmentLabel, setDepartmentLabel] = useState<string | null>(null);
+  const [departmentName, setDepartmentName] = useState<string | null>(null);
+  const [chairLabel, setChairLabel] = useState<string | null>(null);
   const [previewActive, setPreviewActive] = useState(false);
   const [previewIntervalMs, setPreviewIntervalMs] = useState(4500);
   const [institutionFeatures, setInstitutionFeatures] = useState<InstitutionFeatures | null>(null);
+  const [lanUltraHdEnabled, setLanUltraHdEnabled] = useState(false);
+  const [allowSpecificStaffRequest, setAllowSpecificStaffRequest] = useState(true);
+  const [checkpoints, setCheckpoints] = useState<string[] | null>(null);
+  const [helpRequest, setHelpRequest] = useState<HelpRequestState | null>(null);
+  const [onlineStaff, setOnlineStaff] = useState<OnlineStaffInfo[]>([]);
+  const [chairProposal, setChairProposal] = useState<ChairProposalPayload | null>(null);
+  const [handoverExitEvent, setHandoverExitEvent] = useState<{ roomId: string; toName: string } | null>(null);
   const institutionIdRef = useRef<string | null>(null);
 
   // Local media
@@ -1237,9 +1249,16 @@ export function useWebRTC(options: UseWebRTCOptions) {
       institutionIdRef.current = nextInstId;
       setInstitutionId(nextInstId);
       setDepartmentLabel(data.departmentLabel ?? null);
+      setDepartmentName(data.departmentName ?? null);
+      setChairLabel(data.chairLabel ?? null);
       setPreviewActive(Boolean(data.previewActive));
       if (data.previewIntervalMs) setPreviewIntervalMs(data.previewIntervalMs);
       setInstitutionFeatures(data.institutionFeatures ?? null);
+      setLanUltraHdEnabled(Boolean(data.lanUltraHdEnabled));
+      setAllowSpecificStaffRequest(data.allowSpecificStaffRequest ?? true);
+      setCheckpoints(data.checkpoints ?? null);
+      setHelpRequest(data.helpRequest ?? null);
+      setOnlineStaff(data.onlineStaff ?? []);
       if (needsResetRef.current) {
         needsResetRef.current = false;
         purgeAllPeers(); // our socket id changed: peers purge us by streamEpoch, we rebuild everything
@@ -1257,6 +1276,26 @@ export function useWebRTC(options: UseWebRTCOptions) {
     });
 
     s.on('room-warning', (d: { message: string }) => setConnectionWarning(d?.message ?? null));
+    s.on('help-request-updated', (d: { helpRequest: HelpRequestState | null }) => {
+      setHelpRequest(d?.helpRequest ?? null);
+    });
+    s.on('staff-online-directory', (d: { onlineStaff: OnlineStaffInfo[] }) => {
+      if (d?.onlineStaff) setOnlineStaff(d.onlineStaff);
+    });
+    s.on('staff-chair-proposal', (d: ChairProposalPayload) => {
+      if (d?.proposalId) setChairProposal(d);
+    });
+    s.on('staff-chair-proposal-cancelled', (d: { proposalId: string }) => {
+      setChairProposal((prev) => (prev && prev.proposalId === d?.proposalId ? null : prev));
+    });
+    s.on('staff-chair-handover-exit', (d: { roomId: string; toName: string }) => {
+      if (d?.roomId) setHandoverExitEvent(d);
+    });
+    s.on('room-policy-updated', (d: { lanUltraHdEnabled?: boolean; allowSpecificStaffRequest?: boolean; features?: InstitutionFeatures }) => {
+      if (typeof d?.lanUltraHdEnabled === 'boolean') setLanUltraHdEnabled(d.lanUltraHdEnabled);
+      if (typeof d?.allowSpecificStaffRequest === 'boolean') setAllowSpecificStaffRequest(d.allowSpecificStaffRequest);
+      if (d?.features) setInstitutionFeatures(d.features);
+    });
     s.on('pairing-revoked', () => optsRef.current.onPairingRevoked?.());
     s.on('session-ended', (d: SessionEndedPayload) => {
       setJoinError({ code: 'ENDED', message: d?.endedBy?.name ? `Ended by ${d.endedBy.name}.` : '' });
@@ -1754,8 +1793,25 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const remoteIntraoral = useMemo(() => feedOf('intraoral'), [feedOf]);
   const remoteWebcam = useMemo(() => feedOf('webcam'), [feedOf]);
   const remoteSenior = useMemo(() => feedOf('senior-cam'), [feedOf]);
+  const remoteSeniors = useMemo(
+    () => Array.from(remoteFeeds.values()).filter((f) => f.feedType === 'senior-cam'),
+    [remoteFeeds]
+  );
   const remoteMobile = useMemo(() => feedOf('mobile'), [feedOf]);
   const remoteScreen = useMemo(() => feedOf('screen'), [feedOf]);
+
+  const sendHelpRequest = useCallback((checkpoint: string, targetStaffId?: string | null) => {
+    socketRef.current?.emit('junior-help-request', { checkpoint, targetStaffId: targetStaffId ?? null });
+  }, []);
+
+  const cancelHelpRequest = useCallback(() => {
+    socketRef.current?.emit('junior-help-cancel', {});
+  }, []);
+
+  const respondChairProposal = useCallback((proposalId: string, decision: 'co-consult' | 'handover' | 'decline') => {
+    socketRef.current?.emit('staff-chair-decision', { proposalId, decision });
+    setChairProposal(null);
+  }, []);
 
   return {
     socket,
@@ -1770,6 +1826,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
     remoteIntraoral,
     remoteWebcam,
     remoteSenior,
+    remoteSeniors,
     remoteMobile,
     remoteAudioStreams,
     webcamStream,
@@ -1815,9 +1872,21 @@ export function useWebRTC(options: UseWebRTCOptions) {
     isMobileBackgrounded,
     institutionId,
     departmentLabel,
+    departmentName,
+    chairLabel,
     previewActive,
     previewIntervalMs,
     institutionFeatures,
+    lanUltraHdEnabled,
+    allowSpecificStaffRequest,
+    checkpoints,
+    helpRequest,
+    onlineStaff,
+    chairProposal,
+    handoverExitEvent,
+    sendHelpRequest,
+    cancelHelpRequest,
+    respondChairProposal,
     emitCaseUpdate,
     emitFreezeStudioState,
     emitInstitutionSnapshotSync,

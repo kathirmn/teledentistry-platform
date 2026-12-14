@@ -47,12 +47,17 @@ async function request<T>(path: string, init: RequestInit & { token?: string } =
   return (await res.json()) as T;
 }
 
-export const createRoom = (name: string, options?: { institutionId?: string; departmentLabel?: string }) =>
+export const createRoom = (
+  name: string,
+  options?: { institutionId?: string; departmentId?: string | null; chairLabel?: string; departmentLabel?: string }
+) =>
   request<CreateRoomResponse>('/api/rooms', {
     method: 'POST',
     body: JSON.stringify({
       name,
       ...(options?.institutionId ? { institutionId: options.institutionId } : {}),
+      ...(options?.departmentId ? { departmentId: options.departmentId } : {}),
+      ...(options?.chairLabel ? { chairLabel: options.chairLabel } : {}),
       ...(options?.departmentLabel ? { departmentLabel: options.departmentLabel } : {}),
     }),
   });

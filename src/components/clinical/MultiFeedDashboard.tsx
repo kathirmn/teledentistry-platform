@@ -34,6 +34,7 @@ export interface MultiFeedDashboardProps {
   intraoralStream: MediaStream | null;
   mobileStream: MediaStream | null;
   seniorStream: MediaStream | null;
+  extraSeniorFeeds?: Array<{ id: string; label: string; stream: MediaStream }>;
   screenStream?: MediaStream | null;
   screenLabel?: string;
   onBroadcastStroke: (stroke: TelestrationStroke) => void;
@@ -87,6 +88,7 @@ function MultiFeedDashboardImpl({
   intraoralStream,
   mobileStream,
   seniorStream,
+  extraSeniorFeeds = [],
   screenStream = null,
   screenLabel = 'Shared Screen / Radiograph',
   onBroadcastStroke,
@@ -153,6 +155,9 @@ function MultiFeedDashboardImpl({
   if (hasScreen) {
     baseFeeds.push({ id: 'screen', type: 'screen', label: screenLabel, stream: screenStream, pausedReason: null });
   }
+  for (const extra of extraSeniorFeeds) {
+    baseFeeds.push({ id: extra.id, type: 'senior-cam', label: extra.label, stream: extra.stream, pausedReason: pausedFeeds['senior-cam'] ?? null });
+  }
 
   // Smart Auto-Stage: use pinnedFeed if its stream is live (or if no other stream is live);
   // otherwise auto-promote the highest-priority active stream.
@@ -208,7 +213,7 @@ function MultiFeedDashboardImpl({
   });
 
   const primaryFeed = feeds.find((f) => f.type === effectivePrimary) || feeds[0];
-  const carouselFeeds = feeds.filter((f) => f.type !== primaryFeed.type);
+  const carouselFeeds = feeds.filter((f) => f.id !== primaryFeed.id);
 
   const renderViewport = (feed: FeedSlot, isPrimary: boolean) => (
     <VideoViewport

@@ -26,6 +26,8 @@ import {
   deleteInstitutionAdmin,
   deleteSuperadminInstitution,
   getPlatformConfig,
+  getSuperadminInstitutionDepartments,
+  getSuperadminInstitutionStaff,
   getSuperadminMe,
   getSuperadminOverview,
   listInstitutionAdmins,
@@ -47,7 +49,7 @@ import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 import { useToast } from '@/components/ui/Toast';
 
 type NavTab = 'overview' | 'institutions' | 'config' | 'audit';
-type DetailSubTab = 'profile' | 'admins' | 'configs';
+type DetailSubTab = 'profile' | 'admins' | 'configs' | 'floor';
 
 const INPUT_CLS =
   'w-full h-10 bg-canvas border border-line rounded-xl px-3 text-xs text-fg placeholder:text-fg-subtle focus:outline-none focus:border-accent transition';
@@ -93,6 +95,8 @@ export default function SuperadminDashboardPage() {
   // Institution Detail Sheet
   const [selectedInst, setSelectedInst] = useState<SuperadminInstitution | null>(null);
   const [detailTab, setDetailTab] = useState<DetailSubTab>('profile');
+  const [instDepts, setInstDepts] = useState<import('@/lib/protocol').InstitutionDepartment[]>([]);
+  const [instStaff, setInstStaff] = useState<import('@/lib/protocol').InstitutionStaffMember[]>([]);
   const [instAdmins, setInstAdmins] = useState<SuperadminAdminAccount[]>([]);
   const [deptInput, setDeptInput] = useState('');
   const [deleteConfirmSlug, setDeleteConfirmSlug] = useState('');
@@ -147,10 +151,18 @@ export default function SuperadminDashboardPage() {
     setDetailTab('profile');
     setDeleteConfirmSlug('');
     try {
-      const res = await listInstitutionAdmins(inst.id);
+      const [res, deptsRes, staffRes] = await Promise.all([
+        listInstitutionAdmins(inst.id),
+        getSuperadminInstitutionDepartments(inst.id).catch(() => ({ departments: [] })),
+        getSuperadminInstitutionStaff(inst.id).catch(() => ({ staff: [] })),
+      ]);
       setInstAdmins(res.admins);
+      setInstDepts(deptsRes.departments || []);
+      setInstStaff(staffRes.staff || []);
     } catch {
       setInstAdmins([]);
+      setInstDepts([]);
+      setInstStaff([]);
     }
   };
 
@@ -733,6 +745,7 @@ export default function SuperadminDashboardPage() {
                 [
                   { id: 'profile', label: 'Profile & Departments' },
                   { id: 'admins', label: `Admin Accounts (${instAdmins.length})` },
+                  { id: 'floor', label: `Floor Staff (${instStaff.length})` },
                   { id: 'configs', label: 'Clinical Configs' },
                 ] as const
               ).map((t) => (
@@ -750,6 +763,40 @@ export default function SuperadminDashboardPage() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {detailTab === 'floor' && (
+                <div className="space-y-5">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-muted mb-2">
+                      Departments ({instDepts.length})
+                    </h3>
+                    <div className="space-y-1.5">
+                      {instDepts.map((d) => (
+                        <div key={d.id} className="p-2.5 rounded-xl bg-elevated border border-line flex items-center justify-between text-xs">
+                          <span className="font-semibold text-fg">{d.name}</span>
+                          <span className="text-fg-muted">{d.chairCount} chairs · {d.status}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-muted mb-2">
+                      Senior Staff ({instStaff.length})
+                    </h3>
+                    <div className="space-y-1.5">
+                      {instStaff.map((s) => (
+                        <div key={s.id} className="p-2.5 rounded-xl bg-elevated border border-line flex items-center justify-between text-xs">
+                          <div>
+                            <p className="font-semibold text-fg">{s.fullName} ({s.designation})</p>
+                            <p className="text-fg-muted">{s.email}</p>
+                          </div>
+                          <span className="text-fg-muted">{s.status}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {detailTab === 'profile' && (
                 <div className="space-y-5">
                   <div className="flex items-center justify-between p-3.5 rounded-xl bg-elevated border border-line">

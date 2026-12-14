@@ -1,8 +1,8 @@
 'use strict';
 
 const TIERS = ['optimal', 'moderate', 'critical'];
-const STAGES = ['optimal', 'balanced', 'shed-1', 'shed-2', 'survival'];
-const STAGE_RANK = { optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 };
+const STAGES = ['lan-ultra', 'optimal', 'balanced', 'shed-1', 'shed-2', 'survival'];
+const STAGE_RANK = { 'lan-ultra': -1, optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 };
 const RING = 512; // rtt samples kept per participant for the p95 estimate
 const MAX_GAP_MS = 30_000; // never credit more than this to a tier between two samples
 
@@ -46,7 +46,7 @@ function createQosAggregator({ maxRooms = 500, maxParticipantsPerRoom = 16, now 
         ring: [],
         ringPos: 0,
         tierMs: { optimal: 0, moderate: 0, critical: 0 },
-        stageMs: { optimal: 0, balanced: 0, 'shed-1': 0, 'shed-2': 0, survival: 0 },
+        stageMs: { 'lan-ultra': 0, optimal: 0, balanced: 0, 'shed-1': 0, 'shed-2': 0, survival: 0 },
         shedCount: 0,
         recoveryCount: 0,
         lastTs: null,

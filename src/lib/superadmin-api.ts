@@ -218,3 +218,13 @@ export const listSuperadminAuditLogs = (params?: { action?: string; targetType?:
   const q = qs.toString();
   return saRequest<{ total: number; logs: SuperadminAuditEntry[] }>(`/api/superadmin/audit-logs${q ? `?${q}` : ''}`);
 };
+
+export const getSuperadminInstitutionDepartments = (institutionId: string) =>
+  saRequest<{ departments: import('@/lib/protocol').InstitutionDepartment[] }>(
+    `/api/superadmin/institutions/${encodeURIComponent(institutionId)}/departments`
+  );
+
+export const getSuperadminInstitutionStaff = (institutionId: string) =>
+  saRequest<{ staff: import('@/lib/protocol').InstitutionStaffMember[] }>(
+    `/api/superadmin/institutions/${encodeURIComponent(institutionId)}/staff`
+  );

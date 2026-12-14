@@ -37,6 +37,7 @@ export interface MonitorPeerSource {
   role: ParticipantRole;
   pc: RTCPeerConnection;
   isObserver?: boolean;
+  isFloorGrid?: boolean;
 }
 
 export interface SenderApplyOptions {
@@ -51,6 +52,7 @@ export interface UseBandwidthMonitorProps {
   applySenderTier?: (stage: NetworkStage | LowBandwidthTier, cpuStep?: CpuStep, options?: SenderApplyOptions) => void;
   hasIntraoral?: boolean;
   hasMobile?: boolean;
+  lanUltraHdEnabled?: boolean;
   remotePausedFeeds?: Partial<Record<VideoFeedType, boolean>>;
   remoteRequestedPauses?: VideoFeedType[];
   remoteRecvLossPct?: number;
@@ -99,6 +101,7 @@ export function useBandwidthMonitor({
   applySenderTier,
   hasIntraoral = false,
   hasMobile = false,
+  lanUltraHdEnabled = false,
   remotePausedFeeds,
   remoteRequestedPauses,
   remoteRecvLossPct = 0,
@@ -128,6 +131,8 @@ export function useBandwidthMonitor({
   const polling = useRef(false);
   const remoteRecvLossRef = useRef(remoteRecvLossPct);
   remoteRecvLossRef.current = remoteRecvLossPct;
+  const lanUltraRef = useRef(lanUltraHdEnabled);
+  lanUltraRef.current = lanUltraHdEnabled;
 
   const cbRef = useRef({ getPeerConnections, applySenderTier, onTierChange, onStageChange, onRequestResumeFeed, socket });
   cbRef.current = { getPeerConnections, applySenderTier, onTierChange, onStageChange, onRequestResumeFeed, socket };
@@ -203,7 +208,7 @@ export function useBandwidthMonitor({
       polling.current = true;
       try {
         const peers = cbRef.current.getPeerConnections().filter((p) => {
-          if (p.isObserver) return false;
+          if (p.isObserver || p.isFloorGrid) return false;
           const st = p.pc.iceConnectionState;
           return st === 'connected' || st === 'completed';
         });
@@ -245,6 +250,7 @@ export function useBandwidthMonitor({
         const nextStageState = computeNetworkStage(stageStateRef.current, merged, now, {
           handoverReset,
           remoteRecvLossPct: remoteRecvLossRef.current,
+          lanUltraHdEnabled: lanUltraRef.current,
         });
         stageStateRef.current = nextStageState;
 

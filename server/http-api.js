@@ -25,7 +25,7 @@ class HttpError extends Error {
  * HTTP API (all routes under /api). `hooks.onPairingRevoked(roomId)` is injected by the socket layer.
  * Returns {handle(req,res) -> Promise<boolean>} where true means "handled" (every /api/* request is).
  */
-function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, healthChecks, readyChecks, isShuttingDown = () => false, metrics = null, hooks = {}, institutionAuth = null, superadminAuth = null, repository = null }) {
+function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, healthChecks, readyChecks, isShuttingDown = () => false, metrics = null, hooks = {}, institutionAuth = null, staffAuth = null, superadminAuth = null, repository = null }) {
   const log = logger.child({ component: 'http' });
 
   function clientIp(req) {
@@ -167,11 +167,19 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
 
   route('POST', '/api/rooms', async ({ req, res, ip }) => {
     await rateLimit('create', ip, res);
-    const { name, institutionId, departmentLabel } = parseBody(httpSchemas.createRoom, await readJson(req));
+    const { name, institutionId, departmentId, chairLabel, departmentLabel } = parseBody(httpSchemas.createRoom, await readJson(req));
+    let resolvedDeptName = null;
     if (institutionId && repository) {
       const inst = await repository.getInstitution(institutionId);
       if (!inst) throw new HttpError(400, 'INVALID', 'Unknown institution');
       if (inst.status !== 'active') throw new HttpError(403, 'INSTITUTION_SUSPENDED', 'This institution is currently suspended.');
+      if (departmentId) {
+        const dept = await repository.getDepartmentById(departmentId);
+        if (!dept || dept.institutionId !== inst.id || dept.status !== 'active') {
+          throw new HttpError(400, 'INVALID', 'Unknown or inactive department');
+        }
+        resolvedDeptName = dept.name;
+      }
       const liveStats = hooks.getLiveStats ? hooks.getLiveStats() : null;
       const activeCount = liveStats?.perInstitutionChairs?.[inst.id] ?? 0;
       const maxRooms = inst.settings?.maxActiveRooms ?? 25;
@@ -190,7 +198,11 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     if (!roomId) throw new HttpError(503, 'UNAVAILABLE', 'Could not allocate room id');
     const init = {};
     if (institutionId) init.institutionId = institutionId;
-    if (departmentLabel) init.departmentLabel = departmentLabel;
+    if (departmentId) init.departmentId = departmentId;
+    if (resolvedDeptName) init.departmentName = resolvedDeptName;
+    if (chairLabel) init.chairLabel = chairLabel;
+    const computedLabel = departmentLabel || [resolvedDeptName, chairLabel].filter(Boolean).join(' · ');
+    if (computedLabel) init.departmentLabel = computedLabel;
     await store.ensureRoom(roomId, init);
     const sub = tokens.newParticipantId();
     const { token, expiresAt } = await tokens.signRoom({ roomId, role: 'junior-dentist', name, sub });
@@ -443,6 +455,232 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     return [200, { url: config.livekit.url, token: await at.toJwt() }];
   });
 
+  // ------------------------------- institution admin governance --------------------
+  function requireSameOriginMutation(req) {
+    if (superadminAuth && !superadminAuth.verifySameOrigin(req)) {
+      throw new HttpError(403, 'FORBIDDEN_ORIGIN', 'Cross-origin mutation rejected');
+    }
+  }
+
+  route('GET', '/api/institution/admin/departments', async ({ req }) => {
+    const admin = await requireInstitutionAdmin(req);
+    const departments = repository ? await repository.listDepartments(admin.institutionId, { includeArchived: true }) : [];
+    return [200, { departments }];
+  });
+
+  route('POST', '/api/institution/admin/departments', async ({ req }) => {
+    requireSameOriginMutation(req);
+    const admin = await requireInstitutionAdmin(req);
+    const body = parseBody(httpSchemas.createDepartment, await readJson(req));
+    try {
+      const department = await repository.createDepartment({ institutionId: admin.institutionId, ...body });
+      return [201, { department }];
+    } catch (err) {
+      if (err && err.code === '23505') throw new HttpError(409, 'CONFLICT', 'A department with this name already exists.');
+      throw err;
+    }
+  });
+
+  route('PATCH', '/api/institution/admin/departments/([^/]+)', async ({ req, m }) => {
+    requireSameOriginMutation(req);
+    const admin = await requireInstitutionAdmin(req);
+    const deptId = decodeURIComponent(m[1]).trim();
+    const existing = await repository.getDepartmentById(deptId);
+    if (!existing || existing.institutionId !== admin.institutionId) {
+      throw new HttpError(404, 'NOT_FOUND', 'Department not found');
+    }
+    const patch = parseBody(httpSchemas.updateDepartment, await readJson(req));
+    try {
+      const department = await repository.updateDepartment(deptId, patch);
+      return [200, { department }];
+    } catch (err) {
+      if (err && err.code === '23505') throw new HttpError(409, 'CONFLICT', 'A department with this name already exists.');
+      throw err;
+    }
+  });
+
+  route('DELETE', '/api/institution/admin/departments/([^/]+)', async ({ req, m }) => {
+    requireSameOriginMutation(req);
+    const admin = await requireInstitutionAdmin(req);
+    const deptId = decodeURIComponent(m[1]).trim();
+    const existing = await repository.getDepartmentById(deptId);
+    if (!existing || existing.institutionId !== admin.institutionId) {
+      throw new HttpError(404, 'NOT_FOUND', 'Department not found');
+    }
+    const rooms = hooks.listInstitutionRooms ? await hooks.listInstitutionRooms(admin.institutionId) : [];
+    if (rooms.some((r) => r.departmentId === deptId)) {
+      throw new HttpError(409, 'CONFLICT', 'Cannot delete department while active chairs are running. Archive it instead.');
+    }
+    await repository.deleteDepartment(deptId);
+    return [200, { ok: true }];
+  });
+
+  route('GET', '/api/institution/admin/staff', async ({ req }) => {
+    const admin = await requireInstitutionAdmin(req);
+    const staff = repository ? await repository.listStaffByInstitution(admin.institutionId) : [];
+    return [200, { staff }];
+  });
+
+  route('POST', '/api/institution/admin/staff', async ({ req }) => {
+    requireSameOriginMutation(req);
+    const admin = await requireInstitutionAdmin(req);
+    const body = parseBody(httpSchemas.createStaff, await readJson(req));
+    for (const dId of body.departmentIds) {
+      const d = await repository.getDepartmentById(dId);
+      if (!d || d.institutionId !== admin.institutionId) {
+        throw new HttpError(400, 'INVALID', 'Invalid department mapping for this institution');
+      }
+    }
+    try {
+      const member = await repository.createStaff({ institutionId: admin.institutionId, ...body });
+      return [201, { staff: member }];
+    } catch (err) {
+      if (err && err.code === '23505') throw new HttpError(409, 'CONFLICT', 'A staff member with this email already exists.');
+      throw err;
+    }
+  });
+
+  route('PATCH', '/api/institution/admin/staff/([^/]+)', async ({ req, m }) => {
+    requireSameOriginMutation(req);
+    const admin = await requireInstitutionAdmin(req);
+    const staffId = decodeURIComponent(m[1]).trim();
+    const existing = await repository.getStaffById(staffId);
+    if (!existing || existing.institutionId !== admin.institutionId) {
+      throw new HttpError(404, 'NOT_FOUND', 'Staff member not found');
+    }
+    const patch = parseBody(httpSchemas.updateStaff, await readJson(req));
+    if (patch.departmentIds) {
+      for (const dId of patch.departmentIds) {
+        const d = await repository.getDepartmentById(dId);
+        if (!d || d.institutionId !== admin.institutionId) {
+          throw new HttpError(400, 'INVALID', 'Invalid department mapping for this institution');
+        }
+      }
+    }
+    const updated = await repository.updateStaff(staffId, patch);
+    if ((patch.forceSignOut || patch.password || patch.status === 'disabled') && hooks.disconnectInstitutionStaff) {
+      hooks.disconnectInstitutionStaff({ staffId });
+    } else if (hooks.onInstitutionPolicyUpdated) {
+      hooks.onInstitutionPolicyUpdated(admin.institutionId);
+    }
+    return [200, { staff: updated }];
+  });
+
+  route('DELETE', '/api/institution/admin/staff/([^/]+)', async ({ req, m }) => {
+    requireSameOriginMutation(req);
+    const admin = await requireInstitutionAdmin(req);
+    const staffId = decodeURIComponent(m[1]).trim();
+    const existing = await repository.getStaffById(staffId);
+    if (!existing || existing.institutionId !== admin.institutionId) {
+      throw new HttpError(404, 'NOT_FOUND', 'Staff member not found');
+    }
+    await repository.deleteStaff(staffId);
+    if (hooks.disconnectInstitutionStaff) hooks.disconnectInstitutionStaff({ staffId });
+    return [200, { ok: true }];
+  });
+
+  route('GET', '/api/institution/admin/policies', async ({ req }) => {
+    const admin = await requireInstitutionAdmin(req);
+    const inst = await repository.getInstitution(admin.institutionId);
+    if (!inst) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
+    return [200, { policies: inst.settings }];
+  });
+
+  route('PATCH', '/api/institution/admin/policies', async ({ req }) => {
+    requireSameOriginMutation(req);
+    const admin = await requireInstitutionAdmin(req);
+    const patch = parseBody(httpSchemas.updateFloorPolicies, await readJson(req));
+    const updated = await repository.updateInstitution(admin.institutionId, { settings: patch });
+    if (!updated) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
+    if (hooks.onInstitutionPolicyUpdated) hooks.onInstitutionPolicyUpdated(admin.institutionId);
+    return [200, { policies: updated.settings }];
+  });
+
+  // ------------------------------- senior staff ------------------------------------
+  async function requireInstitutionStaff(req) {
+    if (!staffAuth) throw new HttpError(404, 'NOT_FOUND', 'Not found');
+    const session = await staffAuth.verifySessionCookie(req.headers.cookie);
+    if (!session) throw new HttpError(401, 'UNAUTHORIZED', 'Senior staff authentication required');
+    return session;
+  }
+
+  route('POST', '/api/institution/staff/login', async ({ req, res, ip }) => {
+    if (!staffAuth) throw new HttpError(404, 'NOT_FOUND', 'Not found');
+    await rateLimit('institutionLogin', ip, res);
+    const { institutionId, email, password } = parseBody(httpSchemas.staffLogin, await readJson(req));
+    const verified = await staffAuth.authenticate({ institutionId, email, password });
+    if (!verified) {
+      audit.record({ event: 'staff_login_failed', role: 'institution-staff', ip, meta: { institutionId } });
+      throw new HttpError(401, 'UNAUTHORIZED', 'Invalid staff credentials');
+    }
+    const { token, expiresAt } = staffAuth.signSession(verified);
+    res.setHeader('Set-Cookie', staffAuth.buildSetCookieHeader(token));
+    audit.record({ event: 'staff_login', actorId: verified.email, role: 'institution-staff', ip, meta: { institutionId: verified.institutionId } });
+    return [200, { ...verified, expiresAt }];
+  });
+
+  route('POST', '/api/institution/staff/logout', async ({ res }) => {
+    if (staffAuth) res.setHeader('Set-Cookie', staffAuth.buildClearCookieHeader());
+    return [200, { ok: true }];
+  });
+
+  route('GET', '/api/institution/staff/me', async ({ req }) => {
+    const staff = await requireInstitutionStaff(req);
+    const inst = repository ? await repository.getInstitution(staff.institutionId) : null;
+    const allDepts = repository ? await repository.listDepartments(staff.institutionId) : [];
+    const visibleDepts = staff.canViewAllDepartments
+      ? allDepts
+      : allDepts.filter((d) => staff.departmentIds.includes(d.id));
+    return [
+      200,
+      {
+        ...staff,
+        departments: visibleDepts,
+        policies: inst?.settings || {},
+      },
+    ];
+  });
+
+  route('GET', '/api/institution/staff/chairs', async ({ req }) => {
+    const staff = await requireInstitutionStaff(req);
+    const data = hooks.listStaffChairs ? await hooks.listStaffChairs(staff) : { chairs: [], onlineStaff: [] };
+    return [200, { institutionId: staff.institutionId, ...data }];
+  });
+
+  route('POST', '/api/institution/staff/rooms/([^/]+)/join-token', async ({ req, m }) => {
+    const staff = await requireInstitutionStaff(req);
+    const roomId = paramRoom(m[1]);
+    const body = parseBody(httpSchemas.staffJoinToken, await readJson(req).catch(() => ({})));
+    const room = await store.getRoom(roomId);
+    if (!room || room.endedAt || !room.institutionId || room.institutionId !== staff.institutionId) {
+      throw new HttpError(403, 'FORBIDDEN', 'Access denied for this chair');
+    }
+    const inst = await repository.getInstitution(staff.institutionId);
+    if (!inst || inst.status !== 'active') {
+      throw new HttpError(403, 'INSTITUTION_SUSPENDED', 'Institution is suspended');
+    }
+    const fullStaff = await repository.getStaffById(staff.staffId);
+    if (!repository.canStaffViewDepartment(fullStaff, inst, room.departmentId)) {
+      throw new HttpError(403, 'DEPARTMENT_LOCKED', 'This chair belongs to a restricted department.');
+    }
+    if (hooks.validateStaffJoinToken) {
+      const check = await hooks.validateStaffJoinToken(roomId, staff, body.approvalId);
+      if (!check.ok) {
+        throw new HttpError(check.status || 409, check.code || 'CHAIR_OCCUPIED', check.message || 'Chair is currently occupied');
+      }
+    }
+    const re = await store.getRoomEpoch(roomId);
+    const sub = `staff-${staff.staffId}`;
+    const { token, expiresAt } = await tokens.signRoom({
+      roomId,
+      role: 'senior-doctor',
+      name: staff.fullName,
+      sub,
+      re,
+    });
+    return [200, { token, role: 'senior-doctor', roomId, expiresAt }];
+  });
+
   // ------------------------------- superadmin --------------------------------------
   function requireSuperadmin(req, { mutating = false } = {}) {
     if (!superadminAuth || !repository) throw new HttpError(404, 'NOT_FOUND', 'Not found');
@@ -551,10 +789,12 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     const patch = parseBody(httpSchemas.updateInstitution, await readJson(req));
     const updated = await repository.updateInstitution(id, patch);
     if (!updated) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
-    if (patch.status === 'suspended' && hooks.disconnectInstitutionAdmins) {
-      hooks.disconnectInstitutionAdmins({ institutionId: id });
+    if (patch.status === 'suspended') {
+      if (hooks.disconnectInstitutionAdmins) hooks.disconnectInstitutionAdmins({ institutionId: id });
+      if (hooks.disconnectInstitutionStaff) hooks.disconnectInstitutionStaff({ institutionId: id });
     }
     if (hooks.notifyPreviewDemand) hooks.notifyPreviewDemand(id);
+    if (hooks.onInstitutionPolicyUpdated) hooks.onInstitutionPolicyUpdated(id);
     await repository.recordSuperadminAudit({
       actorEmail: sa.email,
       action: patch.status ? `institution_${patch.status}` : 'institution_updated',
@@ -576,6 +816,7 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     const deleted = await repository.deleteInstitution(id);
     if (!deleted) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
     if (hooks.disconnectInstitutionAdmins) hooks.disconnectInstitutionAdmins({ institutionId: id });
+    if (hooks.disconnectInstitutionStaff) hooks.disconnectInstitutionStaff({ institutionId: id });
     await repository.recordSuperadminAudit({
       actorEmail: sa.email,
       action: 'institution_deleted',
@@ -661,6 +902,24 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
       ipHash: audit.hashIp(ip),
     });
     return [200, { ok: true }];
+  });
+
+  route('GET', '/api/superadmin/institutions/([^/]+)/departments', async ({ req, m }) => {
+    requireSuperadmin(req);
+    const id = decodeURIComponent(m[1]).trim().toLowerCase();
+    const inst = await repository.getInstitution(id);
+    if (!inst) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
+    const departments = await repository.listDepartments(id, { includeArchived: true });
+    return [200, { departments }];
+  });
+
+  route('GET', '/api/superadmin/institutions/([^/]+)/staff', async ({ req, m }) => {
+    requireSuperadmin(req);
+    const id = decodeURIComponent(m[1]).trim().toLowerCase();
+    const inst = await repository.getInstitution(id);
+    if (!inst) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
+    const staff = await repository.listStaffByInstitution(id);
+    return [200, { staff }];
   });
 
   route('GET', '/api/superadmin/config', async ({ req }) => {

@@ -14,19 +14,20 @@ test('Institution Mode + Silent Read-Only CCTV Command Wall & Inspector', async 
   const { roomId: normalRoomId } = await createConsultation(normalPeer.page, 'Dr. Normal');
   await enterRoomAsJunior(normalPeer.page);
 
-  // 2. Create an institutional room on `/institution`
+  // 2. Create an institutional room on `/institution` (1-click straight into room)
   const junior = await newPeer(browser);
+  await junior.ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
   await junior.page.goto('/institution');
   await expect(junior.page.locator('#institution')).toHaveValue('vinayaka-missions');
-  await junior.page.locator('#department').fill('Endodontics · Chair 2');
+  await junior.page.locator('#chair-label').fill('Chair 2');
   await junior.page.getByLabel(/your name/i).fill('Dr. Priya (Inst)');
-  await junior.page.getByRole('button', { name: /start consultation/i }).click();
+  await junior.page.getByRole('button', { name: /start clinical chair/i }).click();
 
-  const inviteInput = junior.page.locator('#invite-link');
-  await expect(inviteInput).toBeVisible();
-  const inviteUrl = await inviteInput.inputValue();
-  const instRoomId = (await junior.page.getByText(/Room CASE-[A-Z0-9]{6} is ready/).textContent())!.match(/CASE-[A-Z0-9]{6}/)![0];
-  await enterRoomAsJunior(junior.page);
+  await expect(junior.page).toHaveURL(/\/room\/CASE-[A-Z0-9]{6}/);
+  const instRoomId = junior.page.url().match(/CASE-[A-Z0-9]{6}/)![0];
+  await junior.page.getByRole('button', { name: /copy specialist invite link/i }).click();
+  await expect(junior.page.getByText('Invite link copied')).toBeVisible({ timeout: 5000 });
+  const inviteUrl = await junior.page.evaluate(() => navigator.clipboard.readText());
 
   // 3. Senior Specialist joins via invite link with zero monitored indicator
   const senior = await newPeer(browser);

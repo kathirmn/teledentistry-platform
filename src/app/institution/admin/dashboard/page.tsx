@@ -5,15 +5,32 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { io } from 'socket.io-client';
 import { ArrowRight, Camera, LogOut, Monitor, Search, ShieldCheck, Users } from 'lucide-react';
-import type { InstitutionRoomSummary, InstitutionSessionResponse } from '@/lib/protocol';
+import type {
+  FloorPolicies,
+  InstitutionDepartment,
+  InstitutionRoomSummary,
+  InstitutionSessionResponse,
+  InstitutionStaffMember,
+} from '@/lib/protocol';
 import type { NetworkStage, VideoFeedType } from '@/lib/webrtc-types';
-import { getInstitutionMe, getInstitutionRooms, logoutInstitutionAdmin } from '@/lib/institution-api';
+import {
+  getAdminDepartments,
+  getAdminPolicies,
+  getAdminStaff,
+  getInstitutionMe,
+  getInstitutionRooms,
+  logoutInstitutionAdmin,
+} from '@/lib/institution-api';
+import { DepartmentsTab, FloorPoliciesTab, StaffGovernanceTab } from '@/components/institution/AdminGovernanceTabs';
 import { ThemeSwitcher } from '@/components/ui/ThemeProvider';
 
 type FilterKind = 'all' | 'live-mentorship' | 'waiting' | 'network-alert';
 type GridDensity = '2x2' | '3x3' | '4x4';
 
+type AdminTab = 'cctv' | 'departments' | 'staff' | 'policies';
+
 const STAGE_BADGE: Record<NetworkStage, { label: string; cls: string }> = {
+  'lan-ultra': { label: 'LAN Ultra-HD', cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' },
   optimal: { label: 'Optimal', cls: 'bg-success-soft text-success border-success/30' },
   balanced: { label: 'Hotspot Balanced', cls: 'bg-accent-soft text-accent-soft-fg border-accent/30' },
   'shed-1': { label: 'Shedding (1)', cls: 'bg-warning-soft text-warning border-warning/30' },
@@ -56,6 +73,10 @@ export default function InstitutionDashboardPage() {
   const router = useRouter();
   const [session, setSession] = useState<InstitutionSessionResponse | null>(null);
   const [rooms, setRooms] = useState<InstitutionRoomSummary[]>([]);
+  const [activeTab, setActiveTab] = useState<AdminTab>('cctv');
+  const [departments, setDepartments] = useState<InstitutionDepartment[]>([]);
+  const [staffList, setStaffList] = useState<InstitutionStaffMember[]>([]);
+  const [policies, setPolicies] = useState<FloorPolicies | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterKind>('all');
@@ -74,9 +95,17 @@ export default function InstitutionDashboardPage() {
         const me = await getInstitutionMe();
         if (cancelled) return;
         setSession(me);
-        const list = await getInstitutionRooms();
+        const [list, deptsRes, staffRes, polRes] = await Promise.all([
+          getInstitutionRooms(),
+          getAdminDepartments().catch(() => ({ departments: [] })),
+          getAdminStaff().catch(() => ({ staff: [] })),
+          getAdminPolicies().catch(() => ({ policies: null })),
+        ]);
         if (cancelled) return;
         setRooms(list.rooms || []);
+        setDepartments(deptsRes.departments || []);
+        setStaffList(staffRes.staff || []);
+        setPolicies(polRes.policies);
         setLoading(false);
       } catch {
         if (!cancelled) router.replace('/institution/admin');
@@ -207,6 +236,27 @@ export default function InstitutionDashboardPage() {
         </div>
 
         <div className="flex items-center gap-2">
+          <div className="hidden md:flex items-center gap-1 bg-elevated p-1 rounded-lg border border-line">
+            {(
+              [
+                { id: 'cctv', label: 'Live CCTV Wall' },
+                { id: 'departments', label: 'Departments & Chairs' },
+                { id: 'staff', label: 'Senior Staff & Mapping' },
+                { id: 'policies', label: 'Floor Policies' },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTab(t.id)}
+                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                  activeTab === t.id ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
           <ThemeSwitcher />
           <button
             type="button"
@@ -219,7 +269,40 @@ export default function InstitutionDashboardPage() {
         </div>
       </header>
 
-      {/* Controls Bar */}
+      {activeTab !== 'cctv' ? (
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+          {activeTab === 'departments' && (
+            <DepartmentsTab
+              departments={departments}
+              onReload={async () => {
+                const res = await getAdminDepartments();
+                setDepartments(res.departments || []);
+              }}
+            />
+          )}
+          {activeTab === 'staff' && (
+            <StaffGovernanceTab
+              staff={staffList}
+              departments={departments}
+              onReload={async () => {
+                const res = await getAdminStaff();
+                setStaffList(res.staff || []);
+              }}
+            />
+          )}
+          {activeTab === 'policies' && policies && (
+            <FloorPoliciesTab
+              policies={policies}
+              onReload={async () => {
+                const res = await getAdminPolicies();
+                setPolicies(res.policies);
+              }}
+            />
+          )}
+        </main>
+      ) : (
+        <>
+          {/* Controls Bar */}
       <div className="border-b border-line/60 px-4 sm:px-6 py-3 bg-surface/60 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
           <div className="relative w-full sm:w-64">
@@ -395,6 +478,8 @@ export default function InstitutionDashboardPage() {
           </div>
         )}
       </main>
+        </>
+      )}
     </div>
   );
 }

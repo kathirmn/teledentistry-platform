@@ -11,9 +11,10 @@ export interface EncodingProfile {
   scaleResolutionDownBy?: number;
 }
 
-export const NETWORK_STAGES: readonly NetworkStage[] = ['optimal', 'balanced', 'shed-1', 'shed-2', 'survival'];
+export const NETWORK_STAGES: readonly NetworkStage[] = ['lan-ultra', 'optimal', 'balanced', 'shed-1', 'shed-2', 'survival'];
 
 const STAGE_RANK: Record<NetworkStage, number> = {
+  'lan-ultra': -1,
   optimal: 0,
   balanced: 1,
   'shed-1': 2,
@@ -26,7 +27,7 @@ export const stageRank = (s: NetworkStage): number => STAGE_RANK[s];
 export const worseStage = (a: NetworkStage, b: NetworkStage): NetworkStage => (STAGE_RANK[a] >= STAGE_RANK[b] ? a : b);
 
 export function stageToLegacyTier(stage: NetworkStage): LowBandwidthTier {
-  if (stage === 'optimal') return 'optimal';
+  if (stage === 'lan-ultra' || stage === 'optimal') return 'optimal';
   if (stage === 'balanced') return 'moderate';
   return 'critical';
 }
@@ -52,6 +53,7 @@ type StageProfiles = Record<NetworkStage, EncodingProfile>;
 
 export const STAGE_PROFILES: Record<VideoFeedType, StageProfiles> = {
   intraoral: {
+    'lan-ultra': { active: true, maxBitrate: 3_000_000, maxFramerate: 24, scaleResolutionDownBy: 1 },
     optimal: { active: true, maxBitrate: 1_600_000, maxFramerate: 15, scaleResolutionDownBy: 1 },
     balanced: { active: true, maxBitrate: 1_100_000, maxFramerate: 12, scaleResolutionDownBy: 1 },
     'shed-1': { active: true, maxBitrate: 850_000, maxFramerate: 10, scaleResolutionDownBy: 1 },
@@ -59,6 +61,7 @@ export const STAGE_PROFILES: Record<VideoFeedType, StageProfiles> = {
     survival: { active: true, maxBitrate: 420_000, maxFramerate: 6, scaleResolutionDownBy: 1 },
   },
   mobile: {
+    'lan-ultra': { active: true, maxBitrate: 900_000, maxFramerate: 24, scaleResolutionDownBy: 1 },
     optimal: { active: true, maxBitrate: 800_000, maxFramerate: 15, scaleResolutionDownBy: 1 },
     balanced: { active: true, maxBitrate: 450_000, maxFramerate: 12, scaleResolutionDownBy: 1.5 },
     'shed-1': { active: true, maxBitrate: 300_000, maxFramerate: 10, scaleResolutionDownBy: 1.5 },
@@ -66,6 +69,7 @@ export const STAGE_PROFILES: Record<VideoFeedType, StageProfiles> = {
     survival: { active: false },
   },
   'senior-cam': {
+    'lan-ultra': { active: true, maxBitrate: 900_000, maxFramerate: 24, scaleResolutionDownBy: 1 },
     optimal: { active: true, maxBitrate: 450_000, maxFramerate: 15, scaleResolutionDownBy: 1 },
     balanced: { active: true, maxBitrate: 180_000, maxFramerate: 10, scaleResolutionDownBy: 2 },
     'shed-1': { active: true, maxBitrate: 150_000, maxFramerate: 8, scaleResolutionDownBy: 2 },
@@ -73,6 +77,7 @@ export const STAGE_PROFILES: Record<VideoFeedType, StageProfiles> = {
     survival: { active: false },
   },
   webcam: {
+    'lan-ultra': { active: true, maxBitrate: 900_000, maxFramerate: 24, scaleResolutionDownBy: 1 },
     optimal: { active: true, maxBitrate: 450_000, maxFramerate: 15, scaleResolutionDownBy: 1 },
     balanced: { active: true, maxBitrate: 180_000, maxFramerate: 10, scaleResolutionDownBy: 2 },
     'shed-1': { active: false },
@@ -215,6 +220,7 @@ export function negotiatedVideoMime(codecs: ReadonlyArray<{ mimeType: string }> 
 }
 
 const AUDIO_BITRATE_BY_STAGE: Record<NetworkStage, number> = {
+  'lan-ultra': 48_000,
   optimal: 48_000,
   balanced: 36_000,
   'shed-1': 32_000,

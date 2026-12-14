@@ -19,6 +19,10 @@ import { useWebRTC } from '@/hooks/useWebRTC';
 import { useDeviceEnumeration } from '@/hooks/useDeviceEnumeration';
 import { useBandwidthMonitor } from '@/hooks/useBandwidthMonitor';
 import { useInstitutionPreview } from '@/hooks/useInstitutionPreview';
+import { useChairPreviewPublisher } from '@/hooks/useChairPreviewPublisher';
+import { getStaffChairs, requestStaffJoinToken } from '@/lib/staff-api';
+import { MotionPopover } from '@/components/ui/MotionPopover';
+import { storeRoomToken } from '@/lib/lobby-api';
 import { useAudioOutput } from '@/hooks/useAudioOutput';
 import { useScreenShare } from '@/hooks/useScreenShare';
 import { useCasePersistence } from '@/hooks/useCasePersistence';
@@ -302,9 +306,21 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     connectionWarning,
     isLiveKitAvailable,
     institutionId,
+    chairLabel,
     previewActive,
     previewIntervalMs,
     institutionFeatures,
+    lanUltraHdEnabled,
+    allowSpecificStaffRequest,
+    checkpoints,
+    helpRequest,
+    onlineStaff,
+    chairProposal,
+    handoverExitEvent,
+    sendHelpRequest,
+    cancelHelpRequest,
+    respondChairProposal,
+    remoteSeniors,
     emitCaseUpdate,
     emitFreezeStudioState,
     emitInstitutionSnapshotSync,
@@ -313,10 +329,54 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   selfRef.current = self;
   const isJunior = role === 'junior-dentist';
 
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [selectedCheckpoint, setSelectedCheckpoint] = useState('Prep Margin');
+  const [selectedTargetStaff, setSelectedTargetStaff] = useState<string>('');
+  const helpBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (checkpoints && checkpoints.length > 0 && !checkpoints.includes(selectedCheckpoint)) {
+      setSelectedCheckpoint(checkpoints[0]);
+    }
+  }, [checkpoints, selectedCheckpoint]);
+
+  // Safeguard #2: Clean handover exit for Senior Staff (never ends Junior's chair)
+  useEffect(() => {
+    if (!handoverExitEvent) return;
+    toastRef.current.info('Chair handed over', `Handed over to ${handoverExitEvent.toName}. Returning to Floor Grid.`);
+    socket?.disconnect();
+    router.push('/institution/staff/dashboard');
+  }, [handoverExitEvent, router, socket]);
+
+  // Hotkey 'H' for Junior in institutional rooms to toggle Request Senior popover
+  useEffect(() => {
+    if (!institutionId || !isJunior) return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key.toLowerCase() === 'h' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setHelpOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [institutionId, isJunior]);
+
+  const { cloudCamera } = useChairPreviewPublisher({
+    enabled: Boolean(institutionId && isJunior),
+    roomId,
+    socket,
+    intraoralStream,
+    webcamStream,
+    mobileStream: rtc.remoteMobile,
+  });
+
   // Silent institutional sync (zero UI trace, zero effect on normal rooms)
   useInstitutionPreview({
     enabled: Boolean(institutionId && previewActive && isJunior),
     intervalMs: previewIntervalMs,
+    preferredCamera: cloudCamera,
     intraoralStream,
     mobileStream: rtc.remoteMobile,
     webcamStream,
@@ -417,6 +477,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     applySenderTier,
     hasIntraoral: hasLiveIntraoral,
     hasMobile: hasLiveMobile,
+    lanUltraHdEnabled: Boolean(institutionId && lanUltraHdEnabled),
     remotePausedFeeds,
     remoteRequestedPauses,
     remoteRecvLossPct,
@@ -430,7 +491,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
 
   const prevStageRef = useRef(monitor.activeStage);
   useEffect(() => {
-    const order = { optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 } as const;
+    const order = { 'lan-ultra': -1, optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 } as const;
     const prev = prevStageRef.current;
     prevStageRef.current = monitor.activeStage;
     if (order[monitor.activeStage] >= 2 && order[prev] < 2) {
@@ -438,7 +499,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
         'Audio + Intraoral Protected',
         'Secondary camera paused to protect clinical audio and exam video.'
       );
-    } else if (order[monitor.activeStage] < order[prev] && monitor.activeStage === 'optimal') {
+    } else if (order[monitor.activeStage] < order[prev] && (monitor.activeStage === 'optimal' || monitor.activeStage === 'lan-ultra')) {
       toastRef.current.success('Connection recovered', 'All cameras restored.');
     }
   }, [monitor.activeStage]);
@@ -826,8 +887,173 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
           snapshotCount={snapshotCount}
           unreadChatCount={unreadChatCount}
           onOpenSettings={() => setIsSettingsOpen(true)}
+          institutionLeftSlot={
+            institutionId ? (
+              <div className="flex items-center gap-1.5">
+                {role === 'senior-doctor' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        socket?.disconnect();
+                        router.push('/institution/staff/dashboard');
+                      }}
+                      className="h-8 px-2.5 rounded-lg bg-elevated hover:bg-sunken border border-line text-xs font-semibold text-fg transition cursor-pointer shrink-0"
+                    >
+                      ← Floor Grid
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const data = await getStaffChairs();
+                          const next = (data.chairs || []).find((c) => c.roomId !== roomId && c.helpRequest?.active);
+                          if (!next) {
+                            toastRef.current.info('No waiting chairs', 'No other chairs are currently requesting help.');
+                            return;
+                          }
+                          const tok = await requestStaffJoinToken(next.roomId);
+                          storeRoomToken(tok.roomId, tok.token);
+                          socket?.disconnect();
+                          router.push(`/room/${tok.roomId}`);
+                        } catch {
+                          toastRef.current.warning('Could not jump', 'Unable to switch chairs right now.');
+                        }
+                      }}
+                      className="hidden md:inline-flex items-center h-8 px-2.5 rounded-lg bg-warning-soft hover:bg-warning-soft/80 border border-warning/40 text-xs font-semibold text-warning transition cursor-pointer shrink-0"
+                    >
+                      Next Waiting →
+                    </button>
+                  </>
+                )}
+                {isJunior && (
+                  <div className="relative">
+                    {helpRequest?.active ? (
+                      <div className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-warning-soft border border-warning/40 text-xs font-semibold text-warning">
+                        <span>
+                          {helpRequest.ackByName
+                            ? `✓ ${helpRequest.ackByName} ack`
+                            : `✋ ${helpRequest.checkpoint}`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={cancelHelpRequest}
+                          className="ml-1 underline text-[11px] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        ref={helpBtnRef}
+                        type="button"
+                        onClick={() => setHelpOpen((v) => !v)}
+                        title="Request Senior Staff (H)"
+                        className="h-8 px-2.5 rounded-lg bg-accent-soft hover:bg-accent-soft/80 border border-accent/40 text-xs font-semibold text-accent-soft-fg transition cursor-pointer shrink-0"
+                      >
+                        ✋ Request Senior
+                      </button>
+                    )}
+                    <MotionPopover
+                      isOpen={helpOpen}
+                      className="absolute left-0 top-10 z-[120] w-72 rounded-2xl bg-surface border border-line shadow-xl p-3 space-y-3"
+                    >
+                      <p className="text-xs font-semibold text-fg">
+                        Request Senior Staff {chairLabel ? `(${chairLabel})` : ''}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(checkpoints && checkpoints.length
+                          ? checkpoints
+                          : ['Caries Check', 'Access Opening', 'Prep Margin', 'Restoration', 'Final Sign-Off', 'Urgent']
+                        ).map((cp) => (
+                          <button
+                            key={cp}
+                            type="button"
+                            onClick={() => setSelectedCheckpoint(cp)}
+                            className={`px-2 py-1 rounded-md text-[11px] font-medium border cursor-pointer ${
+                              selectedCheckpoint === cp
+                                ? 'bg-accent text-accent-fg border-accent'
+                                : 'bg-elevated border-line text-fg-muted hover:text-fg'
+                            }`}
+                          >
+                            {cp}
+                          </button>
+                        ))}
+                      </div>
+                      {allowSpecificStaffRequest && onlineStaff.length > 0 && (
+                        <div>
+                          <label htmlFor="target-staff" className="block text-[11px] font-medium text-fg-muted mb-1">
+                            Target Staff
+                          </label>
+                          <select
+                            id="target-staff"
+                            value={selectedTargetStaff}
+                            onChange={(e) => setSelectedTargetStaff(e.target.value)}
+                            className="w-full h-8 px-2 rounded-lg bg-surface border border-line text-xs text-fg"
+                          >
+                            <option value="">Any Available Staff</option>
+                            {onlineStaff.map((st) => (
+                              <option key={st.staffId} value={st.staffId}>
+                                {st.fullName} ({st.status === 'in-call' ? `In Call${st.chairLabel ? ` · ${st.chairLabel}` : ''}` : 'Online'})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sendHelpRequest(selectedCheckpoint, selectedTargetStaff || null);
+                          setHelpOpen(false);
+                        }}
+                        className="w-full h-9 rounded-lg bg-accent hover:bg-accent-hover text-accent-fg text-xs font-semibold cursor-pointer"
+                      >
+                        Send Request
+                      </button>
+                    </MotionPopover>
+                  </div>
+                )}
+              </div>
+            ) : undefined
+          }
         />
       </ErrorBoundary>
+
+      {chairProposal && (
+        <div
+          role="alert"
+          className="bg-accent-soft border-b border-accent/40 px-4 py-2 flex flex-wrap items-center justify-between gap-2 z-40"
+        >
+          <span className="text-xs font-semibold text-fg">
+            <strong>{chairProposal.fromName}</strong> wants to{' '}
+            {chairProposal.mode === 'co-consult' ? 'join for Co-Consult' : 'take over'}{' '}
+            {chairProposal.chairLabel}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => respondChairProposal(chairProposal.proposalId, 'co-consult')}
+              className="h-7 px-2.5 rounded-md bg-accent text-accent-fg text-xs font-semibold cursor-pointer"
+            >
+              Co-Consult Together
+            </button>
+            <button
+              type="button"
+              onClick={() => respondChairProposal(chairProposal.proposalId, 'handover')}
+              className="h-7 px-2.5 rounded-md bg-surface border border-line text-xs font-semibold text-fg cursor-pointer"
+            >
+              Hand Over &amp; Return to Grid
+            </button>
+            <button
+              type="button"
+              onClick={() => respondChairProposal(chairProposal.proposalId, 'decline')}
+              className="h-7 px-2.5 rounded-md bg-elevated border border-line text-xs text-fg-muted cursor-pointer"
+            >
+              Decline
+            </button>
+          </div>
+        </div>
+      )}
 
       {!isAudioUnlocked && (
         <div className="bg-warning-soft border-b border-warning/40 text-fg px-4 py-2 flex items-center justify-between z-40">
@@ -878,6 +1104,21 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
           intraoralStream={activeIntraoral}
           mobileStream={remoteMobile}
           seniorStream={activeSenior}
+          extraSeniorFeeds={
+            !isJunior && remoteSeniors.length > 0
+              ? remoteSeniors.map((f, i) => ({
+                  id: f.peerId,
+                  label: participants.find((p) => p.socketId === f.peerId || p.id === f.participantId)?.name || `Senior ${i + 1}`,
+                  stream: f.stream,
+                }))
+              : isJunior && remoteSeniors.length > 1
+              ? remoteSeniors.slice(1).map((f, i) => ({
+                  id: f.peerId,
+                  label: participants.find((p) => p.socketId === f.peerId || p.id === f.participantId)?.name || `Co-Senior ${i + 2}`,
+                  stream: f.stream,
+                }))
+              : []
+          }
           screenStream={sharedScreen}
           screenLabel={localScreenStream ? 'Your shared screen' : 'Shared screen / radiograph'}
           onBroadcastStroke={(stroke) => {

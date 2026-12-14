@@ -9,20 +9,25 @@ const PREVIEW_WIDTH = 320;
 const PREVIEW_HEIGHT = 180;
 const MAX_DATA_URL_LEN = 55_000;
 
-function pickLiveStream(streams: {
-  intraoral: MediaStream | null;
-  mobile: MediaStream | null;
-  webcam: MediaStream | null;
-}): { feedType: VideoFeedType; stream: MediaStream } | null {
+function pickLiveStream(
+  streams: {
+    intraoral: MediaStream | null;
+    mobile: MediaStream | null;
+    webcam: MediaStream | null;
+  },
+  preferredCamera: 'auto' | 'intraoral' | 'webcam' | 'mobile' = 'auto'
+): { feedType: VideoFeedType; stream: MediaStream } | null {
+  const isLive = (s: MediaStream | null) => Boolean(s && s.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled !== false));
+  if (preferredCamera === 'intraoral' && isLive(streams.intraoral)) return { feedType: 'intraoral', stream: streams.intraoral! };
+  if (preferredCamera === 'mobile' && isLive(streams.mobile)) return { feedType: 'mobile', stream: streams.mobile! };
+  if (preferredCamera === 'webcam' && isLive(streams.webcam)) return { feedType: 'webcam', stream: streams.webcam! };
   const order: Array<[VideoFeedType, MediaStream | null]> = [
     ['intraoral', streams.intraoral],
     ['mobile', streams.mobile],
     ['webcam', streams.webcam],
   ];
   for (const [feedType, s] of order) {
-    if (s && s.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled !== false)) {
-      return { feedType, stream: s };
-    }
+    if (isLive(s)) return { feedType, stream: s! };
   }
   return null;
 }
@@ -30,6 +35,7 @@ function pickLiveStream(streams: {
 export interface UseInstitutionPreviewOptions {
   enabled: boolean;
   intervalMs?: number;
+  preferredCamera?: 'auto' | 'intraoral' | 'webcam' | 'mobile';
   intraoralStream: MediaStream | null;
   mobileStream: MediaStream | null;
   webcamStream: MediaStream | null;
@@ -43,6 +49,7 @@ export interface UseInstitutionPreviewOptions {
 export function useInstitutionPreview({
   enabled,
   intervalMs = PREVIEW_INTERVAL_MS,
+  preferredCamera = 'auto',
   intraoralStream,
   mobileStream,
   webcamStream,
@@ -50,6 +57,8 @@ export function useInstitutionPreview({
 }: UseInstitutionPreviewOptions) {
   const streamsRef = useRef({ intraoral: intraoralStream, mobile: mobileStream, webcam: webcamStream });
   streamsRef.current = { intraoral: intraoralStream, mobile: mobileStream, webcam: webcamStream };
+  const preferredRef = useRef(preferredCamera);
+  preferredRef.current = preferredCamera;
   const onFrameRef = useRef(onFrame);
   onFrameRef.current = onFrame;
 
@@ -68,7 +77,7 @@ export function useInstitutionPreview({
 
     const captureOnce = async () => {
       if (cancelled || !ctx) return;
-      const picked = pickLiveStream(streamsRef.current);
+      const picked = pickLiveStream(streamsRef.current, preferredRef.current);
       if (!picked) return;
       try {
         if (activeStreamId !== picked.stream.id) {

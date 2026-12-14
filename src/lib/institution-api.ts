@@ -3,10 +3,13 @@
  * All requests send HttpOnly session cookies via credentials: 'same-origin'.
  */
 import type {
+  FloorPolicies,
   IceServersResponse,
+  InstitutionDepartment,
   InstitutionLoginRequest,
   InstitutionRoomsResponse,
   InstitutionSessionResponse,
+  InstitutionStaffMember,
   LiveKitTokenResponse,
   PublicInstitution,
 } from '@/lib/protocol';
@@ -73,4 +76,79 @@ export const getInstitutionLiveKitToken = (roomId: string) =>
   instRequest<LiveKitTokenResponse>(`/api/institution/rooms/${encodeURIComponent(roomId)}/livekit-token`, {
     method: 'POST',
     body: '{}',
+  });
+
+// ---- Institution Admin Governance (Departments, Senior Staff, Floor Policies) ----
+export const getAdminDepartments = () =>
+  instRequest<{ departments: InstitutionDepartment[] }>('/api/institution/admin/departments', { method: 'GET' });
+
+export const createAdminDepartment = (body: { name: string; code?: string | null; chairCount?: number; checkpoints?: string[] }) =>
+  instRequest<{ department: InstitutionDepartment }>('/api/institution/admin/departments', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+
+export const updateAdminDepartment = (
+  deptId: string,
+  patch: Partial<{ name: string; code: string | null; chairCount: number; checkpoints: string[]; status: 'active' | 'archived' }>
+) =>
+  instRequest<{ department: InstitutionDepartment }>(`/api/institution/admin/departments/${encodeURIComponent(deptId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+
+export const deleteAdminDepartment = (deptId: string) =>
+  instRequest<{ ok: true }>(`/api/institution/admin/departments/${encodeURIComponent(deptId)}`, {
+    method: 'DELETE',
+  });
+
+export const getAdminStaff = () =>
+  instRequest<{ staff: InstitutionStaffMember[] }>('/api/institution/admin/staff', { method: 'GET' });
+
+export const createAdminStaff = (body: {
+  fullName: string;
+  email: string;
+  designation?: string;
+  password: string;
+  departmentIds: string[];
+  primaryDepartmentId?: string | null;
+  canViewAllDepartments?: boolean | null;
+  maxGridChairs?: number;
+}) =>
+  instRequest<{ staff: InstitutionStaffMember }>('/api/institution/admin/staff', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+
+export const updateAdminStaff = (
+  staffId: string,
+  patch: Partial<{
+    fullName: string;
+    designation: string;
+    status: 'active' | 'disabled';
+    password: string;
+    departmentIds: string[];
+    primaryDepartmentId: string | null;
+    canViewAllDepartments: boolean | null;
+    maxGridChairs: number;
+    forceSignOut: boolean;
+  }>
+) =>
+  instRequest<{ staff: InstitutionStaffMember }>(`/api/institution/admin/staff/${encodeURIComponent(staffId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+
+export const deleteAdminStaff = (staffId: string) =>
+  instRequest<{ ok: true }>(`/api/institution/admin/staff/${encodeURIComponent(staffId)}`, {
+    method: 'DELETE',
+  });
+
+export const getAdminPolicies = () =>
+  instRequest<{ policies: FloorPolicies }>('/api/institution/admin/policies', { method: 'GET' });
+
+export const updateAdminPolicies = (patch: Partial<FloorPolicies>) =>
+  instRequest<{ policies: FloorPolicies }>('/api/institution/admin/policies', {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
   });

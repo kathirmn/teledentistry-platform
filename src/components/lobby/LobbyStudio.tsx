@@ -9,6 +9,7 @@ import type { ParticipantRole } from '@/lib/webrtc-types';
 import type { PublicInstitution } from '@/lib/protocol';
 import { DEFAULT_INSTITUTION_ID, INSTITUTIONS } from '@/lib/institutions';
 import { getPublicInstitutions } from '@/lib/institution-api';
+import { getStaffMe, loginStaff } from '@/lib/staff-api';
 import {
   ApiError,
   createRoom,
@@ -53,10 +54,16 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
 
   const [role, setRole] = useState<ParticipantRole>('junior-dentist');
   const [institutions, setInstitutions] = useState<PublicInstitution[]>(() =>
-    INSTITUTIONS.map((i) => ({ ...i, departments: [], features: { mobileCompanion: true, localRecording: true, freezeStudio: true } }))
+    INSTITUTIONS.map((i) => ({ ...i, departments: [], departmentDetails: [], features: { mobileCompanion: true, localRecording: true, freezeStudio: true } }))
   );
   const [institutionId, setInstitutionId] = useState<string>(DEFAULT_INSTITUTION_ID);
+  const [departmentId, setDepartmentId] = useState<string>('');
+  const [chairLabel, setChairLabel] = useState('');
   const [departmentLabel, setDepartmentLabel] = useState('');
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [useInviteInstead, setUseInviteInstead] = useState(false);
+  const [existingStaff, setExistingStaff] = useState<{ fullName: string; institutionName: string } | null>(null);
   const [userName, setUserName] = useState('');
   const [roomId, setRoomId] = useState('');
   const [inviteToken, setInviteToken] = useState('');
@@ -80,13 +87,23 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
       .then((res) => {
         if (cancelled || !res.institutions.length) return;
         setInstitutions(res.institutions);
-        setInstitutionId((cur) => (res.institutions.some((i) => i.id === cur) ? cur : res.institutions[0].id));
+        const activeId = res.institutions.some((i) => i.id === institutionId) ? institutionId : res.institutions[0].id;
+        setInstitutionId(activeId);
+        const inst = res.institutions.find((i) => i.id === activeId);
+        if (inst?.departmentDetails?.length) {
+          setDepartmentId((cur) => (inst.departmentDetails!.some((d) => d.id === cur) ? cur : inst.departmentDetails![0].id));
+        }
+      })
+      .catch(() => undefined);
+    getStaffMe()
+      .then((me) => {
+        if (!cancelled) setExistingStaff({ fullName: me.fullName, institutionName: me.institutionName });
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [institutionMode]);
+  }, [institutionMode, institutionId]);
 
   useEffect(() => {
     if (initRef.current) return;
@@ -157,11 +174,23 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
     setBusy(true);
     try {
       const dept = departmentLabel.trim();
+      const chair = chairLabel.trim();
       const res = await createRoom(
         name,
-        institutionMode ? { institutionId, ...(dept ? { departmentLabel: dept } : {}) } : undefined
+        institutionMode
+          ? {
+              institutionId,
+              ...(departmentId ? { departmentId } : {}),
+              ...(chair ? { chairLabel: chair } : {}),
+              ...(dept ? { departmentLabel: dept } : {}),
+            }
+          : undefined
       );
       storeRoomToken(res.roomId, res.token);
+      if (institutionMode) {
+        router.push(`/room/${res.roomId}`);
+        return;
+      }
       setCreated({ roomId: res.roomId, token: res.token, inviteUrl: res.inviteUrl });
       toast.toast({
         id: 'room-created',
@@ -214,7 +243,27 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
     }
   };
 
+  const handleStaffLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!institutionId || !staffEmail.trim() || !staffPassword) {
+      setFormError('Enter your institution email and password.');
+      return;
+    }
+    setFormError(null);
+    setBusy(true);
+    try {
+      await loginStaff({ institutionId, email: staffEmail.trim(), password: staffPassword });
+      router.push('/institution/staff/dashboard');
+    } catch (err) {
+      setFormError(describe(err));
+      setBusy(false);
+    }
+  };
+
   const isJunior = role === 'junior-dentist';
+  const isStaffLoginFlow = institutionMode && !isJunior && !deepLinked && !useInviteInstead;
+  const selectedInst = institutions.find((i) => i.id === institutionId);
+  const deptDetails = selectedInst?.departmentDetails ?? [];
 
   return (
     <div className="flex-1 flex flex-col bg-canvas overflow-hidden">
@@ -263,7 +312,7 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
                     {(
                       [
                         { id: 'junior-dentist', label: 'Junior Clinician' },
-                        { id: 'senior-doctor', label: 'Senior Specialist' },
+                        { id: 'senior-doctor', label: institutionMode ? 'Senior Staff' : 'Senior Specialist' },
                       ] as const
                     ).map((item) => {
                       const selected = role === item.id;
@@ -300,13 +349,23 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
                 {/* Editorial Display Headline & 1-Line Subtitle */}
                 <div className="space-y-1.5">
                   <h1 className="font-display text-[32px] sm:text-[36px] leading-[1.12] font-semibold tracking-[-0.025em] text-fg">
-                    {created ? 'Your room is ready' : isJunior ? 'Start a live consultation' : 'Join a consultation'}
+                    {created
+                      ? 'Your room is ready'
+                      : isJunior
+                      ? institutionMode
+                        ? 'Open a clinical chair'
+                        : 'Start a live consultation'
+                      : isStaffLoginFlow
+                      ? 'Senior Staff Floor Hub'
+                      : 'Join a consultation'}
                   </h1>
                   <p className="text-sm text-fg-muted">
                     {created
                       ? 'Share the invite link with your specialist, then enter the consultation room.'
                       : isJunior
                       ? 'Stream your intraoral camera and webcam directly to a specialist.'
+                      : isStaffLoginFlow
+                      ? 'Sign in to monitor your department floor and join chairs with one click.'
                       : 'Connect to the clinic room with live telestration and freeze studio.'}
                   </p>
                 </div>
@@ -359,6 +418,98 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
                       <ArrowRight className="w-4 h-4" aria-hidden />
                     </button>
                     </m.div>
+                  ) : isStaffLoginFlow ? (
+                    <m.form
+                      key="staff-form"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={EASE_SURFACE}
+                      onSubmit={handleStaffLogin}
+                      className="space-y-4"
+                      noValidate
+                    >
+                      {existingStaff && (
+                        <div className="p-3.5 rounded-xl bg-accent-soft/60 border border-accent/30 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-fg truncate">Signed in as {existingStaff.fullName}</p>
+                            <p className="text-[11px] text-fg-muted truncate">{existingStaff.institutionName}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => router.push('/institution/staff/dashboard')}
+                            className="h-9 px-3.5 rounded-lg bg-accent text-accent-fg text-xs font-semibold shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <span>Open Floor</span>
+                            <ArrowRight className="w-3.5 h-3.5" aria-hidden />
+                          </button>
+                        </div>
+                      )}
+                      <div>
+                        <label htmlFor="staff-inst" className="block text-xs font-medium text-fg-muted mb-1.5">
+                          Institution
+                        </label>
+                        <select
+                          id="staff-inst"
+                          value={institutionId}
+                          onChange={(e) => setInstitutionId(e.target.value)}
+                          className={INPUT_CLS}
+                        >
+                          {institutions.map((inst) => (
+                            <option key={inst.id} value={inst.id}>
+                              {inst.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="staff-email" className="block text-xs font-medium text-fg-muted mb-1.5">
+                          Staff email
+                        </label>
+                        <input
+                          id="staff-email"
+                          type="email"
+                          autoComplete="email"
+                          required
+                          value={staffEmail}
+                          onChange={(e) => setStaffEmail(e.target.value)}
+                          placeholder="dr.alan@vinayakamissions.edu"
+                          className={INPUT_CLS}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="staff-password" className="block text-xs font-medium text-fg-muted mb-1.5">
+                          Password
+                        </label>
+                        <input
+                          id="staff-password"
+                          type="password"
+                          autoComplete="current-password"
+                          required
+                          value={staffPassword}
+                          onChange={(e) => setStaffPassword(e.target.value)}
+                          placeholder="••••••••••"
+                          className={INPUT_CLS}
+                        />
+                      </div>
+                      {formError && (
+                        <p role="alert" className="text-xs font-medium text-danger bg-danger-soft border border-danger/40 rounded-xl px-3.5 py-2.5">
+                          {formError}
+                        </p>
+                      )}
+                      <button type="submit" disabled={busy} className={PRIMARY_BTN}>
+                        {busy ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden /> : null}
+                        <span>Open Floor Command</span>
+                        {!busy && <ArrowRight className="w-4 h-4" aria-hidden />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setUseInviteInstead(true); setFormError(null); }}
+                        className="w-full text-center text-xs text-fg-muted hover:text-fg transition cursor-pointer"
+                      >
+                        Have an invite link instead?
+                      </button>
+                    </m.form>
                   ) : (
                     <m.form
                       key="form"
@@ -379,7 +530,12 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
                           <select
                             id="institution"
                             value={institutionId}
-                            onChange={(e) => setInstitutionId(e.target.value)}
+                            onChange={(e) => {
+                              const nextId = e.target.value;
+                              setInstitutionId(nextId);
+                              const nextInst = institutions.find((i) => i.id === nextId);
+                              setDepartmentId(nextInst?.departmentDetails?.[0]?.id ?? '');
+                            }}
                             required
                             className={INPUT_CLS}
                           >
@@ -390,25 +546,50 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
                             ))}
                           </select>
                         </div>
-                        <div>
-                          <label htmlFor="department" className="block text-xs font-medium text-fg-muted mb-1.5">
-                            Department / Chair <span className="text-fg-subtle">(optional)</span>
-                          </label>
-                          <input
-                            id="department"
-                            type="text"
-                            list="institution-departments"
-                            maxLength={80}
-                            value={departmentLabel}
-                            onChange={(e) => setDepartmentLabel(e.target.value)}
-                            placeholder="e.g. Endodontics · Chair 2"
-                            className={INPUT_CLS}
-                          />
-                          <datalist id="institution-departments">
-                            {(institutions.find((i) => i.id === institutionId)?.departments ?? []).map((dept) => (
-                              <option key={dept} value={dept} />
-                            ))}
-                          </datalist>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label htmlFor="department-select" className="block text-xs font-medium text-fg-muted mb-1.5">
+                              Department
+                            </label>
+                            {deptDetails.length > 0 ? (
+                              <select
+                                id="department-select"
+                                value={departmentId}
+                                onChange={(e) => setDepartmentId(e.target.value)}
+                                className={INPUT_CLS}
+                              >
+                                {deptDetails.map((d) => (
+                                  <option key={d.id} value={d.id}>
+                                    {d.name}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                id="department"
+                                type="text"
+                                maxLength={80}
+                                value={departmentLabel}
+                                onChange={(e) => setDepartmentLabel(e.target.value)}
+                                placeholder="e.g. Endodontics"
+                                className={INPUT_CLS}
+                              />
+                            )}
+                          </div>
+                          <div>
+                            <label htmlFor="chair-label" className="block text-xs font-medium text-fg-muted mb-1.5">
+                              Chair / Bay # <span className="text-fg-subtle">(optional)</span>
+                            </label>
+                            <input
+                              id="chair-label"
+                              type="text"
+                              maxLength={40}
+                              value={chairLabel}
+                              onChange={(e) => setChairLabel(e.target.value)}
+                              placeholder="e.g. Chair 4"
+                              className={INPUT_CLS}
+                            />
+                          </div>
                         </div>
                       </>
                     )}
@@ -509,9 +690,18 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
 
                     <button type="submit" disabled={busy} className={PRIMARY_BTN}>
                       {busy ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden /> : null}
-                      <span>{isJunior ? 'Start consultation' : 'Join consultation'}</span>
+                      <span>{isJunior ? (institutionMode ? 'Start clinical chair' : 'Start consultation') : 'Join consultation'}</span>
                       {!busy && <ArrowRight className="w-4 h-4" aria-hidden />}
                     </button>
+                    {institutionMode && !isJunior && useInviteInstead && (
+                      <button
+                        type="button"
+                        onClick={() => { setUseInviteInstead(false); setFormError(null); }}
+                        className="w-full text-center text-xs text-fg-muted hover:text-fg transition cursor-pointer"
+                      >
+                        Back to Senior Staff sign in
+                      </button>
+                    )}
                     </m.form>
                   )}
                 </AnimatePresence>

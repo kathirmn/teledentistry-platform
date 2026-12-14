@@ -15,6 +15,7 @@ const { createQosAggregator } = require('./qos-summary');
 const { createSweeper } = require('./sweeper');
 const { createStaticAssets } = require('./static-assets');
 const { createInstitutionAuth } = require('./institution-auth');
+const { createStaffAuth } = require('./staff-auth');
 const { createSuperadminAuth } = require('./superadmin-auth');
 const { createDbClient } = require('./db/client');
 const { runMigrations } = require('./db/migrate');
@@ -126,6 +127,7 @@ async function createApp({ config, nextHandler = null, logger, store, audit, ice
 
   const hooks = {};
   const institutionAuth = createInstitutionAuth({ config, repository });
+  const staffAuth = createStaffAuth({ config, repository });
   const superadminAuth = createSuperadminAuth({ config, logger });
   const api = createHttpApi({
     config,
@@ -141,16 +143,21 @@ async function createApp({ config, nextHandler = null, logger, store, audit, ice
     metrics,
     hooks,
     institutionAuth,
+    staffAuth,
     superadminAuth,
     repository,
   });
-  const sockets = createSocketServer({ config, store, tokens, ice, audit, logger, limiters, clientIp: api.clientIp, redis, metrics, qos, institutionAuth, repository });
+  const sockets = createSocketServer({ config, store, tokens, ice, audit, logger, limiters, clientIp: api.clientIp, redis, metrics, qos, institutionAuth, staffAuth, repository });
   hooks.onPairingRevoked = sockets.revokeMobile;
   hooks.onSessionEnd = sockets.endRoom;
   hooks.listInstitutionRooms = sockets.listInstitutionRooms;
   hooks.disconnectInstitutionAdmins = sockets.disconnectInstitutionAdmins;
   hooks.getLiveStats = sockets.getLiveStats;
   hooks.notifyPreviewDemand = sockets.notifyPreviewDemand;
+  hooks.listStaffChairs = sockets.listStaffChairs;
+  hooks.disconnectInstitutionStaff = sockets.disconnectInstitutionStaff;
+  hooks.onInstitutionPolicyUpdated = sockets.onInstitutionPolicyUpdated;
+  hooks.validateStaffJoinToken = sockets.validateStaffJoinToken;
   const sweeper = createSweeper({
     store,
     logger,

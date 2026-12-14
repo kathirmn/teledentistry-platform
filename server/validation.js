@@ -11,7 +11,7 @@ const shortStr = z.string().min(1).max(128);
 const optShort = z.string().max(128).optional();
 const role = z.enum(['junior-dentist', 'senior-doctor', 'mobile-cam']);
 const feedType = z.enum(['webcam', 'intraoral', 'mobile', 'senior-cam']);
-const networkStage = z.enum(['optimal', 'balanced', 'shed-1', 'shed-2', 'survival']);
+const networkStage = z.enum(['lan-ultra', 'optimal', 'balanced', 'shed-1', 'shed-2', 'survival']);
 const pausedFeedsSchema = z
   .object({
     intraoral: z.boolean().optional(),
@@ -196,6 +196,39 @@ const eventSchemas = {
     streamType: feedType.optional(),
     trackMeta: z.array(trackMetaItem).max(16).optional(),
   }),
+  'staff-floor-join': emptyOk(z.object({})),
+  'staff-tile-camera': z.object({
+    roomId: z.union([roomIdSchema, z.literal('all')]),
+    camera: z.enum(['auto', 'intraoral', 'webcam', 'mobile']),
+  }),
+  'floor-grid-signal': z.object({
+    roomId: roomIdSchema,
+    targetId: shortStr,
+    signal: sdpOrCandidate,
+  }),
+  'floor-grid-peer-ready': z.object({
+    roomId: roomIdSchema,
+    visible: z.boolean().optional(),
+    targetFps: z.number().min(0.5).max(5).optional(),
+  }),
+  'junior-help-request': z.object({
+    checkpoint: z.string().trim().min(1).max(60),
+    targetStaffId: z.string().uuid().nullable().optional(),
+  }),
+  'junior-help-cancel': emptyOk(z.object({})),
+  'staff-help-ack': z.object({ roomId: roomIdSchema }),
+  'staff-help-reassign': z.object({
+    roomId: roomIdSchema,
+    targetStaffId: z.string().uuid().nullable(),
+  }),
+  'staff-chair-propose': z.object({
+    roomId: roomIdSchema,
+    mode: z.enum(['co-consult', 'handover']),
+  }),
+  'staff-chair-decision': z.object({
+    proposalId: shortStr,
+    decision: z.enum(['co-consult', 'handover', 'decline']),
+  }),
 };
 
 /** @returns {{ok:true,data:any}|{ok:false,error:string}} */
@@ -234,19 +267,87 @@ const institutionSettingsSchema = z.object({
   cctvPreviewEnabled: z.boolean().optional(),
   cctvPreviewIntervalSec: z.number().min(4).max(15).optional(),
   observerAudioAllowed: z.boolean().optional(),
+  staffCrossDepartmentAccess: z.boolean().optional(),
+  maxStaffGridChairs: z.number().int().min(1).max(20).optional(),
+  hybridGridMode: z.enum(['auto', 'cloud-only']).optional(),
+  lanUltraHdEnabled: z.boolean().optional(),
+  allowSpecificStaffRequest: z.boolean().optional(),
+  occupiedChairPolicy: z.enum(['mutual', 'handover-only', 'block']).optional(),
   features: featuresSchema.optional(),
 });
+
+const chairLabelSchema = z
+  .string()
+  .transform((s) => s.replace(/[\u0000-\u001f\u007f<>]/g, '').trim())
+  .pipe(z.string().max(40))
+  .optional();
+
+const checkpointListSchema = z.array(z.string().trim().min(1).max(40)).min(1).max(12);
 
 const httpSchemas = {
   createRoom: z.object({
     name: displayName,
     institutionId: institutionSlugSchema.nullable().optional(),
+    departmentId: z.string().uuid().nullable().optional(),
+    chairLabel: chairLabelSchema,
     departmentLabel: departmentLabelSchema,
   }),
   institutionLogin: z.object({
     institutionId: institutionSlugSchema,
     email: z.string().trim().min(1).max(128).transform((s) => s.toLowerCase()),
     password: z.string().min(1).max(256),
+  }),
+  staffLogin: z.object({
+    institutionId: institutionSlugSchema,
+    email: z.string().trim().min(1).max(128).transform((s) => s.toLowerCase()),
+    password: z.string().min(1).max(256),
+  }),
+  staffJoinToken: emptyOk(
+    z.object({
+      approvalId: z.string().max(128).optional(),
+    })
+  ),
+  createDepartment: z.object({
+    name: displayName,
+    code: z.string().trim().max(12).nullable().optional(),
+    chairCount: z.number().int().min(1).max(100).optional(),
+    checkpoints: checkpointListSchema.optional(),
+  }),
+  updateDepartment: z.object({
+    name: displayName.optional(),
+    code: z.string().trim().max(12).nullable().optional(),
+    chairCount: z.number().int().min(1).max(100).optional(),
+    checkpoints: checkpointListSchema.optional(),
+    status: z.enum(['active', 'archived']).optional(),
+  }),
+  createStaff: z.object({
+    fullName: displayName,
+    email: z.string().trim().email().max(128).transform((s) => s.toLowerCase()),
+    designation: z.string().trim().min(1).max(40).default('Senior Staff'),
+    password: z.string().min(10, 'Password must be at least 10 characters').max(256),
+    departmentIds: z.array(z.string().uuid()).max(30).default([]),
+    primaryDepartmentId: z.string().uuid().nullable().optional(),
+    canViewAllDepartments: z.boolean().nullable().optional(),
+    maxGridChairs: z.number().int().min(1).max(20).optional(),
+  }),
+  updateStaff: z.object({
+    fullName: displayName.optional(),
+    designation: z.string().trim().min(1).max(40).optional(),
+    status: z.enum(['active', 'disabled']).optional(),
+    password: z.string().min(10, 'Password must be at least 10 characters').max(256).optional(),
+    departmentIds: z.array(z.string().uuid()).max(30).optional(),
+    primaryDepartmentId: z.string().uuid().nullable().optional(),
+    canViewAllDepartments: z.boolean().nullable().optional(),
+    maxGridChairs: z.number().int().min(1).max(20).optional(),
+    forceSignOut: z.boolean().optional(),
+  }),
+  updateFloorPolicies: z.object({
+    staffCrossDepartmentAccess: z.boolean().optional(),
+    maxStaffGridChairs: z.number().int().min(1).max(20).optional(),
+    hybridGridMode: z.enum(['auto', 'cloud-only']).optional(),
+    lanUltraHdEnabled: z.boolean().optional(),
+    allowSpecificStaffRequest: z.boolean().optional(),
+    occupiedChairPolicy: z.enum(['mutual', 'handover-only', 'block']).optional(),
   }),
   superadminLogin: z.object({
     email: z.string().trim().min(1).max(128).transform((s) => s.toLowerCase()),
