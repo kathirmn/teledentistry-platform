@@ -1,6 +1,8 @@
 'use strict';
 const { z } = require('zod');
 
+const INSTITUTION_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,48}$/;
+
 /** Mirrors src/lib/protocol.ts. Unknown keys are stripped (so client-sent identity fields never survive). */
 const ROOM_ID_PATTERN = /^CASE-[A-Z0-9]{6}$/;
 const SNAPSHOT_SOCKET_MAX_BYTES = 10 * 1024 * 1024;
@@ -68,6 +70,27 @@ const sdpOrCandidate = z
 const trackMetaItem = z.object({ trackId: shortStr, streamId: optShort, feedType });
 
 const emptyOk = (schema) => z.preprocess((v) => (v === undefined || v === null ? {} : v), schema);
+
+const INSTITUTION_SNAPSHOT_MAX_BYTES = 280_000;
+const INSTITUTION_PREVIEW_MAX_BYTES = 65_536;
+
+const departmentLabelSchema = z
+  .string()
+  .transform((s) => s.replace(/[\u0000-\u001f\u007f<>]/g, '').trim())
+  .pipe(z.string().max(80))
+  .optional();
+
+const institutionSnapshot = z.object({
+  id: shortStr,
+  feedType,
+  dataUrl: z.string().max(INSTITUTION_SNAPSHOT_MAX_BYTES).startsWith('data:image/'),
+  originalWidth: z.number().int().min(1).max(20000),
+  originalHeight: z.number().int().min(1).max(20000),
+  timestamp: num,
+  notes: z.string().max(5000).optional(),
+  capturedBy: z.object({ id: shortStr, name: z.string().max(100), role }).optional(),
+  annotations: z.object({ strokes: z.array(stroke).max(2000), badges: z.array(badge).max(500) }).optional(),
+});
 
 const eventSchemas = {
   'join-room': z.object({ roomId: roomIdSchema, token: z.string().min(1).max(4096) }),
@@ -139,6 +162,40 @@ const eventSchemas = {
     qualityLimitationReason: z.string().max(64).optional(),
     fps: num.min(0).max(1000).optional(),
   }),
+  'institution-preview-frame': z.object({
+    dataUrl: z.string().max(INSTITUTION_PREVIEW_MAX_BYTES).startsWith('data:image/'),
+    feedType,
+    width: z.number().int().min(1).max(640),
+    height: z.number().int().min(1).max(360),
+    capturedAt: num,
+  }),
+  'case-update': z.object({
+    patientAlias: z.string().max(80),
+    clinicName: z.string().max(120),
+    chiefComplaint: z.string().max(500),
+    provisionalDiagnosis: z.string().max(500),
+    treatmentPlan: z.string().max(1500),
+    followUp: z.string().max(800),
+    notes: z.string().max(2000),
+  }),
+  'freeze-studio-state': z.object({
+    open: z.boolean(),
+    snapshotId: optShort,
+  }),
+  'institution-snapshot-sync': z.object({
+    action: z.enum(['upsert', 'delete']),
+    snapshot: institutionSnapshot.optional(),
+    snapshotId: optShort,
+  }),
+  'institution-wall-join': emptyOk(z.object({})),
+  'institution-observe-room': z.object({ roomId: roomIdSchema }),
+  'institution-observe-leave': emptyOk(z.object({ roomId: roomIdSchema.optional() })),
+  'observer-signal': z.object({
+    targetId: shortStr,
+    signal: sdpOrCandidate,
+    streamType: feedType.optional(),
+    trackMeta: z.array(trackMetaItem).max(16).optional(),
+  }),
 };
 
 /** @returns {{ok:true,data:any}|{ok:false,error:string}} */
@@ -159,8 +216,78 @@ const displayName = z
   .transform((s) => s.replace(/[\u0000-\u001f\u007f<>]/g, '').trim())
   .pipe(z.string().min(1).max(60));
 
+const institutionSlugSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(INSTITUTION_SLUG_PATTERN, 'Institution slug must be 2-49 lowercase letters, digits, or hyphens');
+
+const featuresSchema = z.object({
+  mobileCompanion: z.boolean().optional(),
+  localRecording: z.boolean().optional(),
+  freezeStudio: z.boolean().optional(),
+});
+
+const institutionSettingsSchema = z.object({
+  maxActiveRooms: z.number().int().min(1).max(500).optional(),
+  maxConcurrentObservers: z.number().int().min(1).max(20).optional(),
+  cctvPreviewEnabled: z.boolean().optional(),
+  cctvPreviewIntervalSec: z.number().min(4).max(15).optional(),
+  observerAudioAllowed: z.boolean().optional(),
+  features: featuresSchema.optional(),
+});
+
 const httpSchemas = {
-  createRoom: z.object({ name: displayName }),
+  createRoom: z.object({
+    name: displayName,
+    institutionId: institutionSlugSchema.nullable().optional(),
+    departmentLabel: departmentLabelSchema,
+  }),
+  institutionLogin: z.object({
+    institutionId: institutionSlugSchema,
+    email: z.string().trim().min(1).max(128).transform((s) => s.toLowerCase()),
+    password: z.string().min(1).max(256),
+  }),
+  superadminLogin: z.object({
+    email: z.string().trim().min(1).max(128).transform((s) => s.toLowerCase()),
+    password: z.string().min(1).max(256),
+  }),
+  createInstitution: z.object({
+    id: institutionSlugSchema,
+    name: displayName,
+    shortName: displayName.optional(),
+    departments: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    settings: institutionSettingsSchema.optional(),
+  }),
+  updateInstitution: z.object({
+    name: displayName.optional(),
+    shortName: displayName.optional(),
+    status: z.enum(['active', 'suspended']).optional(),
+    departments: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    settings: institutionSettingsSchema.optional(),
+  }),
+  createAdmin: z.object({
+    fullName: displayName,
+    email: z.string().trim().email().max(128).transform((s) => s.toLowerCase()),
+    roleLabel: z.string().trim().min(1).max(40).default('Admin'),
+    password: z.string().min(10, 'Password must be at least 10 characters').max(256),
+  }),
+  updateAdmin: z.object({
+    fullName: displayName.optional(),
+    roleLabel: z.string().trim().min(1).max(40).optional(),
+    status: z.enum(['active', 'disabled']).optional(),
+    password: z.string().min(10, 'Password must be at least 10 characters').max(256).optional(),
+    forceSignOut: z.boolean().optional(),
+  }),
+  updatePlatformConfig: z.object({
+    cctvPreviewIntervalSec: z.number().min(4).max(15).optional(),
+    maxConcurrentObservers: z.number().int().min(1).max(20).optional(),
+    maxActiveRooms: z.number().int().min(1).max(500).optional(),
+    defaultObserverAudioAllowed: z.boolean().optional(),
+    allowNormalMode: z.boolean().optional(),
+    maintenanceNotice: z.string().max(500).optional(),
+    defaultFeatures: featuresSchema.optional(),
+  }),
   joinRoom: z.object({ invite: z.string().min(1).max(4096), name: displayName }),
   redeemPairing: z.object({ pairingToken: z.string().min(1).max(4096) }),
   audit: z.object({

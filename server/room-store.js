@@ -55,14 +55,36 @@ function createMemoryStore({ now = Date.now } = {}) {
       let r = get(roomId);
       if (!r) {
         r = {
-          room: { id: roomId, createdAt: now(), pairingEpoch: 0, recording: null, lastActivity: now(), ...init },
+          room: {
+            id: roomId,
+            createdAt: now(),
+            pairingEpoch: 0,
+            recording: null,
+            lastActivity: now(),
+            institutionId: null,
+            departmentLabel: null,
+            ...init,
+          },
           participants: new Map(),
           epochs: new Map(),
           jtis: new Map(),
         };
         rooms.set(roomId, r);
+      } else if (init && (init.institutionId !== undefined || init.departmentLabel !== undefined)) {
+        if (init.institutionId !== undefined && !r.room.institutionId) r.room.institutionId = init.institutionId;
+        if (init.departmentLabel !== undefined && !r.room.departmentLabel) r.room.departmentLabel = init.departmentLabel;
       }
       return { ...r.room };
+    },
+    async listRoomsByInstitution(institutionId) {
+      if (!institutionId) return [];
+      const out = [];
+      for (const r of rooms.values()) {
+        if (r.room.institutionId === institutionId && !r.room.endedAt) {
+          out.push({ ...r.room });
+        }
+      }
+      return out;
     },
     async getRoom(roomId) {
       const r = get(roomId);
@@ -219,6 +241,7 @@ function createRedisStore({ client, now = Date.now, logger }) {
   const expire = (roomId) =>
     Promise.all(['', 'p', 'seen', 'epochs'].map((s) => client.expire(k(roomId, s), DAY)));
   const ACT = 'td:rooms:activity'; // zset roomId -> last activity ms (drives the idle sweeper)
+  const instSetKey = (instId) => `td:inst:${instId}:rooms`;
   const bump = (roomId) => client.zAdd(ACT, { score: now(), value: roomId });
 
   return {
@@ -227,6 +250,14 @@ function createRedisStore({ client, now = Date.now, logger }) {
       const createdAt = String(init.createdAt || now());
       await client.hSetNX(k(roomId), 'createdAt', createdAt);
       await client.hSetNX(k(roomId), 'pairingEpoch', '0');
+      if (init.institutionId) {
+        await client.hSetNX(k(roomId), 'institutionId', String(init.institutionId));
+        await client.sAdd(instSetKey(init.institutionId), roomId);
+        await client.expire(instSetKey(init.institutionId), DAY);
+      }
+      if (init.departmentLabel) {
+        await client.hSetNX(k(roomId), 'departmentLabel', String(init.departmentLabel));
+      }
       await client.expire(k(roomId), DAY);
       await client.zAdd(ACT, { score: now(), value: roomId }, { NX: true });
       return this.getRoom(roomId);
@@ -239,7 +270,17 @@ function createRedisStore({ client, now = Date.now, logger }) {
         createdAt: Number(h.createdAt),
         pairingEpoch: Number(h.pairingEpoch || 0),
         recording: h.recording ? parse(h.recording) : null,
+        institutionId: h.institutionId || null,
+        departmentLabel: h.departmentLabel || null,
+        ...(h.endedAt ? { endedAt: Number(h.endedAt) } : {}),
       };
+    },
+    async listRoomsByInstitution(institutionId) {
+      if (!institutionId) return [];
+      const ids = await client.sMembers(instSetKey(institutionId));
+      if (!ids || ids.length === 0) return [];
+      const rooms = await Promise.all(ids.map((id) => this.getRoom(id)));
+      return rooms.filter((r) => r && r.institutionId === institutionId && !r.endedAt);
     },
     async addParticipant(roomId, p, { maxSenior }) {
       await this.ensureRoom(roomId);
@@ -303,8 +344,10 @@ function createRedisStore({ client, now = Date.now, logger }) {
       await this.ensureRoom(roomId);
       const epoch = await client.hIncrBy(k(roomId), 'roomEpoch', 1);
       const endedAt = now();
+      const instId = await client.hGet(k(roomId), 'institutionId');
       await client.hSet(k(roomId), 'endedAt', String(endedAt));
       await client.hDel(k(roomId), 'recording');
+      if (instId) await client.sRem(instSetKey(instId), roomId);
       await Promise.all([client.del(k(roomId, 'p')), client.del(k(roomId, 'seen'))]);
       await client.zAdd(ACT, { score: endedAt, value: roomId });
       const createdAt = Number(await client.hGet(k(roomId), 'createdAt'));
@@ -323,6 +366,7 @@ function createRedisStore({ client, now = Date.now, logger }) {
         const endedAt = Number(h && h.endedAt) || 0;
         const limit = endedAt ? endedRetentionMs : idleMs;
         if (t - (endedAt || Number(await client.zScore(ACT, id)) || 0) <= limit) continue;
+        if (h && h.institutionId) await client.sRem(instSetKey(h.institutionId), id);
         await Promise.all([k(id), k(id, 'p'), k(id, 'seen'), k(id, 'epochs')].map((key) => client.del(key)));
         await client.zRem(ACT, id);
         purged.push(id);

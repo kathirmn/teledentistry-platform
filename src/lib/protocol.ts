@@ -3,7 +3,7 @@
  * The server (CommonJS, server/*.js) mirrors these shapes with Zod schemas in server/validation.js.
  * Any change here MUST be reflected there.
  */
-import type { CoreFeedType, LowBandwidthTier, NetworkStage, ParticipantRole, VideoFeedType } from './webrtc-types';
+import type { CoreFeedType, FreezeFramePayload, LowBandwidthTier, NetworkStage, Participant, ParticipantRole, TelestrationStroke, VideoFeedType } from './webrtc-types';
 
 // ---------------------------------------------------------------------------
 // Room access tokens (issued + verified ONLY by the server, HS256 JWT via `jose`)
@@ -29,7 +29,11 @@ export const ROOM_ID_PATTERN = /^CASE-[A-Z0-9]{6}$/;
 // Authenticated routes use `Authorization: Bearer <room token>`.
 // Errors: { error: { code: string; message: string } } with 4xx/5xx status.
 // ---------------------------------------------------------------------------
-export interface CreateRoomRequest { name: string }
+export interface CreateRoomRequest {
+  name: string;
+  institutionId?: string | null;
+  departmentLabel?: string;
+}
 export interface CreateRoomResponse {
   roomId: string;
   token: string; // junior-dentist room token
@@ -67,6 +71,20 @@ export type ClientAuditEvent =
 export interface JoinRoomPayload { roomId: string; token: string }
 export interface JoinErrorPayload { code: 'UNAUTHORIZED' | 'ROOM_FULL' | 'INVALID' | 'RATE_LIMITED' | 'REVOKED' | 'ENDED'; message: string }
 
+export interface InstitutionFeatures {
+  mobileCompanion: boolean;
+  localRecording: boolean;
+  freezeStudio: boolean;
+}
+
+export interface PublicInstitution {
+  id: string;
+  name: string;
+  shortName: string;
+  departments: string[];
+  features: InstitutionFeatures;
+}
+
 export interface RoomStatePayload {
   self: { id: string; name: string; role: ParticipantRole };
   participants: Array<{ id: string; name: string; role: ParticipantRole; socketId: string; joinedAt: number; streamEpoch: number }>;
@@ -74,6 +92,11 @@ export interface RoomStatePayload {
   iceTtlSeconds: number;
   isLiveKitAvailable: boolean;
   recording: RecordingStatePayload | null;
+  institutionId?: string | null;
+  departmentLabel?: string | null;
+  previewActive?: boolean;
+  previewIntervalMs?: number;
+  institutionFeatures?: InstitutionFeatures;
   localIp?: string;
   httpPort?: number;
   httpsPort?: number;
@@ -142,6 +165,14 @@ export const ClientEvents = {
   RECORDING_STATE_CHANGED: 'recording-state-changed',
   PARTICIPANT_MEDIA_STATE: 'participant-media-state',
   QOS_TELEMETRY: 'qos-telemetry', // server-side logging only, not relayed
+  INSTITUTION_PREVIEW_FRAME: 'institution-preview-frame',
+  CASE_UPDATE: 'case-update',
+  FREEZE_STUDIO_STATE: 'freeze-studio-state',
+  INSTITUTION_SNAPSHOT_SYNC: 'institution-snapshot-sync',
+  INSTITUTION_WALL_JOIN: 'institution-wall-join',
+  INSTITUTION_OBSERVE_ROOM: 'institution-observe-room',
+  INSTITUTION_OBSERVE_LEAVE: 'institution-observe-leave',
+  OBSERVER_SIGNAL: 'observer-signal',
 } as const;
 
 /** Server -> client only events. */
@@ -154,7 +185,109 @@ export const ServerEvents = {
   PAIRING_REVOKED: 'pairing-revoked',
   ICE_SERVERS_REFRESHED: 'ice-servers-refreshed',
   SESSION_ENDED: 'session-ended',
+  INSTITUTION_PREVIEW_DEMAND: 'institution-preview-demand',
+  INSTITUTION_ROOM_PREVIEW: 'institution-room-preview',
+  INSTITUTION_WALL_UPDATE: 'institution-wall-update',
+  OBSERVER_START: 'observer-start',
+  OBSERVER_STOP: 'observer-stop',
+  OBSERVER_ROOM_STATE: 'observer-room-state',
+  OBSERVER_ERROR: 'observer-error',
 } as const;
+
+// ---------------------------------------------------------------------------
+// Institution Mode + Read-Only Admin CCTV Portal contracts
+// ---------------------------------------------------------------------------
+export interface InstitutionLoginRequest {
+  institutionId: string;
+  email: string;
+  password: string;
+}
+
+export interface InstitutionSessionResponse {
+  institutionId: string;
+  institutionName: string;
+  email: string;
+  expiresAt?: number;
+}
+
+export interface InstitutionRoomSummary {
+  roomId: string;
+  institutionId: string;
+  departmentLabel: string | null;
+  createdAt: number;
+  juniorName: string | null;
+  seniorPresent: boolean;
+  seniorName: string | null;
+  mobileConnected: boolean;
+  participantCount: number;
+  networkStage: NetworkStage;
+  activeFeeds: VideoFeedType[];
+  snapshotCount: number;
+  findingCount: number;
+  preview: { dataUrl: string; feedType: VideoFeedType; capturedAt: number } | null;
+  previewDisabled?: boolean;
+}
+
+export interface InstitutionRoomsResponse {
+  institutionId: string;
+  rooms: InstitutionRoomSummary[];
+}
+
+export interface InstitutionPreviewFramePayload {
+  dataUrl: string;
+  feedType: VideoFeedType;
+  width: number;
+  height: number;
+  capturedAt: number;
+}
+
+export interface CaseUpdatePayload {
+  patientAlias: string;
+  clinicName: string;
+  chiefComplaint: string;
+  provisionalDiagnosis: string;
+  treatmentPlan: string;
+  followUp: string;
+  notes: string;
+}
+
+export interface FreezeStudioStatePayload {
+  open: boolean;
+  snapshotId?: string;
+}
+
+export interface InstitutionSnapshotSyncPayload {
+  action: 'upsert' | 'delete';
+  snapshot?: FreezeFramePayload;
+  snapshotId?: string;
+}
+
+export interface ObserverRoomStatePayload {
+  roomId: string;
+  institutionId: string;
+  departmentLabel: string | null;
+  createdAt: number;
+  participants: Participant[];
+  iceServers: RTCIceServer[];
+  iceTtlSeconds: number;
+  isLiveKitAvailable: boolean;
+  observerAudioAllowed?: boolean;
+  recording: RecordingStatePayload | null;
+  networkStage: NetworkStage;
+  pausedFeeds: Partial<Record<VideoFeedType, boolean>>;
+  caseDetails: CaseUpdatePayload | null;
+  chatHistory: Array<{ id: string; senderId: string; senderName: string; senderRole: ParticipantRole; text: string; timestamp: number }>;
+  snapshots: FreezeFramePayload[];
+  activeFreeze: FreezeStudioStatePayload | null;
+  recentStrokes: TelestrationStroke[];
+}
+
+export interface ObserverSignalPayload {
+  targetId: string;
+  signal: unknown;
+  streamType?: VideoFeedType;
+  trackMeta?: Array<{ trackId: string; streamId?: string; feedType: VideoFeedType }>;
+}
 
 /** Server-stamped relay envelope for `signal` and `track-metadata`. targetPeerId on emit is the peer's socketId. */
 export interface RelayedSignalPayload {

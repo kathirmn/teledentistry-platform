@@ -14,6 +14,11 @@ const { createAppMetrics } = require('./metrics');
 const { createQosAggregator } = require('./qos-summary');
 const { createSweeper } = require('./sweeper');
 const { createStaticAssets } = require('./static-assets');
+const { createInstitutionAuth } = require('./institution-auth');
+const { createSuperadminAuth } = require('./superadmin-auth');
+const { createDbClient } = require('./db/client');
+const { runMigrations } = require('./db/migrate');
+const { createRepository } = require('./db/repository');
 
 const LIMIT_SPECS = {
   general: { points: 120, duration: 60 },
@@ -21,6 +26,8 @@ const LIMIT_SPECS = {
   join: { points: 20, duration: 60 },
   socketjoin: { points: 60, duration: 60 },
   admin: { points: 10, duration: 60 },
+  institutionLogin: { points: 10, duration: 60 },
+  superadminLogin: { points: 5, duration: 900 },
 };
 
 /** Node HTTP server tuning (keep-alive just above typical 60s LB idle timeouts). */
@@ -84,7 +91,14 @@ async function createApp({ config, nextHandler = null, logger, store, audit, ice
   const ownsRedis = !redis && !store && Boolean(config.redisUrl);
   if (ownsRedis) redis = await connectRedis(config, logger);
   store = store || (redis ? createRedisStore({ client: redis, logger }) : createMemoryStore());
-  audit = audit || createAudit({ config, logger });
+  const dbClient = createDbClient({ config, logger });
+  if (dbClient.isEnabled()) {
+    await runMigrations({ dbClient, config, logger });
+  }
+  const repository = createRepository({ dbClient, config });
+  await repository.warmCache();
+
+  audit = audit || createAudit({ config, logger, dbClient });
   await audit.init();
   const tokens = createTokenService(config);
   const metrics = createAppMetrics();
@@ -111,10 +125,32 @@ async function createApp({ config, nextHandler = null, logger, store, audit, ice
   let shuttingDown = false;
 
   const hooks = {};
-  const api = createHttpApi({ config, store, tokens, ice, audit, logger, limiters, healthChecks, readyChecks, isShuttingDown: () => shuttingDown, metrics, hooks });
-  const sockets = createSocketServer({ config, store, tokens, ice, audit, logger, limiters, clientIp: api.clientIp, redis, metrics, qos });
+  const institutionAuth = createInstitutionAuth({ config, repository });
+  const superadminAuth = createSuperadminAuth({ config, logger });
+  const api = createHttpApi({
+    config,
+    store,
+    tokens,
+    ice,
+    audit,
+    logger,
+    limiters,
+    healthChecks,
+    readyChecks,
+    isShuttingDown: () => shuttingDown,
+    metrics,
+    hooks,
+    institutionAuth,
+    superadminAuth,
+    repository,
+  });
+  const sockets = createSocketServer({ config, store, tokens, ice, audit, logger, limiters, clientIp: api.clientIp, redis, metrics, qos, institutionAuth, repository });
   hooks.onPairingRevoked = sockets.revokeMobile;
   hooks.onSessionEnd = sockets.endRoom;
+  hooks.listInstitutionRooms = sockets.listInstitutionRooms;
+  hooks.disconnectInstitutionAdmins = sockets.disconnectInstitutionAdmins;
+  hooks.getLiveStats = sockets.getLiveStats;
+  hooks.notifyPreviewDemand = sockets.notifyPreviewDemand;
   const sweeper = createSweeper({
     store,
     logger,
@@ -188,10 +224,11 @@ async function createApp({ config, nextHandler = null, logger, store, audit, ice
     }
     await store.close().catch(() => {});
     await audit.close().catch(() => {});
+    await dbClient.close().catch(() => {});
     if (ownsRedis && redis) await redis.quit().catch(() => {});
   }
 
-  return { httpHandler, io, store, config, tokens, api, listen, attach, close, logger, metrics, qos, sweeper, sockets, staticAssets };
+  return { httpHandler, io, store, config, tokens, api, listen, attach, close, logger, metrics, qos, sweeper, sockets, staticAssets, institutionAuth, superadminAuth, repository, dbClient };
 }
 
 module.exports = { createApp, tuneServer };

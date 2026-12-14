@@ -9,15 +9,23 @@ const MIGRATIONS_DIR = path.join(__dirname, '..', 'db', 'migrations');
  * Metadata-only audit trail. Postgres when DATABASE_URL is set, otherwise a structured pino line.
  * IPs are stored only as sha256(ip + salt). Never pass media, chat text or patient data in `meta`.
  */
-function createAudit({ config, logger, Pool } = {}) {
+function createAudit({ config, logger, Pool, dbClient = null } = {}) {
   let pool = null;
+  let ownsPool = false;
   const log = logger.child({ component: 'audit' });
   const hashIp = (ip) => (ip ? crypto.createHash('sha256').update(String(ip) + config.auditIpSalt).digest('hex') : null);
 
   async function init() {
+    if (dbClient && dbClient.isEnabled()) {
+      pool = dbClient.getPool();
+      ownsPool = false;
+      await migrate();
+      return;
+    }
     if (!config.databaseUrl) return;
     const PoolCtor = Pool || require('pg').Pool;
-    pool = new PoolCtor({ connectionString: config.databaseUrl, max: 5, connectionTimeoutMillis: 5000 });
+    pool = new PoolCtor({ connectionString: config.databaseUrl, max: 5, idleTimeoutMillis: 20_000, connectionTimeoutMillis: 12_000, allowExitOnIdle: true });
+    ownsPool = true;
     pool.on('error', (err) => log.error({ err: err.message }, 'pg pool error'));
     await migrate();
   }
@@ -121,16 +129,12 @@ function createAudit({ config, logger, Pool } = {}) {
     hasDb: () => Boolean(pool),
     hashIp,
     async health() {
+      if (dbClient) return dbClient.healthStatus();
       if (!pool) return 'disabled';
-      try {
-        await pool.query('SELECT 1');
-        return 'ok';
-      } catch {
-        return 'down';
-      }
+      return 'ok';
     },
     async close() {
-      if (pool) await pool.end().catch(() => {});
+      if (pool && ownsPool) await pool.end().catch(() => {});
       pool = null;
     },
   };

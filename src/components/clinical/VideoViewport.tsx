@@ -63,6 +63,8 @@ export interface VideoViewportProps {
   /** Controlled laser/telestration toggle (defaults to false for pointer pass-through). */
   isLaserActive?: boolean;
   onToggleLaser?: () => void;
+  /** Strictly read-only observer mode: hides Resume, Snapshot, and Telestrate controls. */
+  readOnly?: boolean;
 }
 
 function readTrackState(stream: MediaStream | null): TrackState {
@@ -108,6 +110,7 @@ function VideoViewportImpl({
   onCanvasReady,
   isLaserActive,
   onToggleLaser,
+  readOnly = false,
 }: VideoViewportProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -343,7 +346,7 @@ function VideoViewportImpl({
             <div className="flex flex-col items-center gap-2 max-w-[260px]">
               <p className="text-xs font-semibold text-fg">Paused to protect intraoral &amp; audio</p>
               <p className="text-[11px] text-fg-muted leading-snug">Automatically resumes when link headroom returns.</p>
-              {onResumeBandwidthPause && (
+              {!readOnly && onResumeBandwidthPause && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -460,7 +463,7 @@ function VideoViewportImpl({
                   Mirror
                 </span>
               </div>
-              {showTelestrator && (
+              {!readOnly && showTelestrator && (
                 <div className="relative group/btn">
                   <button
                     type="button"
@@ -476,7 +479,7 @@ function VideoViewportImpl({
                   </span>
                 </div>
               )}
-              {onSnapshot && (
+              {!readOnly && onSnapshot && (
                 <div className="relative group/btn">
                   <button
                     type="button"

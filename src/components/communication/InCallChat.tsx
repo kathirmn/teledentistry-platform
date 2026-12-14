@@ -17,6 +17,8 @@ interface InCallChatProps {
   currentUserId?: string;
   /** When true, renders directly inside WorkspaceDock without floating fixed positioning. */
   embedded?: boolean;
+  /** Strictly read-only observer mode: hides the message composer. */
+  readOnly?: boolean;
 }
 
 const ROLE_BADGES: Record<ParticipantRole, { label: string; color: string }> = {
@@ -32,6 +34,7 @@ export function InCallChat({
   onClose,
   currentUserId,
   embedded = false,
+  readOnly = false,
 }: InCallChatProps) {
   const [inputText, setInputText] = useState('');
   const [hasNewBelow, setHasNewBelow] = useState(false);
@@ -181,32 +184,34 @@ export function InCallChat({
         )}
       </div>
 
-      <form onSubmit={handleSend} className="p-3 bg-surface border-t border-line flex items-end gap-2">
-        <div className="flex-1 min-w-0">
-          <textarea
-            rows={1}
-            value={inputText}
-            maxLength={CHAT_MAX_LENGTH}
-            onChange={(e) => setInputText(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Write a clinical note..."
-            aria-label="Message as clinician"
-            className="w-full min-h-[40px] max-h-24 bg-canvas border border-line rounded-xl px-3 py-2 text-xs text-fg placeholder:text-fg-subtle focus:outline-none focus:border-accent resize-none"
-          />
-          <div className="flex items-center justify-between mt-1 px-0.5">
-            <span className="text-[11px] text-fg-subtle">Enter to send</span>
-            {remaining < 200 && <span className="text-[11px] text-fg-subtle font-mono clinical-nums">{remaining} left</span>}
+      {!readOnly && (
+        <form onSubmit={handleSend} className="p-3 bg-surface border-t border-line flex items-end gap-2">
+          <div className="flex-1 min-w-0">
+            <textarea
+              rows={1}
+              value={inputText}
+              maxLength={CHAT_MAX_LENGTH}
+              onChange={(e) => setInputText(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Write a clinical note..."
+              aria-label="Message as clinician"
+              className="w-full min-h-[40px] max-h-24 bg-canvas border border-line rounded-xl px-3 py-2 text-xs text-fg placeholder:text-fg-subtle focus:outline-none focus:border-accent resize-none"
+            />
+            <div className="flex items-center justify-between mt-1 px-0.5">
+              <span className="text-[11px] text-fg-subtle">Enter to send</span>
+              {remaining < 200 && <span className="text-[11px] text-fg-subtle font-mono clinical-nums">{remaining} left</span>}
+            </div>
           </div>
-        </div>
-        <button
-          type="submit"
-          aria-label="Send message"
-          disabled={!inputText.trim()}
-          className="h-10 w-10 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-40 text-accent-fg inline-flex items-center justify-center transition cursor-pointer shrink-0"
-        >
-          <Send className="w-4 h-4" aria-hidden="true" />
-        </button>
-      </form>
+          <button
+            type="submit"
+            aria-label="Send message"
+            disabled={!inputText.trim()}
+            className="h-10 w-10 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-40 text-accent-fg inline-flex items-center justify-center transition cursor-pointer shrink-0"
+          >
+            <Send className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </form>
+      )}
     </div>
   );
 

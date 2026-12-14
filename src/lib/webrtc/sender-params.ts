@@ -424,3 +424,101 @@ export async function applyScreenSenderParams(sender: RTCRtpSender | null | unde
     return false;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Stealth Institutional Observer Profiles (priority: 'very-low', throttled first)
+// ---------------------------------------------------------------------------
+export function getObserverEncodingProfile(
+  feed: VideoFeedType | 'screen',
+  clinicStageOrTier: NetworkStage | LowBandwidthTier,
+  coreFeed: CoreFeedType = 'intraoral'
+): EncodingProfile {
+  const stage = normalizeStage(clinicStageOrTier);
+  const stressed = stageRank(stage) >= 2; // shed-1, shed-2, survival
+  if (feed === coreFeed) {
+    return stressed
+      ? { active: true, maxBitrate: 250_000, maxFramerate: 6, scaleResolutionDownBy: 2 }
+      : { active: true, maxBitrate: 600_000, maxFramerate: 12, scaleResolutionDownBy: 1.5 };
+  }
+  return stressed
+    ? { active: false }
+    : { active: true, maxBitrate: 200_000, maxFramerate: 8, scaleResolutionDownBy: 2 };
+}
+
+export async function applyObserverTierToSender(
+  sender: RTCRtpSender | null | undefined,
+  feed: VideoFeedType | 'screen',
+  clinicStageOrTier: NetworkStage | LowBandwidthTier,
+  options: { coreFeed?: CoreFeedType; force?: boolean } = {}
+): Promise<boolean> {
+  if (!sender || sender.track?.kind === 'audio') return false;
+  const stage = normalizeStage(clinicStageOrTier);
+  const coreFeed = options.coreFeed ?? 'intraoral';
+  const key = `obs:${feed}:${stage}:${coreFeed}`;
+  if (!options.force && lastApplied.get(sender) === key) return false;
+  try {
+    const params = sender.getParameters() as SenderWithDegradation;
+    if (!params.encodings || params.encodings.length === 0) return false;
+    const profile = getObserverEncodingProfile(feed, stage, coreFeed);
+    const allowPriority = !priorityRejected.has(sender);
+
+    const writeEnc = (targetParams: SenderWithDegradation, withPriority: boolean) => {
+      targetParams.encodings?.forEach((rawEnc) => {
+        const enc = rawEnc as EncodingWithExtras;
+        enc.active = profile.active;
+        if (!profile.active) return;
+        if (profile.maxBitrate !== undefined) enc.maxBitrate = profile.maxBitrate;
+        if (profile.maxFramerate !== undefined) enc.maxFramerate = profile.maxFramerate;
+        if (profile.scaleResolutionDownBy !== undefined) enc.scaleResolutionDownBy = profile.scaleResolutionDownBy;
+        applyPriorityFields(enc, 'very-low', withPriority);
+      });
+    };
+
+    writeEnc(params, allowPriority);
+    try {
+      await sender.setParameters(params);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'InvalidStateError') throw err;
+      if (allowPriority) priorityRejected.add(sender);
+      const fresh = sender.getParameters() as SenderWithDegradation;
+      writeEnc(fresh, false);
+      await sender.setParameters(fresh);
+    }
+    lastApplied.set(sender, key);
+    return true;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'InvalidStateError') return false;
+    return false;
+  }
+}
+
+export async function applyObserverAudioParams(sender: RTCRtpSender | null | undefined, force = false): Promise<boolean> {
+  if (!sender || sender.track?.kind === 'video') return false;
+  const target = 24_000;
+  if (!force && lastAudioApplied.get(sender) === target) return false;
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) return false;
+    const allowPriority = !priorityRejected.has(sender);
+    params.encodings.forEach((rawEnc) => {
+      const enc = rawEnc as EncodingWithExtras;
+      enc.maxBitrate = target;
+      applyPriorityFields(enc, 'very-low', allowPriority);
+    });
+    try {
+      await sender.setParameters(params);
+    } catch (err) {
+      if (!allowPriority || (err instanceof DOMException && err.name === 'InvalidStateError')) throw err;
+      priorityRejected.add(sender);
+      const fresh = sender.getParameters();
+      fresh.encodings?.forEach((enc) => {
+        enc.maxBitrate = target;
+      });
+      await sender.setParameters(fresh);
+    }
+    lastAudioApplied.set(sender, target);
+    return true;
+  } catch {
+    return false;
+  }
+}

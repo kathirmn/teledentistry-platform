@@ -65,6 +65,7 @@ export interface MultiFeedDashboardProps {
   unreadChatCount: number;
   caseContent: React.ReactNode;
   chatContent: React.ReactNode;
+  readOnly?: boolean;
 }
 
 const NO_STROKES: TelestrationStroke[] = [];
@@ -117,6 +118,7 @@ function MultiFeedDashboardImpl({
   unreadChatCount,
   caseContent,
   chatContent,
+  readOnly = false,
 }: MultiFeedDashboardProps) {
   const [pinnedFeed, setPinnedFeed] = useState<ViewportFeedType | null>(null);
   const hasScreen = Boolean(screenStream);
@@ -201,7 +203,7 @@ function MultiFeedDashboardImpl({
       if (effectivePrimary === 'screen') onTriggerScreenSnapshot?.();
       else onTriggerSnapshot(effectivePrimary);
     },
-    enabled: true,
+    enabled: !readOnly,
     isModalOpen,
   });
 
@@ -222,7 +224,7 @@ function MultiFeedDashboardImpl({
       externalStrokes={externalStrokes}
       pausedReason={feed.pausedReason}
       onResumeBandwidthPause={
-        feed.pausedReason === 'bandwidth' && feed.type !== 'screen' && onResumeFeed
+        !readOnly && feed.pausedReason === 'bandwidth' && feed.type !== 'screen' && onResumeFeed
           ? () => onResumeFeed(feed.type as VideoFeedType)
           : undefined
       }
@@ -230,12 +232,13 @@ function MultiFeedDashboardImpl({
       isAudioMuted={Boolean(mutedFeeds[feed.type])}
       bitrateKbps={feedMetrics[feed.type]?.bitrateKbps ?? null}
       packetLossPercent={feedMetrics[feed.type]?.packetLossPercent ?? null}
-      onSnapshot={handlers[feed.type].snap}
+      onSnapshot={readOnly ? undefined : handlers[feed.type].snap}
       enableTelestration={feed.type !== 'screen'}
       clearSignal={clearSignal}
       onCanvasReady={isPrimary ? onPrimaryCanvasReady : undefined}
-      isLaserActive={isPrimary ? isLaserActive : false}
-      onToggleLaser={isPrimary ? onToggleLaser : undefined}
+      isLaserActive={!readOnly && isPrimary ? isLaserActive : false}
+      onToggleLaser={!readOnly && isPrimary ? onToggleLaser : undefined}
+      readOnly={readOnly}
     />
   );
 
@@ -251,7 +254,7 @@ function MultiFeedDashboardImpl({
                 <Video className="w-4 h-4 text-fg-subtle shrink-0" aria-hidden />
                 <span className="text-xs font-medium text-fg-muted truncate">USB Intraoral Camera</span>
               </div>
-              {currentUserRole === 'junior-dentist' && onOpenDeviceModal ? (
+              {!readOnly && currentUserRole === 'junior-dentist' && onOpenDeviceModal ? (
                 <button
                   type="button"
                   onClick={onOpenDeviceModal}
@@ -273,7 +276,7 @@ function MultiFeedDashboardImpl({
                 <Smartphone className="w-4 h-4 text-fg-subtle shrink-0" aria-hidden />
                 <span className="text-xs font-medium text-fg-muted truncate">Mobile Companion</span>
               </div>
-              {currentUserRole === 'junior-dentist' && onOpenMobileModal ? (
+              {!readOnly && currentUserRole === 'junior-dentist' && onOpenMobileModal ? (
                 <button
                   type="button"
                   onClick={onOpenMobileModal}
@@ -295,7 +298,7 @@ function MultiFeedDashboardImpl({
                 <span className="w-2 h-2 rounded-full bg-warning motion-safe:animate-pulse shrink-0" aria-hidden />
                 <span className="text-xs font-medium text-fg-muted truncate">Waiting for specialist</span>
               </div>
-              {currentUserRole === 'junior-dentist' && onCopyInvite && (
+              {!readOnly && currentUserRole === 'junior-dentist' && onCopyInvite && (
                 <button
                   type="button"
                   onClick={() => void onCopyInvite()}

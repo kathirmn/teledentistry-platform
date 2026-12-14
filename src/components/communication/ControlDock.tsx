@@ -41,6 +41,7 @@ export interface ControlDockProps {
   selectedSpeakerId?: string;
   onSelectSpeaker?: (deviceId: string) => void;
   speakerSelectionSupported?: boolean;
+  featureFlags?: { mobileCompanion?: boolean; localRecording?: boolean; freezeStudio?: boolean } | null;
 }
 
 const ITEM_BASE =
@@ -69,7 +70,11 @@ export function ControlDock({
   selectedSpeakerId = '',
   onSelectSpeaker,
   speakerSelectionSupported = true,
+  featureFlags = null,
 }: ControlDockProps) {
+  const allowMobile = featureFlags?.mobileCompanion !== false;
+  const allowRecording = featureFlags?.localRecording !== false;
+  const allowFreeze = featureFlags?.freezeStudio !== false;
   const [micOpen, setMicOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const micRef = useRef<HTMLDivElement>(null);
@@ -190,26 +195,30 @@ export function ControlDock({
               <Video className="w-4 h-4" aria-hidden />
               <span>Cameras</span>
             </button>
-            <button type="button" onClick={onOpenMobileModal} aria-label="Mobile QR" className={`hidden md:inline-flex ${ITEM_GHOST}`}>
-              <Smartphone className="w-4 h-4" aria-hidden />
-              <span>Mobile</span>
-            </button>
+            {allowMobile && (
+              <button type="button" onClick={onOpenMobileModal} aria-label="Mobile QR" className={`hidden md:inline-flex ${ITEM_GHOST}`}>
+                <Smartphone className="w-4 h-4" aria-hidden />
+                <span>Mobile</span>
+              </button>
+            )}
           </>
         )}
 
         <span className="w-px h-7 bg-line mx-1" aria-hidden />
 
         {/* Clinical Action Group: Freeze (Primary), Laser, X-Ray, Record */}
-        <button
-          type="button"
-          onClick={onTriggerSnapshot}
-          aria-label="Freeze and capture snapshot"
-          title="Capture snapshot (Spacebar)"
-          className={`${ITEM_BASE} px-4 bg-accent hover:bg-accent-hover text-accent-fg font-semibold`}
-        >
-          <Camera className="w-4 h-4" aria-hidden />
-          <span>Freeze</span>
-        </button>
+        {allowFreeze && (
+          <button
+            type="button"
+            onClick={onTriggerSnapshot}
+            aria-label="Freeze and capture snapshot"
+            title="Capture snapshot (Spacebar)"
+            className={`${ITEM_BASE} px-4 bg-accent hover:bg-accent-hover text-accent-fg font-semibold`}
+          >
+            <Camera className="w-4 h-4" aria-hidden />
+            <span>Freeze</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -239,18 +248,20 @@ export function ControlDock({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={onOpenRecording}
-          aria-label={isRecording ? 'Recording active — open controls' : 'Record locally'}
-          aria-pressed={isRecording}
-          className={`hidden md:inline-flex ${ITEM_BASE} ${
-            isRecording ? 'bg-danger-soft text-danger font-semibold' : 'text-fg-muted hover:text-fg hover:bg-elevated'
-          }`}
-        >
-          <Circle className={`w-4 h-4 ${isRecording ? 'fill-current live-pulse' : ''}`} aria-hidden />
-          <span>Record</span>
-        </button>
+        {allowRecording && (
+          <button
+            type="button"
+            onClick={onOpenRecording}
+            aria-label={isRecording ? 'Recording active — open controls' : 'Record locally'}
+            aria-pressed={isRecording}
+            className={`hidden md:inline-flex ${ITEM_BASE} ${
+              isRecording ? 'bg-danger-soft text-danger font-semibold' : 'text-fg-muted hover:text-fg hover:bg-elevated'
+            }`}
+          >
+            <Circle className={`w-4 h-4 ${isRecording ? 'fill-current live-pulse' : ''}`} aria-hidden />
+            <span>Record</span>
+          </button>
+        )}
 
         {/* Compact More Menu on <768px */}
         <div ref={moreRef} className="relative md:hidden">

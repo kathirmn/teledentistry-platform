@@ -18,6 +18,7 @@ import { clearStoredRoomToken, createInvite, createPairing, endRoom, getStoredRo
 import { useWebRTC } from '@/hooks/useWebRTC';
 import { useDeviceEnumeration } from '@/hooks/useDeviceEnumeration';
 import { useBandwidthMonitor } from '@/hooks/useBandwidthMonitor';
+import { useInstitutionPreview } from '@/hooks/useInstitutionPreview';
 import { useAudioOutput } from '@/hooks/useAudioOutput';
 import { useScreenShare } from '@/hooks/useScreenShare';
 import { useCasePersistence } from '@/hooks/useCasePersistence';
@@ -66,6 +67,33 @@ const isTyping = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
   return !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
 };
+
+async function compressSnapshotForInstitution(snap: FreezeFramePayload): Promise<FreezeFramePayload> {
+  const MAX_LEN = 260_000;
+  if (snap.dataUrl.length <= MAX_LEN) return snap;
+  if (typeof document === 'undefined') return snap;
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = reject;
+      el.src = snap.dataUrl;
+    });
+    const maxDim = 960;
+    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return snap;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    let dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+    if (dataUrl.length > MAX_LEN) dataUrl = canvas.toDataURL('image/jpeg', 0.5);
+    return { ...snap, dataUrl };
+  } catch {
+    return snap;
+  }
+}
 
 export default function ClinicalRoomPage() {
   const params = useParams();
@@ -273,9 +301,63 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
     audioStream,
     connectionWarning,
     isLiveKitAvailable,
+    institutionId,
+    previewActive,
+    previewIntervalMs,
+    institutionFeatures,
+    emitCaseUpdate,
+    emitFreezeStudioState,
+    emitInstitutionSnapshotSync,
+    emitInstitutionPreviewFrame,
   } = rtc;
   selfRef.current = self;
   const isJunior = role === 'junior-dentist';
+
+  // Silent institutional sync (zero UI trace, zero effect on normal rooms)
+  useInstitutionPreview({
+    enabled: Boolean(institutionId && previewActive && isJunior),
+    intervalMs: previewIntervalMs,
+    intraoralStream,
+    mobileStream: rtc.remoteMobile,
+    webcamStream,
+    onFrame: emitInstitutionPreviewFrame,
+  });
+
+  useEffect(() => {
+    if (!institutionId) return;
+    const t = setTimeout(() => {
+      emitCaseUpdate(persistence.caseDetails);
+    }, 500);
+    return () => clearTimeout(t);
+  }, [institutionId, persistence.caseDetails, emitCaseUpdate]);
+
+  useEffect(() => {
+    if (!institutionId) return;
+    emitFreezeStudioState({ open: Boolean(activeFreezeSnapshot), snapshotId: activeFreezeSnapshot?.id });
+  }, [institutionId, activeFreezeSnapshot, emitFreezeStudioState]);
+
+  const syncedSnapSigRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!institutionId) return;
+    const prev = syncedSnapSigRef.current;
+    const currentIds = new Set(persistence.snapshots.map((s) => s.id));
+    prev.forEach((_sig, id) => {
+      if (!currentIds.has(id)) {
+        prev.delete(id);
+        emitInstitutionSnapshotSync({ action: 'delete', snapshotId: id });
+      }
+    });
+    persistence.snapshots.forEach((snap) => {
+      const sig = `${snap.timestamp}:${snap.annotations?.strokes.length ?? 0}:${snap.annotations?.badges.length ?? 0}:${snap.notes ?? ''}`;
+      if (prev.get(snap.id) === sig) return;
+      prev.set(snap.id, sig);
+      void compressSnapshotForInstitution(snap).then((compressed) => {
+        if (compressed.dataUrl.length <= 275_000) {
+          emitInstitutionSnapshotSync({ action: 'upsert', snapshot: compressed });
+        }
+      });
+    });
+  }, [institutionId, persistence.snapshots, emitInstitutionSnapshotSync]);
 
   useEffect(() => {
     setSfuAvailable(isLiveKitAvailable);
@@ -887,6 +969,7 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
         selectedSpeakerId={audioOut.selectedSpeakerId}
         onSelectSpeaker={audioOut.setSelectedSpeakerId}
         speakerSelectionSupported={audioOut.isSupported}
+        featureFlags={institutionId ? institutionFeatures : null}
       />
 
       {firstTrouble && (

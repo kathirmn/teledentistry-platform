@@ -46,6 +46,8 @@ interface CaseGalleryDrawerProps {
   persistenceAvailable?: boolean;
   /** When true, renders directly inside WorkspaceDock without a backdrop or outer dialog shell. */
   embedded?: boolean;
+  /** Strictly read-only observer mode: disables case note edits, delete/clear, and shows read-only snapshot preview. */
+  readOnly?: boolean;
 }
 
 type Confirm = { kind: 'delete'; snap: FreezeFramePayload } | { kind: 'clear' } | null;
@@ -104,6 +106,7 @@ export function CaseGalleryDrawer({
   onPdfExported,
   persistenceAvailable = true,
   embedded = false,
+  readOnly = false,
 }: CaseGalleryDrawerProps) {
   const [localDetails, setLocalDetails] = useState<CaseDetails>(EMPTY_CASE_DETAILS);
   const details = caseDetails ?? localDetails;
@@ -159,10 +162,11 @@ export function CaseGalleryDrawer({
         id={`case-${key}`}
         rows={rows}
         maxLength={CASE_FIELD_LIMITS[key]}
-        placeholder={placeholder}
+        placeholder={readOnly ? '—' : placeholder}
         value={details[key]}
-        onChange={(e) => update({ [key]: e.target.value })}
-        className={`${FIELD_CLS} resize-y`}
+        readOnly={readOnly}
+        onChange={(e) => { if (!readOnly) update({ [key]: e.target.value }); }}
+        className={`${FIELD_CLS} resize-y ${readOnly ? 'opacity-80 cursor-default' : ''}`}
       />
     </div>
   );
@@ -405,15 +409,17 @@ export function CaseGalleryDrawer({
                       >
                         <Download className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirm({ kind: 'delete', snap })}
-                        title="Delete snapshot"
-                        aria-label={`Delete snapshot ${idx + 1}`}
-                        className="p-2 rounded-lg bg-danger-soft hover:bg-danger/20 text-danger transition border border-danger/40 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirm({ kind: 'delete', snap })}
+                          title="Delete snapshot"
+                          aria-label={`Delete snapshot ${idx + 1}`}
+                          className="p-2 rounded-lg bg-danger-soft hover:bg-danger/20 text-danger transition border border-danger/40 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -446,7 +452,7 @@ export function CaseGalleryDrawer({
             <span>{isExporting ? 'Compiling PDF...' : 'Export PDF'}</span>
           </button>
 
-          {onEndAndClearCase && (
+          {!readOnly && onEndAndClearCase && (
             <button
               type="button"
               onClick={() => setConfirm({ kind: 'clear' })}

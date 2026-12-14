@@ -36,6 +36,7 @@ export interface MonitorPeerSource {
   peerId: string;
   role: ParticipantRole;
   pc: RTCPeerConnection;
+  isObserver?: boolean;
 }
 
 export interface SenderApplyOptions {
@@ -202,6 +203,7 @@ export function useBandwidthMonitor({
       polling.current = true;
       try {
         const peers = cbRef.current.getPeerConnections().filter((p) => {
+          if (p.isObserver) return false;
           const st = p.pc.iceConnectionState;
           return st === 'connected' || st === 'completed';
         });

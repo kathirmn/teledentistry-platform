@@ -66,6 +66,7 @@ interface FreezeAnnotateStudioProps {
    * (add to gallery, open in studio, share with peers).
    */
   onImportImage?: (payload: FreezeFramePayload) => void;
+  readOnly?: boolean;
 }
 
 type Tool = 'pointer' | 'pen' | 'arrow' | 'circle' | 'rectangle' | 'badge' | 'text';
@@ -80,6 +81,7 @@ export function FreezeAnnotateStudio({
   onBroadcastAnnotationUpdate,
   externalUpdate,
   onImportImage,
+  readOnly = false,
 }: FreezeAnnotateStudioProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
@@ -469,14 +471,16 @@ export function FreezeAnnotateStudio({
             </>
           )}
 
-          <button
-            type="button"
-            onClick={handleSave}
-            className="h-9 px-3.5 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg font-semibold text-xs inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.97] cursor-pointer"
-          >
-            <Save className="w-3.5 h-3.5" aria-hidden />
-            <span>Save to Case Gallery</span>
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={handleSave}
+              className="h-9 px-3.5 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg font-semibold text-xs inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.97] cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" aria-hidden />
+              <span>Save to Case Gallery</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -536,12 +540,12 @@ export function FreezeAnnotateStudio({
             <canvas
               ref={canvasRef}
               style={{ touchAction: 'none', position: 'absolute' }}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={finishStroke}
-              onPointerCancel={finishStroke}
+              onPointerDown={readOnly ? undefined : handlePointerDown}
+              onPointerMove={readOnly ? undefined : handlePointerMove}
+              onPointerUp={readOnly ? undefined : finishStroke}
+              onPointerCancel={readOnly ? undefined : finishStroke}
               aria-label="Annotation canvas"
-              className={`z-10 touch-none ${activeTool === 'pointer' ? 'cursor-default' : 'cursor-crosshair'}`}
+              className={`z-10 touch-none ${readOnly || activeTool === 'pointer' ? 'cursor-default' : 'cursor-crosshair'}`}
             />
           </div>
 
@@ -583,6 +587,7 @@ export function FreezeAnnotateStudio({
           )}
 
           {/* Floating Glassmorphic Bottom Studio Toolbar (strictly centered inside left canvas pane) */}
+          {!readOnly && (
           <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-1.5rem)] overflow-x-auto">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-surface/90 glass-specular border border-line shadow-lg text-xs">
               <div role="toolbar" aria-label="Annotation tools" className="flex items-center gap-0.5">
@@ -672,10 +677,11 @@ export function FreezeAnnotateStudio({
               </div>
             </div>
           </div>
+          )}
         </div>
 
         {/* Docked Right-Hand Dental Inspector Rail (300px) */}
-        {inspectorOpen && (
+        {inspectorOpen && !readOnly && (
           <aside
             aria-label="Dental inspector rail"
             className="w-[320px] shrink-0 bg-surface border-l border-line flex flex-col overflow-y-auto p-3.5 space-y-4 fixed inset-y-[52px] right-0 z-30 lg:static lg:inset-auto shadow-2xl lg:shadow-none"

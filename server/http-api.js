@@ -25,7 +25,7 @@ class HttpError extends Error {
  * HTTP API (all routes under /api). `hooks.onPairingRevoked(roomId)` is injected by the socket layer.
  * Returns {handle(req,res) -> Promise<boolean>} where true means "handled" (every /api/* request is).
  */
-function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, healthChecks, readyChecks, isShuttingDown = () => false, metrics = null, hooks = {} }) {
+function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, healthChecks, readyChecks, isShuttingDown = () => false, metrics = null, hooks = {}, institutionAuth = null, superadminAuth = null, repository = null }) {
   const log = logger.child({ component: 'http' });
 
   function clientIp(req) {
@@ -167,7 +167,18 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
 
   route('POST', '/api/rooms', async ({ req, res, ip }) => {
     await rateLimit('create', ip, res);
-    const { name } = parseBody(httpSchemas.createRoom, await readJson(req));
+    const { name, institutionId, departmentLabel } = parseBody(httpSchemas.createRoom, await readJson(req));
+    if (institutionId && repository) {
+      const inst = await repository.getInstitution(institutionId);
+      if (!inst) throw new HttpError(400, 'INVALID', 'Unknown institution');
+      if (inst.status !== 'active') throw new HttpError(403, 'INSTITUTION_SUSPENDED', 'This institution is currently suspended.');
+      const liveStats = hooks.getLiveStats ? hooks.getLiveStats() : null;
+      const activeCount = liveStats?.perInstitutionChairs?.[inst.id] ?? 0;
+      const maxRooms = inst.settings?.maxActiveRooms ?? 25;
+      if (activeCount >= maxRooms) {
+        throw new HttpError(429, 'CHAIR_LIMIT_REACHED', `Maximum active chairs (${maxRooms}) reached for ${inst.name}.`);
+      }
+    }
     let roomId;
     for (let i = 0; i < 8; i++) {
       const cand = generateRoomId();
@@ -177,11 +188,14 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
       }
     }
     if (!roomId) throw new HttpError(503, 'UNAVAILABLE', 'Could not allocate room id');
-    await store.ensureRoom(roomId);
+    const init = {};
+    if (institutionId) init.institutionId = institutionId;
+    if (departmentLabel) init.departmentLabel = departmentLabel;
+    await store.ensureRoom(roomId, init);
     const sub = tokens.newParticipantId();
     const { token, expiresAt } = await tokens.signRoom({ roomId, role: 'junior-dentist', name, sub });
     const invite = await tokens.signInvite({ roomId });
-    audit.record({ event: 'session_created', roomId, actorId: sub, role: 'junior-dentist', ip });
+    audit.record({ event: 'session_created', roomId, actorId: sub, role: 'junior-dentist', ip, ...(institutionId ? { meta: { institutionId } } : {}) });
     return [201, { roomId, token, inviteUrl: inviteUrl(roomId, invite.token), inviteToken: invite.token, expiresAt }];
   });
 
@@ -364,6 +378,321 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     return HANDLED;
   });
 
+  // ------------------------------- public institutions ---------------------------
+  route('GET', '/api/institutions', async () => {
+    const institutions = repository ? await repository.listPublicActiveInstitutions() : [];
+    return [200, { institutions }];
+  });
+
+  // ------------------------------- institution admin -------------------------------
+  async function requireInstitutionAdmin(req) {
+    if (!institutionAuth) throw new HttpError(404, 'NOT_FOUND', 'Not found');
+    const session = await institutionAuth.verifySessionCookie(req.headers.cookie);
+    if (!session) throw new HttpError(401, 'UNAUTHORIZED', 'Institution admin authentication required');
+    return session;
+  }
+
+  route('POST', '/api/institution/login', async ({ req, res, ip }) => {
+    if (!institutionAuth) throw new HttpError(404, 'NOT_FOUND', 'Not found');
+    await rateLimit('institutionLogin', ip, res);
+    const { institutionId, email, password } = parseBody(httpSchemas.institutionLogin, await readJson(req));
+    const verified = await institutionAuth.authenticate({ institutionId, email, password });
+    if (!verified) {
+      audit.record({ event: 'institution_login_failed', role: 'institution-admin', ip, meta: { institutionId } });
+      throw new HttpError(401, 'UNAUTHORIZED', 'Invalid institution credentials');
+    }
+    const { token, expiresAt } = institutionAuth.signSession(verified);
+    res.setHeader('Set-Cookie', institutionAuth.buildSetCookieHeader(token));
+    audit.record({ event: 'institution_login', actorId: verified.email, role: 'institution-admin', ip, meta: { institutionId: verified.institutionId } });
+    return [200, { institutionId: verified.institutionId, institutionName: verified.institutionName, email: verified.email, expiresAt }];
+  });
+
+  route('POST', '/api/institution/logout', async ({ res }) => {
+    if (institutionAuth) res.setHeader('Set-Cookie', institutionAuth.buildClearCookieHeader());
+    return [200, { ok: true }];
+  });
+
+  route('GET', '/api/institution/me', async ({ req }) => {
+    const admin = await requireInstitutionAdmin(req);
+    return [200, { institutionId: admin.institutionId, institutionName: admin.institutionName, email: admin.email }];
+  });
+
+  route('GET', '/api/institution/rooms', async ({ req }) => {
+    const admin = await requireInstitutionAdmin(req);
+    const rooms = hooks.listInstitutionRooms ? await hooks.listInstitutionRooms(admin.institutionId) : [];
+    return [200, { institutionId: admin.institutionId, rooms }];
+  });
+
+  route('GET', '/api/institution/ice-servers', async ({ req }) => {
+    const admin = await requireInstitutionAdmin(req);
+    return [200, await ice.getIceServers({ label: `obs-${admin.institutionId}` })];
+  });
+
+  route('POST', '/api/institution/rooms/([^/]+)/livekit-token', async ({ req, m }) => {
+    const admin = await requireInstitutionAdmin(req);
+    if (!config.livekit) throw new HttpError(404, 'NOT_FOUND', 'SFU not configured');
+    const roomId = paramRoom(m[1]);
+    const r = await store.getRoom(roomId);
+    if (!r || !r.institutionId || r.institutionId !== admin.institutionId || r.endedAt) {
+      throw new HttpError(403, 'FORBIDDEN', 'Access denied for this room');
+    }
+    const { AccessToken } = require('livekit-server-sdk');
+    const identity = `obs-${crypto.randomUUID()}`;
+    const at = new AccessToken(config.livekit.apiKey, config.livekit.apiSecret, { identity, name: 'Institution Monitor', ttl: '1h' });
+    at.addGrant({ roomJoin: true, room: roomId, canPublish: false, canSubscribe: true, canPublishData: false, hidden: true });
+    return [200, { url: config.livekit.url, token: await at.toJwt() }];
+  });
+
+  // ------------------------------- superadmin --------------------------------------
+  function requireSuperadmin(req, { mutating = false } = {}) {
+    if (!superadminAuth || !repository) throw new HttpError(404, 'NOT_FOUND', 'Not found');
+    if (mutating && !superadminAuth.verifySameOrigin(req)) {
+      throw new HttpError(403, 'FORBIDDEN_ORIGIN', 'Cross-origin mutation rejected');
+    }
+    const sa = superadminAuth.verifySessionCookie(req.headers.cookie);
+    if (!sa) throw new HttpError(401, 'UNAUTHORIZED', 'Superadmin authentication required');
+    return sa;
+  }
+
+  route('POST', '/api/superadmin/login', async ({ req, res, ip }) => {
+    if (!superadminAuth || !repository) throw new HttpError(404, 'NOT_FOUND', 'Not found');
+    if (!superadminAuth.verifySameOrigin(req)) throw new HttpError(403, 'FORBIDDEN_ORIGIN', 'Origin not allowed');
+    await rateLimit('superadminLogin', ip, res);
+    const { email, password } = parseBody(httpSchemas.superadminLogin, await readJson(req));
+    const verified = superadminAuth.authenticate({ email, password });
+    if (!verified) {
+      await repository.recordSuperadminAudit({ actorEmail: email, action: 'superadmin_login_failed', targetType: 'superadmin', ipHash: audit.hashIp(ip) });
+      throw new HttpError(401, 'UNAUTHORIZED', 'Invalid superadmin credentials');
+    }
+    const { token, expiresAt } = superadminAuth.signSession(verified);
+    res.setHeader('Set-Cookie', superadminAuth.buildSetCookieHeader(token));
+    await repository.recordSuperadminAudit({ actorEmail: verified.email, action: 'superadmin_login', targetType: 'superadmin', ipHash: audit.hashIp(ip) });
+    return [200, { email: verified.email, role: 'superadmin', expiresAt }];
+  });
+
+  route('POST', '/api/superadmin/logout', async ({ req, res }) => {
+    if (superadminAuth && !superadminAuth.verifySameOrigin(req)) throw new HttpError(403, 'FORBIDDEN_ORIGIN', 'Origin not allowed');
+    if (superadminAuth) res.setHeader('Set-Cookie', superadminAuth.buildClearCookieHeader());
+    return [200, { ok: true }];
+  });
+
+  route('GET', '/api/superadmin/me', async ({ req }) => {
+    const sa = requireSuperadmin(req);
+    return [200, { email: sa.email, role: 'superadmin' }];
+  });
+
+  route('GET', '/api/superadmin/overview', async ({ req }) => {
+    requireSuperadmin(req);
+    const [institutions, recentSessions, sessionsLast7d] = await Promise.all([
+      repository.listInstitutions(),
+      repository.listRecentSessionLogs(10),
+      repository.countSessionsLast7Days(),
+    ]);
+    const live = hooks.getLiveStats ? hooks.getLiveStats() : { totalInstitutionalChairs: 0, perInstitutionChairs: {}, activeMonitors: 0 };
+    return [
+      200,
+      {
+        kpis: {
+          totalInstitutions: institutions.length,
+          activeInstitutions: institutions.filter((i) => i.status === 'active').length,
+          suspendedInstitutions: institutions.filter((i) => i.status === 'suspended').length,
+          liveChairsNow: live.totalInstitutionalChairs,
+          activeMonitors: live.activeMonitors,
+          sessionsLast7d,
+        },
+        perInstitution: institutions.map((i) => ({
+          id: i.id,
+          name: i.name,
+          status: i.status,
+          liveChairs: live.perInstitutionChairs[i.id] || 0,
+        })),
+        recentSessions,
+      },
+    ];
+  });
+
+  route('GET', '/api/superadmin/institutions', async ({ req }) => {
+    requireSuperadmin(req);
+    const institutions = await repository.listInstitutions();
+    const live = hooks.getLiveStats ? hooks.getLiveStats() : { perInstitutionChairs: {} };
+    const enriched = await Promise.all(
+      institutions.map(async (inst) => ({
+        ...inst,
+        adminCount: (await repository.listAdminsByInstitution(inst.id)).length,
+        liveChairs: live.perInstitutionChairs[inst.id] || 0,
+      }))
+    );
+    return [200, { institutions: enriched }];
+  });
+
+  route('POST', '/api/superadmin/institutions', async ({ req, ip }) => {
+    const sa = requireSuperadmin(req, { mutating: true });
+    const body = parseBody(httpSchemas.createInstitution, await readJson(req));
+    try {
+      const created = await repository.createInstitution(body);
+      await repository.recordSuperadminAudit({
+        actorEmail: sa.email,
+        action: 'institution_created',
+        targetType: 'institution',
+        targetId: created.id,
+        metadata: { name: created.name },
+        ipHash: audit.hashIp(ip),
+      });
+      return [201, { institution: created }];
+    } catch (err) {
+      if (err && err.code === '23505') throw new HttpError(409, 'CONFLICT', 'An institution with this slug already exists.');
+      throw err;
+    }
+  });
+
+  route('PATCH', '/api/superadmin/institutions/([^/]+)', async ({ req, ip, m }) => {
+    const sa = requireSuperadmin(req, { mutating: true });
+    const id = decodeURIComponent(m[1]).trim().toLowerCase();
+    const patch = parseBody(httpSchemas.updateInstitution, await readJson(req));
+    const updated = await repository.updateInstitution(id, patch);
+    if (!updated) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
+    if (patch.status === 'suspended' && hooks.disconnectInstitutionAdmins) {
+      hooks.disconnectInstitutionAdmins({ institutionId: id });
+    }
+    if (hooks.notifyPreviewDemand) hooks.notifyPreviewDemand(id);
+    await repository.recordSuperadminAudit({
+      actorEmail: sa.email,
+      action: patch.status ? `institution_${patch.status}` : 'institution_updated',
+      targetType: 'institution',
+      targetId: id,
+      metadata: { fields: Object.keys(patch) },
+      ipHash: audit.hashIp(ip),
+    });
+    return [200, { institution: updated }];
+  });
+
+  route('DELETE', '/api/superadmin/institutions/([^/]+)', async ({ req, ip, m }) => {
+    const sa = requireSuperadmin(req, { mutating: true });
+    const id = decodeURIComponent(m[1]).trim().toLowerCase();
+    const live = hooks.getLiveStats ? hooks.getLiveStats() : { perInstitutionChairs: {} };
+    if ((live.perInstitutionChairs[id] || 0) > 0) {
+      throw new HttpError(409, 'CONFLICT', 'Cannot delete institution while live consultation chairs are active. Suspend it or wait for chairs to end.');
+    }
+    const deleted = await repository.deleteInstitution(id);
+    if (!deleted) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
+    if (hooks.disconnectInstitutionAdmins) hooks.disconnectInstitutionAdmins({ institutionId: id });
+    await repository.recordSuperadminAudit({
+      actorEmail: sa.email,
+      action: 'institution_deleted',
+      targetType: 'institution',
+      targetId: id,
+      ipHash: audit.hashIp(ip),
+    });
+    return [200, { ok: true }];
+  });
+
+  route('GET', '/api/superadmin/institutions/([^/]+)/admins', async ({ req, m }) => {
+    requireSuperadmin(req);
+    const id = decodeURIComponent(m[1]).trim().toLowerCase();
+    const inst = await repository.getInstitution(id);
+    if (!inst) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
+    const admins = await repository.listAdminsByInstitution(id);
+    return [200, { admins }];
+  });
+
+  route('POST', '/api/superadmin/institutions/([^/]+)/admins', async ({ req, ip, m }) => {
+    const sa = requireSuperadmin(req, { mutating: true });
+    const id = decodeURIComponent(m[1]).trim().toLowerCase();
+    const inst = await repository.getInstitution(id);
+    if (!inst) throw new HttpError(404, 'NOT_FOUND', 'Institution not found');
+    const body = parseBody(httpSchemas.createAdmin, await readJson(req));
+    try {
+      const admin = await repository.createAdmin({ institutionId: id, ...body });
+      await repository.recordSuperadminAudit({
+        actorEmail: sa.email,
+        action: 'admin_created',
+        targetType: 'institution_admin',
+        targetId: admin.id,
+        metadata: { institutionId: id, email: admin.email, roleLabel: admin.roleLabel },
+        ipHash: audit.hashIp(ip),
+      });
+      return [201, { admin }];
+    } catch (err) {
+      if (err && err.code === '23505') throw new HttpError(409, 'CONFLICT', 'An admin with this email already exists for this institution.');
+      throw err;
+    }
+  });
+
+  route('PATCH', '/api/superadmin/admins/([^/]+)', async ({ req, ip, m }) => {
+    const sa = requireSuperadmin(req, { mutating: true });
+    const adminId = decodeURIComponent(m[1]).trim();
+    const patch = parseBody(httpSchemas.updateAdmin, await readJson(req));
+    const updated = await repository.updateAdmin(adminId, patch);
+    if (!updated) throw new HttpError(404, 'NOT_FOUND', 'Admin account not found');
+    if ((patch.forceSignOut || patch.password || patch.status === 'disabled') && hooks.disconnectInstitutionAdmins) {
+      hooks.disconnectInstitutionAdmins({ adminId });
+    }
+    const action = patch.password
+      ? 'admin_password_reset'
+      : patch.forceSignOut
+      ? 'admin_force_signout'
+      : patch.status
+      ? `admin_${patch.status}`
+      : 'admin_updated';
+    await repository.recordSuperadminAudit({
+      actorEmail: sa.email,
+      action,
+      targetType: 'institution_admin',
+      targetId: adminId,
+      metadata: { institutionId: updated.institutionId, email: updated.email },
+      ipHash: audit.hashIp(ip),
+    });
+    return [200, { admin: updated }];
+  });
+
+  route('DELETE', '/api/superadmin/admins/([^/]+)', async ({ req, ip, m }) => {
+    const sa = requireSuperadmin(req, { mutating: true });
+    const adminId = decodeURIComponent(m[1]).trim();
+    const existing = await repository.getAdminById(adminId);
+    if (!existing) throw new HttpError(404, 'NOT_FOUND', 'Admin account not found');
+    await repository.deleteAdmin(adminId);
+    if (hooks.disconnectInstitutionAdmins) hooks.disconnectInstitutionAdmins({ adminId });
+    await repository.recordSuperadminAudit({
+      actorEmail: sa.email,
+      action: 'admin_deleted',
+      targetType: 'institution_admin',
+      targetId: adminId,
+      metadata: { institutionId: existing.institutionId, email: existing.email },
+      ipHash: audit.hashIp(ip),
+    });
+    return [200, { ok: true }];
+  });
+
+  route('GET', '/api/superadmin/config', async ({ req }) => {
+    requireSuperadmin(req);
+    return [200, { config: await repository.getPlatformConfig() }];
+  });
+
+  route('PATCH', '/api/superadmin/config', async ({ req, ip }) => {
+    const sa = requireSuperadmin(req, { mutating: true });
+    const patch = parseBody(httpSchemas.updatePlatformConfig, await readJson(req));
+    const updated = await repository.updatePlatformConfig(patch, sa.email);
+    await repository.recordSuperadminAudit({
+      actorEmail: sa.email,
+      action: 'platform_config_updated',
+      targetType: 'platform_config',
+      targetId: 'global',
+      metadata: { keys: Object.keys(patch) },
+      ipHash: audit.hashIp(ip),
+    });
+    return [200, { config: updated }];
+  });
+
+  route('GET', '/api/superadmin/audit-logs', async ({ req }) => {
+    requireSuperadmin(req);
+    const q = new URL(req.url, 'http://x').searchParams;
+    const action = q.get('action') || undefined;
+    const targetType = q.get('targetType') || undefined;
+    const limit = Math.min(100, Math.max(1, Number(q.get('limit') || 50) || 50));
+    const offset = Math.max(0, Number(q.get('offset') || 0) || 0);
+    return [200, await repository.listSuperadminAuditLogs({ action, targetType, limit, offset })];
+  });
+
   route('GET', '/api/health', async () => {
     const checks = await healthChecks();
     const down = Object.values(checks).includes('down');
@@ -378,7 +707,7 @@ function createHttpApi({ config, store, tokens, ice, audit, logger, limiters, he
     if (!config.isOriginAllowed(origin)) return false;
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     res.setHeader('Access-Control-Max-Age', '600');
     return true;

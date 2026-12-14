@@ -47,8 +47,15 @@ async function request<T>(path: string, init: RequestInit & { token?: string } =
   return (await res.json()) as T;
 }
 
-export const createRoom = (name: string) =>
-  request<CreateRoomResponse>('/api/rooms', { method: 'POST', body: JSON.stringify({ name }) });
+export const createRoom = (name: string, options?: { institutionId?: string; departmentLabel?: string }) =>
+  request<CreateRoomResponse>('/api/rooms', {
+    method: 'POST',
+    body: JSON.stringify({
+      name,
+      ...(options?.institutionId ? { institutionId: options.institutionId } : {}),
+      ...(options?.departmentLabel ? { departmentLabel: options.departmentLabel } : {}),
+    }),
+  });
 
 export const joinRoom = (roomId: string, invite: string, name: string) =>
   request<JoinRoomResponse>(`/api/rooms/${encodeURIComponent(roomId)}/join`, {

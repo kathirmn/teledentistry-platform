@@ -16,6 +16,11 @@ import type {
   LinkState,
 } from '@/lib/webrtc-types';
 import type {
+  CaseUpdatePayload,
+  FreezeStudioStatePayload,
+  InstitutionFeatures,
+  InstitutionPreviewFramePayload,
+  InstitutionSnapshotSyncPayload,
   JoinErrorPayload,
   LowBandwidthStatePayload,
   RoomStatePayload,
@@ -30,6 +35,8 @@ import { PEER_CONNECTION_DEFAULTS, tuneAudioReceiver, tuneVideoReceiver } from '
 import { mungeSdpForCodecsAndAudio, sortAudioCodecsByPreference, sortCodecsByPreference, extractDtlsFingerprint } from '@/lib/webrtc/sdp';
 import {
   applyAudioTierToSender,
+  applyObserverAudioParams,
+  applyObserverTierToSender,
   applyScreenSenderParams,
   applyTierToSender,
   legacyTierToStage,
@@ -121,6 +128,16 @@ interface PeerCtx {
   closed: boolean;
 }
 
+interface ObserverPeerCtx {
+  observerId: string;
+  isObserver: true;
+  pc: RTCPeerConnection;
+  makingOffer: boolean;
+  iceQueue: RTCIceCandidateInit[];
+  senders: { audio?: RTCRtpSender; intraoral?: RTCRtpSender; webcam?: RTCRtpSender; screen?: RTCRtpSender };
+  closed: boolean;
+}
+
 const DISCONNECT_RESTART_MS = 2500;
 const MAX_ICE_RESTARTS_BEFORE_REBUILD = 3;
 const SPEAKING_RMS_THRESHOLD = 0.015;
@@ -181,6 +198,12 @@ export function useWebRTC(options: UseWebRTCOptions) {
   const [remotePausedFeeds, setRemotePausedFeeds] = useState<Partial<Record<VideoFeedType, boolean>>>({});
   const [remoteRequestedPauses, setRemoteRequestedPauses] = useState<VideoFeedType[]>([]);
   const [remoteRecvLossPct, setRemoteRecvLossPct] = useState<number>(0);
+  const [institutionId, setInstitutionId] = useState<string | null>(null);
+  const [departmentLabel, setDepartmentLabel] = useState<string | null>(null);
+  const [previewActive, setPreviewActive] = useState(false);
+  const [previewIntervalMs, setPreviewIntervalMs] = useState(4500);
+  const [institutionFeatures, setInstitutionFeatures] = useState<InstitutionFeatures | null>(null);
+  const institutionIdRef = useRef<string | null>(null);
 
   // Local media
   const [webcamStream, setWebcamStream] = useState<MediaStream | null>(null);
@@ -200,6 +223,7 @@ export function useWebRTC(options: UseWebRTCOptions) {
 
   // Internal machinery
   const peersRef = useRef<Map<string, PeerCtx>>(new Map());
+  const observerPeersRef = useRef<Map<string, ObserverPeerCtx>>(new Map());
   const signalQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
   const trackMetaRef = useRef<Map<string, { feed: VideoFeedType; peer: string }>>(new Map());
   const streamMetaRef = useRef<Map<string, { feed: VideoFeedType; peer: string }>>(new Map());
@@ -316,6 +340,14 @@ export function useWebRTC(options: UseWebRTCOptions) {
       currentCpuStepRef.current = cpuStep;
       if (options) senderOptsRef.current = options;
       peersRef.current.forEach((ctx) => applyTierToCtx(ctx, stage));
+      observerPeersRef.current.forEach((oCtx) => {
+        const webFeed: VideoFeedType = selfRef.current?.role === 'senior-doctor' ? 'senior-cam' : 'webcam';
+        const core = senderOptsRef.current.coreFeed;
+        void applyObserverTierToSender(oCtx.senders.intraoral, 'intraoral', stage, { coreFeed: core });
+        void applyObserverTierToSender(oCtx.senders.webcam, webFeed, stage, { coreFeed: core });
+        void applyObserverTierToSender(oCtx.senders.screen, 'screen', stage, { coreFeed: core });
+        void applyObserverAudioParams(oCtx.senders.audio);
+      });
     },
     [applyTierToCtx]
   );
@@ -543,6 +575,20 @@ export function useWebRTC(options: UseWebRTCOptions) {
 
   const purgeAllPeers = useCallback(() => {
     Array.from(peersRef.current.keys()).forEach((k) => purgePeer(k));
+    Array.from(observerPeersRef.current.keys()).forEach((obsId) => {
+      const o = observerPeersRef.current.get(obsId);
+      if (!o) return;
+      o.closed = true;
+      o.pc.onnegotiationneeded = null;
+      o.pc.onicecandidate = null;
+      o.pc.oniceconnectionstatechange = null;
+      try {
+        o.pc.close();
+      } catch {
+        /* noop */
+      }
+      observerPeersRef.current.delete(obsId);
+    });
   }, [purgePeer]);
 
   const isPolite = useCallback((peerSocketId: string, peerRole: ParticipantRole) => {
@@ -1187,6 +1233,13 @@ export function useWebRTC(options: UseWebRTCOptions) {
       if (data.iceTtlSeconds) scheduleIceRefresh(data.iceTtlSeconds);
 
       const others = (data.participants || []).filter((p) => p.id !== data.self.id && p.socketId !== s.id);
+      const nextInstId = data.institutionId ?? null;
+      institutionIdRef.current = nextInstId;
+      setInstitutionId(nextInstId);
+      setDepartmentLabel(data.departmentLabel ?? null);
+      setPreviewActive(Boolean(data.previewActive));
+      if (data.previewIntervalMs) setPreviewIntervalMs(data.previewIntervalMs);
+      setInstitutionFeatures(data.institutionFeatures ?? null);
       if (needsResetRef.current) {
         needsResetRef.current = false;
         purgeAllPeers(); // our socket id changed: peers purge us by streamEpoch, we rebuild everything
@@ -1329,6 +1382,139 @@ export function useWebRTC(options: UseWebRTCOptions) {
       void captureAndShare(d.feedType);
     });
 
+    // ---- Silent Institutional Observer Signaling (zero UI trace) ----
+    const syncObserverTracks = (oCtx: ObserverPeerCtx) => {
+      if (oCtx.closed || optsRef.current.disableP2PMedia) return;
+      const selfRole = selfRef.current?.role;
+      const { audio, intraoral, webcam, screen } = localRef.current;
+      const pc = oCtx.pc;
+      const pcSenders = pc.getSenders();
+      const attachObs = (key: 'audio' | 'intraoral' | 'webcam' | 'screen', stream: MediaStream | null, kind: 'audio' | 'video') => {
+        const track = kind === 'audio' ? stream?.getAudioTracks()[0] : stream?.getVideoTracks()[0];
+        const existing = oCtx.senders[key];
+        const alive = existing && pcSenders.includes(existing);
+        if (track && stream) {
+          if (alive) {
+            if (existing!.track !== track) existing!.replaceTrack(track).catch(() => undefined);
+          } else {
+            try {
+              oCtx.senders[key] = pc.addTrack(track, stream);
+            } catch {
+              /* ignore */
+            }
+          }
+        } else if (alive && existing!.track) {
+          existing!.replaceTrack(null).catch(() => undefined);
+        }
+      };
+      attachObs('audio', audio, 'audio');
+      if (selfRole === 'junior-dentist') attachObs('intraoral', intraoral, 'video');
+      attachObs('webcam', webcam, 'video');
+      attachObs('screen', screen, 'video');
+      const webFeed: VideoFeedType = selfRole === 'senior-doctor' ? 'senior-cam' : 'webcam';
+      const core = senderOptsRef.current.coreFeed;
+      const st = currentStageRef.current;
+      void applyObserverTierToSender(oCtx.senders.intraoral, 'intraoral', st, { coreFeed: core });
+      void applyObserverTierToSender(oCtx.senders.webcam, webFeed, st, { coreFeed: core });
+      void applyObserverTierToSender(oCtx.senders.screen, 'screen', st, { coreFeed: core });
+      void applyObserverAudioParams(oCtx.senders.audio);
+    };
+
+    const negotiateObserver = async (oCtx: ObserverPeerCtx) => {
+      if (oCtx.closed) return;
+      const pc = oCtx.pc;
+      try {
+        oCtx.makingOffer = true;
+        syncObserverTracks(oCtx);
+        applyCodecPreferences(pc);
+        const raw = await pc.createOffer();
+        if (pc.signalingState !== 'stable' || oCtx.closed) return;
+        await pc.setLocalDescription({ type: raw.type, sdp: mungeSdpForCodecsAndAudio(raw.sdp || '') });
+        const trackMeta = getLocalTrackMeta();
+        if (localRef.current.screen) {
+          const st = localRef.current.screen.getVideoTracks()[0];
+          if (st) trackMeta.push({ trackId: st.id, streamId: localRef.current.screen.id, feedType: 'intraoral' });
+        }
+        s.emit('observer-signal', { targetId: oCtx.observerId, signal: pc.localDescription, ...(trackMeta.length ? { trackMeta } : {}) });
+      } catch {
+        /* silent */
+      } finally {
+        oCtx.makingOffer = false;
+      }
+    };
+
+    const purgeObserver = (observerId: string) => {
+      const o = observerPeersRef.current.get(observerId);
+      if (!o) return;
+      o.closed = true;
+      o.pc.onnegotiationneeded = null;
+      o.pc.onicecandidate = null;
+      o.pc.oniceconnectionstatechange = null;
+      try {
+        o.pc.close();
+      } catch {
+        /* noop */
+      }
+      observerPeersRef.current.delete(observerId);
+    };
+
+    s.on('institution-preview-demand', (d: { active?: boolean; intervalMs?: number }) => {
+      setPreviewActive(Boolean(d?.active));
+      if (d?.intervalMs) setPreviewIntervalMs(d.intervalMs);
+    });
+
+    s.on('observer-start', ({ observerId }: { observerId?: string }) => {
+      if (!observerId || !institutionIdRef.current || observerPeersRef.current.has(observerId)) return;
+      const pc = new RTCPeerConnection(rtcConfigRef.current);
+      const oCtx: ObserverPeerCtx = { observerId, isObserver: true, pc, makingOffer: false, iceQueue: [], senders: {}, closed: false };
+      observerPeersRef.current.set(observerId, oCtx);
+      pc.onicecandidate = (e) => {
+        if (e.candidate && !oCtx.closed) s.emit('observer-signal', { targetId: observerId, signal: e.candidate });
+      };
+      pc.onnegotiationneeded = () => void negotiateObserver(oCtx);
+      pc.oniceconnectionstatechange = () => {
+        if (oCtx.closed) return;
+        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          const webFeed: VideoFeedType = selfRef.current?.role === 'senior-doctor' ? 'senior-cam' : 'webcam';
+          const core = senderOptsRef.current.coreFeed;
+          const st = currentStageRef.current;
+          void applyObserverTierToSender(oCtx.senders.intraoral, 'intraoral', st, { coreFeed: core, force: true });
+          void applyObserverTierToSender(oCtx.senders.webcam, webFeed, st, { coreFeed: core, force: true });
+          void applyObserverTierToSender(oCtx.senders.screen, 'screen', st, { coreFeed: core, force: true });
+          void applyObserverAudioParams(oCtx.senders.audio, true);
+        }
+      };
+      syncObserverTracks(oCtx);
+      void negotiateObserver(oCtx);
+    });
+
+    s.on('observer-stop', ({ observerId }: { observerId?: string }) => {
+      if (observerId) purgeObserver(observerId);
+    });
+
+    s.on('observer-signal', async ({ senderId, signal }: { senderId: string; signal: RTCSessionDescriptionInit & RTCIceCandidateInit }) => {
+      const oCtx = observerPeersRef.current.get(senderId);
+      if (!oCtx || oCtx.closed || !signal) return;
+      const pc = oCtx.pc;
+      try {
+        if ('sdp' in signal && signal.sdp && signal.type === 'answer' && pc.signalingState === 'have-local-offer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(signal));
+          const queued = oCtx.iceQueue.splice(0);
+          for (const cand of queued) {
+            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => undefined);
+          }
+        } else if ('candidate' in signal && signal.candidate !== undefined) {
+          if (pc.remoteDescription && pc.remoteDescription.type) {
+            await pc.addIceCandidate(new RTCIceCandidate(signal)).catch(() => undefined);
+          } else {
+            oCtx.iceQueue.push(signal);
+          }
+        }
+      } catch {
+        /* silent */
+      }
+    });
+
     setSocket(s);
 
     // Seamless Wi-Fi <-> 4G/5G handover: debounced ICE refresh + restartIce without tearing down tracks
@@ -1377,6 +1563,34 @@ export function useWebRTC(options: UseWebRTCOptions) {
   useEffect(() => {
     localRef.current = { webcam: webcamStream, intraoral: intraoralStream, audio: audioStream, screen: screenStream };
     peersRef.current.forEach((ctx) => syncLocalTracks(ctx));
+    observerPeersRef.current.forEach((oCtx) => {
+      if (oCtx.closed || optsRef.current.disableP2PMedia) return;
+      const selfRole = selfRef.current?.role;
+      const pc = oCtx.pc;
+      const pcSenders = pc.getSenders();
+      const attachObs = (key: 'audio' | 'intraoral' | 'webcam' | 'screen', stream: MediaStream | null, kind: 'audio' | 'video') => {
+        const track = kind === 'audio' ? stream?.getAudioTracks()[0] : stream?.getVideoTracks()[0];
+        const existing = oCtx.senders[key];
+        const alive = existing && pcSenders.includes(existing);
+        if (track && stream) {
+          if (alive) {
+            if (existing!.track !== track) existing!.replaceTrack(track).catch(() => undefined);
+          } else {
+            try {
+              oCtx.senders[key] = pc.addTrack(track, stream);
+            } catch {
+              /* ignore */
+            }
+          }
+        } else if (alive && existing!.track) {
+          existing!.replaceTrack(null).catch(() => undefined);
+        }
+      };
+      attachObs('audio', audioStream, 'audio');
+      if (selfRole === 'junior-dentist') attachObs('intraoral', intraoralStream, 'video');
+      attachObs('webcam', webcamStream, 'video');
+      attachObs('screen', screenStream, 'video');
+    });
   }, [webcamStream, intraoralStream, audioStream, screenStream, disableP2PMedia, syncLocalTracks]);
 
   // ---- media state ---------------------------------------------------------
@@ -1503,6 +1717,22 @@ export function useWebRTC(options: UseWebRTCOptions) {
 
   const emitMobileDeviceStatus = useCallback((payload: MobileDeviceStatusPayload) => emit('mobile-device-status', payload), [emit]);
 
+  const emitCaseUpdate = useCallback((payload: CaseUpdatePayload) => {
+    if (institutionIdRef.current) emit('case-update', payload);
+  }, [emit]);
+
+  const emitFreezeStudioState = useCallback((payload: FreezeStudioStatePayload) => {
+    if (institutionIdRef.current) emit('freeze-studio-state', payload);
+  }, [emit]);
+
+  const emitInstitutionSnapshotSync = useCallback((payload: InstitutionSnapshotSyncPayload) => {
+    if (institutionIdRef.current) emit('institution-snapshot-sync', payload);
+  }, [emit]);
+
+  const emitInstitutionPreviewFrame = useCallback((payload: InstitutionPreviewFramePayload) => {
+    if (institutionIdRef.current) emit('institution-preview-frame', payload);
+  }, [emit]);
+
   const getPeerConnections = useCallback((): PeerStatsSource[] => {
     return Array.from(peersRef.current.values())
       .filter((c) => !c.closed)
@@ -1583,6 +1813,15 @@ export function useWebRTC(options: UseWebRTCOptions) {
     connectionWarning,
     serverConfig,
     isMobileBackgrounded,
+    institutionId,
+    departmentLabel,
+    previewActive,
+    previewIntervalMs,
+    institutionFeatures,
+    emitCaseUpdate,
+    emitFreezeStudioState,
+    emitInstitutionSnapshotSync,
+    emitInstitutionPreviewFrame,
   };
 }
 
