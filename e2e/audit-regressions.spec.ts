@@ -146,4 +146,64 @@ test.describe('Audit v3 Release Regression Suite', () => {
       await Promise.all([junior.ctx.close(), mobile.ctx.close()]);
     }
   });
+
+  test('v4-01 & v4-02: Cam Off Junior + forced Low-BW never shows bandwidth pause on Senior or false paused toast solo', async ({ browser }) => {
+    const junior = await newPeer(browser);
+    const senior = await newPeer(browser);
+    try {
+      await junior.page.goto('/');
+      await expect(junior.page.getByText(/all systems ready/i)).toBeVisible({ timeout: 10_000 });
+      await junior.page.getByRole('button', { name: /turn camera off/i }).click();
+      await expect(junior.page.getByRole('button', { name: /turn camera on/i })).toBeVisible();
+
+      await junior.page.getByLabel(/your name/i).fill('Dr. Junior CamOff');
+      await junior.page.getByRole('button', { name: /start consultation/i }).click();
+      const inviteUrl = await junior.page.locator('#invite-link').inputValue();
+      await enterRoomAsJunior(junior.page);
+
+      // v4-02: Solo forced Low-BW with no active secondary cameras must NOT show "Secondary camera paused..."
+      await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
+      await junior.page.getByRole('button', { name: /low-bw mode/i }).click();
+      await expect(junior.page.getByText(/secondary camera paused/i)).toHaveCount(0);
+      await expect(junior.page.getByText(/low-bandwidth protection enabled/i)).toBeVisible({ timeout: 5_000 });
+      await junior.page.keyboard.press('Escape');
+
+      // v4-01: Senior joins while Junior has Cam Off + forced Low-BW -> Senior must NOT see bandwidth pause / Resume on Junior webcam
+      await senior.page.goto(inviteUrl);
+      await senior.page.getByLabel(/your name/i).fill('Dr. Senior Observer');
+      await senior.page.getByRole('button', { name: /join consultation/i }).click();
+      await waitInRoom(senior.page);
+
+      await expect(senior.page.getByText(/paused to protect intraoral/i)).toHaveCount(0);
+      await expect(senior.page.getByRole('button', { name: /^resume$/i })).toHaveCount(0);
+
+      assertNoPageErrors(junior, senior);
+    } finally {
+      await Promise.all([junior.ctx.close(), senior.ctx.close()]);
+    }
+  });
+
+  test('v4-03: Admin dashboard header tabs stay strictly single-line at 1280x800', async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await ctx.newPage();
+    try {
+      await page.goto('/institution/admin');
+      await page.locator('#admin-email').fill('admin@vinayakamissions.edu');
+      await page.locator('#admin-password').fill('VinayakaAdmin2026!');
+      await page.getByRole('button', { name: /sign in to command center/i }).click();
+      await page.waitForURL(/\/institution\/admin\/dashboard/, { timeout: 15_000 });
+
+      const tabNames = ['CCTV Wall', 'Departments', 'Senior Staff', 'Policies'];
+      for (const name of tabNames) {
+        const btn = page.getByRole('button', { name, exact: true });
+        await expect(btn).toBeVisible();
+        const box = await btn.boundingBox();
+        expect(box).not.toBeNull();
+        // Single-line py-1 text-xs button should be well under 36px tall (2-line wrap is ~40px+)
+        expect(box!.height).toBeLessThanOrEqual(34);
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
 });

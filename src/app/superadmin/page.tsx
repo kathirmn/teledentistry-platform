@@ -108,7 +108,7 @@ export default function SuperadminLoginPage() {
                   autoComplete="username"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="superadmin@teledentistry.local"
+                  placeholder="superadmin@domain.com"
                   className={INPUT_CLS}
                 />
               </div>

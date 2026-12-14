@@ -543,6 +543,7 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
                           <select
                             id="institution"
                             value={institutionId}
+                            disabled={instLoading}
                             onChange={(e) => {
                               const nextId = e.target.value;
                               setInstitutionId(nextId);
@@ -550,13 +551,17 @@ export function LobbyStudio({ institutionMode = false }: { institutionMode?: boo
                               setDepartmentId(nextInst?.departmentDetails?.[0]?.id ?? '');
                             }}
                             required
-                            className={INPUT_CLS}
+                            className={`${INPUT_CLS} disabled:opacity-60`}
                           >
-                            {institutions.map((inst) => (
-                              <option key={inst.id} value={inst.id}>
-                                {inst.name}
-                              </option>
-                            ))}
+                            {instLoading ? (
+                              <option>Loading institutions...</option>
+                            ) : (
+                              institutions.map((inst) => (
+                                <option key={inst.id} value={inst.id}>
+                                  {inst.name}
+                                </option>
+                              ))
+                            )}
                           </select>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

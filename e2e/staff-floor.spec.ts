@@ -25,13 +25,13 @@ test.describe('Institution Staff Floor Command Hub', () => {
       await expect(adminPage).toHaveURL(/\/institution\/admin\/dashboard/);
 
       // Governance: Create department, create 2 Senior Staff accounts, & save Floor Policies
-      await adminPage.getByRole('button', { name: /departments & chairs/i }).click();
-      await adminPage.getByPlaceholder(/department name/i).fill(deptName);
-      await adminPage.getByPlaceholder(/code/i).fill('PEDO');
+      await adminPage.getByRole('button', { name: /^departments$/i }).click();
+      await adminPage.getByLabel(/department name/i).fill(deptName);
+      await adminPage.getByLabel(/^code$/i).fill('PEDO');
       await adminPage.getByRole('button', { name: /add department/i }).click();
       await expect(adminPage.getByText(deptName)).toBeVisible();
 
-      await adminPage.getByRole('button', { name: /senior staff & mapping/i }).click();
+      await adminPage.getByRole('button', { name: /^senior staff$/i }).click();
       await adminPage.getByPlaceholder(/full name/i).fill('Dr. E2E One');
       await adminPage.getByPlaceholder(/^email$/i).fill(staff1Email);
       await adminPage.getByPlaceholder(/password \(min 10 chars\)/i).fill(STAFF_PASSWORD);
@@ -44,11 +44,11 @@ test.describe('Institution Staff Floor Command Hub', () => {
       await adminPage.getByRole('button', { name: /create staff account/i }).click();
       await expect(adminPage.getByText(staff2Email)).toBeVisible();
 
-      await adminPage.getByRole('button', { name: /floor policies/i }).click();
+      await adminPage.getByRole('button', { name: /^policies$/i }).click();
       await adminPage.getByRole('button', { name: /save floor policies/i }).click();
 
-      // Switch back to Live CCTV Wall
-      await adminPage.getByRole('button', { name: /live cctv wall/i }).click();
+      // Switch back to CCTV Wall
+      await adminPage.getByRole('button', { name: /^cctv wall$/i }).click();
 
       // Staff 1 opens Floor Command
       const staff1Page = await staff1Ctx.newPage();

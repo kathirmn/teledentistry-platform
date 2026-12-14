@@ -57,44 +57,68 @@ export function DepartmentsTab({
           <span>Add Department</span>
         </h2>
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-          <input
-            type="text"
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Department name (e.g. Conservative)"
-            className="sm:col-span-2 h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
-          />
-          <input
-            type="text"
-            maxLength={12}
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
-            placeholder="Code (e.g. ENDO)"
-            className="h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg uppercase"
-          />
-          <input
-            type="number"
-            min={1}
-            max={100}
-            value={chairCount}
-            onChange={(e) => setChairCount(Number(e.target.value) || 20)}
-            placeholder="Chairs"
-            className="h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
-          />
+          <div className="sm:col-span-2">
+            <label htmlFor="add-dept-name" className="block text-[11px] font-semibold uppercase tracking-wide text-fg-muted mb-1">
+              Department Name
+            </label>
+            <input
+              id="add-dept-name"
+              type="text"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. Conservative Dentistry"
+              className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
+            />
+          </div>
+          <div>
+            <label htmlFor="add-dept-code" className="block text-[11px] font-semibold uppercase tracking-wide text-fg-muted mb-1">
+              Code
+            </label>
+            <input
+              id="add-dept-code"
+              type="text"
+              maxLength={12}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              placeholder="e.g. ENDO"
+              className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg uppercase"
+            />
+          </div>
+          <div>
+            <label htmlFor="add-dept-chairs" className="block text-[11px] font-semibold uppercase tracking-wide text-fg-muted mb-1">
+              Max Chairs
+            </label>
+            <input
+              id="add-dept-chairs"
+              type="number"
+              min={1}
+              max={100}
+              value={chairCount}
+              onChange={(e) => setChairCount(Number(e.target.value) || 20)}
+              placeholder="20"
+              className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
+            />
+          </div>
         </div>
-        <div className="flex flex-col sm:flex-row gap-3">
-          <input
-            type="text"
-            value={checkpointsText}
-            onChange={(e) => setCheckpointsText(e.target.value)}
-            placeholder="Comma-separated clinical checkpoints"
-            className="flex-1 h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
-          />
+        <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+          <div className="flex-1">
+            <label htmlFor="add-dept-checkpoints" className="block text-[11px] font-semibold uppercase tracking-wide text-fg-muted mb-1">
+              Clinical Checkpoints
+            </label>
+            <input
+              id="add-dept-checkpoints"
+              type="text"
+              value={checkpointsText}
+              onChange={(e) => setCheckpointsText(e.target.value)}
+              placeholder="Comma-separated clinical checkpoints"
+              className="w-full h-10 px-3 rounded-xl bg-canvas border border-line text-xs text-fg"
+            />
+          </div>
           <button
             type="submit"
             disabled={busy}
-            className="h-10 px-4 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 text-accent-fg text-xs font-semibold cursor-pointer"
+            className="h-10 px-4 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 text-accent-fg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
           >
             Add Department
           </button>

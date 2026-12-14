@@ -298,23 +298,25 @@ export function SessionHeader({
                     {...POPOVER_MOTION}
                     className="fixed w-72 rounded-xl bg-surface/95 glass-specular border border-line p-3.5 shadow-2xl z-[120] space-y-3 text-xs"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-fg flex items-center gap-1.5">
-                        <Activity className="w-3.5 h-3.5 text-accent" aria-hidden />
-                        Local Link: {tierMeta.full}
-                      </span>
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5 font-semibold text-fg whitespace-nowrap">
+                        <Activity className="w-3.5 h-3.5 text-accent shrink-0" aria-hidden />
+                        <span>Local Link · {tierMeta.full}</span>
+                      </div>
+
                       {(stage !== 'optimal' || remoteProtectionBy) && (
-                        <span className="px-2 py-0.5 rounded-full bg-accent-soft text-accent-soft-fg text-[10px] font-semibold shrink-0">
-                          Audio + Intraoral Protected
-                        </span>
+                        <div className="flex flex-col gap-1.5">
+                          <span className="w-full px-2.5 py-1 rounded-lg bg-accent-soft text-accent-soft-fg text-[11px] font-semibold">
+                            Audio + Intraoral Protected
+                          </span>
+                          {remoteProtectionBy && (
+                            <span className="w-full px-2.5 py-1 rounded-lg bg-warning-soft border border-warning/30 text-[11px] font-medium text-warning">
+                              Protection active · set by {remoteProtectionBy}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
-
-                    {remoteProtectionBy && (
-                      <div className="px-2.5 py-1.5 rounded-lg bg-warning-soft border border-warning/30 text-[11px] font-medium text-warning">
-                        Protection active · set by {remoteProtectionBy}
-                      </div>
-                    )}
 
                     <dl className="grid grid-cols-3 gap-2 bg-elevated border border-line rounded-lg p-2 font-mono clinical-nums">
                       <div>

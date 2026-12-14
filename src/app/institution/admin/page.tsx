@@ -141,7 +141,7 @@ export default function InstitutionAdminLoginPage() {
                   autoComplete="username"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="admin@vinayakamissions.edu"
+                  placeholder="admin@institution.edu"
                   className={INPUT_CLS}
                 />
               </div>

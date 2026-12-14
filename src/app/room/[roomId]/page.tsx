@@ -526,21 +526,6 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
   monitorResumeRef.current = monitor.resumeFeed;
   monitorHandoverRef.current = monitor.notifyNetworkHandover;
 
-  const prevStageRef = useRef(monitor.activeStage);
-  useEffect(() => {
-    const order = { 'lan-ultra': -1, optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 } as const;
-    const prev = prevStageRef.current;
-    prevStageRef.current = monitor.activeStage;
-    if (order[monitor.activeStage] >= 2 && order[prev] < 2) {
-      toastRef.current.warning(
-        'Audio + Intraoral Protected',
-        'Secondary camera paused to protect clinical audio and exam video.'
-      );
-    } else if (order[monitor.activeStage] < order[prev] && (monitor.activeStage === 'optimal' || monitor.activeStage === 'lan-ultra')) {
-      toastRef.current.success('Connection recovered', 'All cameras restored.');
-    }
-  }, [monitor.activeStage]);
-
   useEffect(() => {
     if (monitor.emergencyClearedAt) {
       toastRef.current.warning('Audio + Intraoral Protected', 'High packet loss detected; resumed feed was re-paused.');
@@ -639,11 +624,13 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
 
   const pausedFeeds = useMemo(() => {
     const out: Partial<Record<VideoFeedType, FeedPauseReason>> = {};
+    const hasVideoStream = (s: MediaStream | null | undefined) =>
+      Boolean(s && s.getVideoTracks().some((t) => t.readyState === 'live'));
     const connectedByFeed: Record<VideoFeedType, boolean> = {
-      intraoral: hasLiveIntraoral || (!isJunior && juniorLinkState === 'connected'),
-      webcam: Boolean(activeWebcam) || (!isJunior && juniorLinkState === 'connected'),
-      mobile: hasLiveMobile,
-      'senior-cam': Boolean(activeSenior) || seniorLinkState === 'connected',
+      intraoral: hasVideoStream(activeIntraoral),
+      webcam: hasVideoStream(activeWebcam),
+      mobile: hasLiveMobile || hasVideoStream(remoteMobile),
+      'senior-cam': hasVideoStream(activeSenior),
     };
     FEEDS.forEach((f) => {
       if (monitor.pausedFeeds[f] && connectedByFeed[f]) out[f] = 'bandwidth';
@@ -657,7 +644,27 @@ function RoomSession({ roomId, token }: { roomId: string; token: string }) {
       out.webcam = 'reconnecting';
     }
     return out;
-  }, [monitor.pausedFeeds, isMobileBackgrounded, mobileLinkState, seniorLinkState, juniorLinkState, isJunior, hasLiveIntraoral, activeWebcam, hasLiveMobile, activeSenior]);
+  }, [monitor.pausedFeeds, isMobileBackgrounded, mobileLinkState, seniorLinkState, juniorLinkState, isJunior, activeIntraoral, activeWebcam, hasLiveMobile, remoteMobile, activeSenior]);
+
+  const prevStageRef = useRef(monitor.activeStage);
+  useEffect(() => {
+    const order = { 'lan-ultra': -1, optimal: 0, balanced: 1, 'shed-1': 2, 'shed-2': 3, survival: 4 } as const;
+    const prev = prevStageRef.current;
+    prevStageRef.current = monitor.activeStage;
+    if (order[monitor.activeStage] >= 2 && order[prev] < 2) {
+      const anyPausedActive = (['webcam', 'senior-cam', 'mobile'] as VideoFeedType[]).some(
+        (f) => pausedFeeds[f] === 'bandwidth'
+      );
+      toastRef.current.warning(
+        'Audio + Intraoral Protected',
+        anyPausedActive
+          ? 'Secondary camera paused to protect clinical audio and exam video.'
+          : 'Low-bandwidth protection enabled — Audio & primary exam prioritized.'
+      );
+    } else if (order[monitor.activeStage] < order[prev] && (monitor.activeStage === 'optimal' || monitor.activeStage === 'lan-ultra')) {
+      toastRef.current.success('Connection recovered', 'All cameras restored.');
+    }
+  }, [monitor.activeStage, pausedFeeds]);
 
   const { speakingFeeds, mutedFeeds } = useMemo(() => {
     const speaking: Partial<Record<ViewportFeedType, boolean>> = {};

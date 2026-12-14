@@ -218,38 +218,27 @@ export default function InstitutionDashboardPage() {
       <header className="h-14 shrink-0 border-b border-line/70 px-4 sm:px-6 flex items-center justify-between gap-3 bg-canvas">
         <div className="flex items-center gap-3 min-w-0">
           <BrandMark />
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-accent-soft text-accent-soft-fg border border-accent/30 truncate">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-accent-soft text-accent-soft-fg border border-accent/30 truncate whitespace-nowrap">
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden />
             <span className="truncate">{session.institutionName} · Live Command</span>
           </span>
-          <div className="hidden lg:flex items-center gap-2 text-xs">
-            <span className="px-2.5 py-1 rounded-full bg-elevated border border-line text-fg font-medium clinical-nums">
-              {stats.activeChairs} Active Chair{stats.activeChairs === 1 ? '' : 's'}
-            </span>
-            <span className="px-2.5 py-1 rounded-full bg-success-soft border border-success/30 text-success font-medium clinical-nums">
-              {stats.specialistsLive} Specialists Live
-            </span>
-            <span className="px-2.5 py-1 rounded-full bg-elevated border border-line text-fg-muted font-medium clinical-nums">
-              {stats.waiting} Waiting
-            </span>
-          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="hidden md:flex items-center gap-1 bg-elevated p-1 rounded-lg border border-line">
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="hidden md:flex items-center gap-1 bg-elevated p-1 rounded-lg border border-line shrink-0">
             {(
               [
-                { id: 'cctv', label: 'Live CCTV Wall' },
-                { id: 'departments', label: 'Departments & Chairs' },
-                { id: 'staff', label: 'Senior Staff & Mapping' },
-                { id: 'policies', label: 'Floor Policies' },
+                { id: 'cctv', label: 'CCTV Wall' },
+                { id: 'departments', label: 'Departments' },
+                { id: 'staff', label: 'Senior Staff' },
+                { id: 'policies', label: 'Policies' },
               ] as const
             ).map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setActiveTab(t.id)}
-                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
                   activeTab === t.id ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg'
                 }`}
               >
@@ -261,9 +250,9 @@ export default function InstitutionDashboardPage() {
           <button
             type="button"
             onClick={handleSignOut}
-            className="h-8 px-3 rounded-lg bg-elevated hover:bg-sunken border border-line text-xs font-semibold text-fg-muted hover:text-fg inline-flex items-center gap-1.5 transition cursor-pointer"
+            className="h-8 px-3 rounded-lg bg-elevated hover:bg-sunken border border-line text-xs font-semibold text-fg-muted hover:text-fg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
           >
-            <LogOut className="w-3.5 h-3.5" aria-hidden />
+            <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden />
             <span>Sign out</span>
           </button>
         </div>
@@ -305,6 +294,17 @@ export default function InstitutionDashboardPage() {
           {/* Controls Bar */}
       <div className="border-b border-line/60 px-4 sm:px-6 py-3 bg-surface/60 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
+          <div className="flex items-center gap-1.5 text-xs shrink-0">
+            <span className="px-2.5 py-1 rounded-full bg-elevated border border-line text-fg font-medium clinical-nums whitespace-nowrap">
+              {stats.activeChairs} Active Chair{stats.activeChairs === 1 ? '' : 's'}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-success-soft border border-success/30 text-success font-medium clinical-nums whitespace-nowrap">
+              {stats.specialistsLive} Specialists Live
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-elevated border border-line text-fg-muted font-medium clinical-nums whitespace-nowrap">
+              {stats.waiting} Waiting
+            </span>
+          </div>
           <div className="relative w-full sm:w-64">
             <Search className="w-3.5 h-3.5 text-fg-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden />
             <input

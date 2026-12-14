@@ -12,7 +12,7 @@ test('@slow bandwidth monitor shows real metrics under throttling and the forced
 
   await expectPlayingVideo(senior.page, '[data-feed="webcam"] video');
   await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
-  const banner = junior.page.getByText(/^(?:Local Link:\s*)?(Optimal|Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first();
+  const banner = junior.page.getByText(/^(?:Local Link\s*[·:]\s*)?(Optimal|Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first();
   await expect(banner).toBeVisible();
 
   // Real metrics: numeric RTT / uplink appear (not "Measuring…" forever) and are not constant noise.
@@ -36,7 +36,7 @@ test('@slow bandwidth monitor shows real metrics under throttling and the forced
   // Forced low-bandwidth tier -> Survival Mode + Audio + Intraoral Protected badge
   await junior.page.getByRole('button', { name: /network quality and low-bandwidth controls/i }).click();
   await junior.page.getByRole('button', { name: /low-bw mode/i }).click();
-  await expect(junior.page.getByText(/^(?:Local Link:\s*)?(Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first()).toBeVisible({ timeout: 20_000 });
+  await expect(junior.page.getByText(/^(?:Local Link\s*[·:]\s*)?(Hotspot Balanced|1 Feed Paused|2 Feeds Paused|Survival Mode)$/).first()).toBeVisible({ timeout: 20_000 });
   await expect(junior.page.getByText('Audio + Intraoral Protected').first()).toBeVisible();
   await expect(junior.page.getByRole('button', { name: /FORCED ON/ })).toBeVisible();
 

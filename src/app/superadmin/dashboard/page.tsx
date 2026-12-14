@@ -693,21 +693,30 @@ export default function SuperadminDashboardPage() {
             <label htmlFor="new-inst-depts" className="block text-xs font-medium text-fg-muted mb-1">
               Preset Departments (comma-separated)
             </label>
-            <input
+            <textarea
               id="new-inst-depts"
-              type="text"
+              rows={2}
               value={newInstDepts}
               onChange={(e) => setNewInstDepts(e.target.value)}
-              className={INPUT_CLS}
+              className="w-full px-3 py-2 rounded-lg bg-canvas border border-line text-sm text-fg focus:outline-none focus:border-accent resize-none"
             />
           </div>
-          <button
-            type="submit"
-            disabled={creatingInst}
-            className="w-full h-10 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer"
-          >
-            {creatingInst ? 'Creating...' : 'Create Institution'}
-          </button>
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => setAddInstOpen(false)}
+              className="h-10 px-4 rounded-xl bg-elevated hover:bg-sunken border border-line text-fg text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={creatingInst}
+              className="h-10 px-5 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 text-accent-fg text-xs font-semibold transition-all duration-150 active:scale-[0.97] cursor-pointer"
+            >
+              {creatingInst ? 'Creating...' : 'Create Institution'}
+            </button>
+          </div>
         </form>
       </MotionModal>
 
